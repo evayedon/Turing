@@ -16,6 +16,7 @@ const PROFILE: &str = r#"
 (allow file-read*
     (literal "/")
     (subpath "/System/Library") (subpath "/usr") (subpath "/bin") (subpath "/sbin")
+    (subpath "/Library/Apple/System/Library/PrivateFrameworks/MobileDevice.framework")
     (subpath "/Library/Developer") (subpath "/Library/Java/JavaVirtualMachines")
     (regex #"^/Applications/Xcode(_[0-9]+(\.[0-9]+)*)?\.app/Contents(/|$)")
     (literal "/Library/Preferences/com.apple.dt.Xcode.plist")
