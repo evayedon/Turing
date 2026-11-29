@@ -18,6 +18,7 @@ const PROFILE: &str = r#"
     (subpath "/System/Library") (subpath "/usr") (subpath "/bin") (subpath "/sbin")
     (subpath "/Library/Developer") (subpath "/Library/Java/JavaVirtualMachines")
     (regex #"^/Applications/Xcode(_[0-9]+(\.[0-9]+)*)?\.app/Contents(/|$)")
+    (literal "/Library/Preferences/com.apple.dt.Xcode.plist")
     (subpath "/opt/homebrew") (subpath "/opt/local")
     (literal "/private/etc/localtime") (literal "/private/etc/hosts")
     (literal "/private/etc/resolv.conf") (literal "/private/etc/passwd")
