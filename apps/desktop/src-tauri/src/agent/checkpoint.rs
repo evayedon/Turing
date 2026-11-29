@@ -356,6 +356,10 @@ impl Checkpoint {
         &self.manifest.acl_grants
     }
 
+    pub(crate) fn belongs_to(&self, identity: &str) -> bool {
+        self.manifest.workspace_identity == identity
+    }
+
     pub(crate) fn task_id(&self) -> Uuid {
         self.manifest.task_id
     }
@@ -612,6 +616,19 @@ fn discard_unreadable_with(
     };
     revoke(task_id, &grants)?;
     fs::remove_dir_all(dir)
+}
+
+pub(crate) fn manifest_belongs_to(app_data: &Path, task_id: Uuid, identity: &str) -> bool {
+    let path = task_dir(app_data, task_id).join(MANIFEST);
+    read_limited(&path, MAX_MANIFEST)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|value| {
+            value
+                .get("workspaceIdentity")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|owner| owner == identity)
+        })
 }
 
 fn corrupt(

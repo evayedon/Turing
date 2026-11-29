@@ -1,4 +1,5 @@
 use crate::{
+    agent::service::AgentService,
     ask::AskService,
     execution::ExecutionService,
     language::LanguageService,
@@ -21,6 +22,7 @@ pub struct Resources {
     pub kind: Kind,
     pub workspace: WorkspaceService,
     pub ask: AskService,
+    pub agent: AgentService,
     pub execution: ExecutionService,
     pub terminal: TerminalService,
     pub language: LanguageService,
@@ -31,6 +33,7 @@ impl Resources {
         Self {
             kind,
             ask: AskService::default(),
+            agent: AgentService::default(),
             workspace: WorkspaceService::for_window(label),
             execution: ExecutionService::default(),
             terminal: TerminalService::default(),
@@ -42,6 +45,7 @@ impl Resources {
     /// previous page's sessions, so end them instead of leaking them.
     fn reload(&self) {
         self.ask.cancel(None);
+        self.agent.detach();
         self.language.revoke(false);
         self.terminal.close_all();
         self.workspace.page_reloaded();
@@ -49,6 +53,7 @@ impl Resources {
 
     fn shutdown(&self) {
         self.ask.cancel(None);
+        self.agent.detach();
         self.language.revoke(true);
         self.execution.shutdown();
         self.terminal.shutdown();

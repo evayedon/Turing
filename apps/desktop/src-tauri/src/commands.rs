@@ -31,6 +31,7 @@ pub async fn workspace_open(
         #[cfg(feature = "perf")]
         if let Some(path) = crate::smoke::fixture_for(&window) {
             let workspace = service.registry()?.register(window.label(), &path)?;
+            resources.agent.detach_unless_workspace(&workspace.id);
             resources.language.revoke(false);
             return Ok(Some(workspace));
         }
@@ -53,6 +54,7 @@ pub async fn workspace_open(
             .into_path()
             .map_err(|_| WorkspaceError::OutsideWorkspace)?;
         let workspace = service.registry()?.register(window.label(), &path)?;
+        resources.agent.detach_unless_workspace(&workspace.id);
         resources.language.revoke(false);
         // Watching is best effort: without it (for example when the OS watch
         // limit is reached) views keep their manual and periodic checks.
@@ -68,6 +70,8 @@ pub async fn workspace_close(window: WebviewWindow, workspace_id: String) -> Res
         let resources = workbench(&window)?;
         let mut registry = resources.workspace.registry()?;
         registry.close(window.label(), &workspace_id)?;
+        drop(registry);
+        resources.agent.detach_workspace(&workspace_id);
         resources.language.revoke(false);
         Ok(())
     })

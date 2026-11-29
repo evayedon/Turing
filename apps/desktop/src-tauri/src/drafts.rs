@@ -540,7 +540,11 @@ impl Journal {
     }
 }
 
-fn approved(registry: &Registry, label: &str, workspace_id: &str) -> Result<(String, String)> {
+pub(crate) fn approved(
+    registry: &Registry,
+    label: &str,
+    workspace_id: &str,
+) -> Result<(String, String)> {
     use cap_fs_ext::MetadataExt;
     let workspace = registry.authorize(label, workspace_id)?;
     let metadata = workspace.dir_metadata().map_err(|_| Error::JournalIo)?;

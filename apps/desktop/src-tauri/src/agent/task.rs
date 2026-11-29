@@ -516,16 +516,8 @@ impl Task<'_> {
         self.network = adjustments.allow_network;
         let (identity, display) = {
             let registry = self.registry().map_err(|_| AgentError::WorkspaceDenied)?;
-            let path = registry
-                .language_root(self.ctx.owner, self.ctx.workspace_id)
-                .map_err(|_| AgentError::WorkspaceDenied)?;
-            let display = registry
-                .workspace_display_path(self.ctx.owner, self.ctx.workspace_id)
-                .map_err(|_| AgentError::WorkspaceDenied)?;
-            (
-                path.to_str().ok_or(AgentError::WorkspaceDenied)?.to_owned(),
-                display.to_owned(),
-            )
+            crate::drafts::approved(&registry, self.ctx.owner, self.ctx.workspace_id)
+                .map_err(|_| AgentError::WorkspaceDenied)?
         };
         let mut checkpoint =
             Checkpoint::create(self.ctx.app_data, self.ctx.task_id, identity, display)

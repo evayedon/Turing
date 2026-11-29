@@ -5,7 +5,7 @@ use tauri::{ipc::Channel, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 pub(crate) const MODEL: &str = "qwen/qwen3-coder";
-pub(super) const ID: &str = "openrouter-qwen3-coder";
+pub(crate) const ID: &str = "openrouter-qwen3-coder";
 pub(crate) const ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
 
 // The native review lists every shared file range; the payload carries those lines.

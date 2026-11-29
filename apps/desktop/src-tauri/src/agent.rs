@@ -49,10 +49,8 @@ impl From<crate::ask::Error> for AgentError {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "The native task entry points are wired in Task 11"
-)]
+mod approval;
+pub(crate) mod service;
 pub(crate) mod task;
 
 use checkpoint::{ChangeKind, RollbackReport};
@@ -240,4 +238,233 @@ pub(crate) enum ReviewDecision {
 pub(crate) struct PlanAdjustments {
     pub verification: Option<Vec<String>>,
     pub allow_network: bool,
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use crate::{contract_fixtures::*, execution::argv::ArgvOutcome};
+    use checkpoint::{FileOutcome, Recovery, RecoverySummary, RestoreOutcome};
+    use policy::Denial;
+    use service::RecoveryReply;
+    use tools::ToolRefusal;
+    use uuid::Uuid;
+
+    #[test]
+    fn error_codes_match_contract() {
+        use AgentError::*;
+        assert_error_codes(
+            "agent",
+            &[
+                WorkspaceDenied,
+                Busy,
+                InvalidRequest,
+                ModelUnavailable,
+                ModelCannotCallTools,
+                InferenceFailed,
+                CloudConsentDeclined,
+                CloudKeyRequired,
+                CredentialStore,
+                ProviderUnauthorized,
+                ProviderRateLimited,
+                ProviderUnavailable,
+                ProviderNoPrivateRoute,
+                PlanDeclined,
+                TaskNotFound,
+                CheckpointIo,
+                RollbackIncomplete,
+                Cancelled,
+            ],
+        );
+    }
+
+    #[test]
+    fn events_match_contract() {
+        let path = "src/a.rs";
+        let argv = vec!["cargo".into(), "test".into()];
+        let mut events = vec![
+            AgentEvent::Planning,
+            AgentEvent::Plan {
+                plan: PlanView {
+                    summary: "Update a file".into(),
+                    steps: vec!["Edit and test".into()],
+                    files: vec![path.into()],
+                },
+                verification: Some(argv.clone()),
+                limits: Limits::MAX,
+                cloud: None,
+            },
+            AgentEvent::Executing {
+                network: false,
+                sandbox: SandboxView {
+                    sandboxed: true,
+                    label: "test fixture".into(),
+                },
+            },
+            AgentEvent::Approval {
+                reason: "unsandboxedTests",
+                summary: "cargo test".into(),
+                granted: false,
+            },
+            AgentEvent::Read {
+                relative_path: path.into(),
+                start_line: 1,
+                end_line: 2,
+            },
+            AgentEvent::Edit(ChangedFile {
+                relative_path: path.into(),
+                change: ChangeKind::Modified,
+                before: Some("old".into()),
+                after: Some("new".into()),
+            }),
+            AgentEvent::Command {
+                argv,
+                tests: true,
+                network: false,
+                outcome: ArgvOutcome {
+                    exit_code: Some(0),
+                    timed_out: false,
+                    cancelled: false,
+                    truncated: false,
+                    stdout: "passed".into(),
+                    stderr: String::new(),
+                    sandboxed: true,
+                },
+            },
+            AgentEvent::ModelCall {
+                number: 2,
+                sources: vec![crate::ask::Source {
+                    relative_path: path.into(),
+                    version: "v1".into(),
+                    start_line: 1,
+                    end_line: 2,
+                }],
+                input_tokens: Some(100),
+                output_tokens: None,
+            },
+        ];
+        events.extend(
+            [
+                ToolRefusal::InvalidArguments,
+                Denial::SecretFile.into(),
+                Denial::GitDirectory.into(),
+                Denial::DirtyInEditor.into(),
+                Denial::NotInPhase.into(),
+                Denial::DeniedGit.into(),
+                Denial::ShellInterpreter.into(),
+                Denial::UnknownGitSubcommand.into(),
+                Denial::EmptyArgv.into(),
+                Denial::TestsNotApproved.into(),
+                Denial::ShortName.into(),
+                ToolRefusal::OutsideWorkspace,
+                ToolRefusal::NotFound,
+                ToolRefusal::NotText,
+                ToolRefusal::FileConflict,
+                ToolRefusal::OldTextNotFound,
+                ToolRefusal::OldTextNotUnique,
+                ToolRefusal::ApprovalDeclined,
+                ToolRefusal::WorkspaceError,
+                ToolRefusal::Interrupted,
+            ]
+            .map(|refusal| AgentEvent::Refused {
+                tool: "write_file".into(),
+                reason: refusal.reason_code(),
+            }),
+        );
+        events.extend([
+            AgentEvent::Error {
+                code: AgentError::Cancelled,
+            },
+            AgentEvent::Review(ReviewView {
+                reason: ReviewReason::Limit { limit: "toolCalls" },
+                files: vec![],
+                untracked_changes: vec!["generated.txt".into()],
+                verification: Verification::Failed {
+                    exit_code: None,
+                    timed_out: true,
+                },
+                sandboxed: Some(true),
+                summary: None,
+            }),
+            AgentEvent::Finished {
+                outcome: ReviewDecision::RollBack,
+                report: Some(RollbackReport {
+                    complete: true,
+                    files: vec![FileOutcome {
+                        relative_path: path.into(),
+                        outcome: RestoreOutcome::Restored,
+                    }],
+                }),
+            },
+        ]);
+        assert_case_count("AgentEvent", events.len());
+        for (i, event) in events.into_iter().enumerate() {
+            assert_payload("AgentEvent", i, &event);
+        }
+    }
+
+    #[test]
+    fn recovery_replies_match_contract() {
+        let replies = [
+            RecoveryReply::List {
+                tasks: vec![
+                    Recovery::Unfinished(RecoverySummary {
+                        task_id: Uuid::nil(),
+                        files: vec![checkpoint::ChangedFile {
+                            relative_path: "src/a.rs".into(),
+                            change: ChangeKind::Modified,
+                        }],
+                    }),
+                    Recovery::Corrupt {
+                        task_id: Uuid::from_u128(1),
+                        reason: "invalid manifest".into(),
+                    },
+                ],
+            },
+            RecoveryReply::Resolved { report: None },
+        ];
+        assert_case_count("AgentRecoveryReply", replies.len());
+        for (i, reply) in replies.into_iter().enumerate() {
+            assert_payload("AgentRecoveryReply", i, &reply);
+        }
+    }
+
+    #[test]
+    fn agent_permission_is_workbench_only_and_matches_registered_commands() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let capabilities = config["app"]["security"]["capabilities"]
+            .as_array()
+            .unwrap();
+        let allowed = capabilities
+            .iter()
+            .filter(|cap| {
+                cap["permissions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|permission| permission == "allow-agent")
+            })
+            .map(|cap| cap["identifier"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(allowed, ["workspace-editor"]);
+
+        let permissions = include_str!("../permissions/agent.toml");
+        let line = permissions
+            .lines()
+            .find(|line| line.starts_with("commands.allow = "))
+            .unwrap();
+        let commands: Vec<String> =
+            serde_json::from_str(line.split_once(" = ").unwrap().1).unwrap();
+        let registered = include_str!("main.rs")
+            .lines()
+            .filter_map(|line| {
+                line.trim()
+                    .strip_prefix("agent::service::")
+                    .and_then(|line| line.strip_suffix(','))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(commands, registered);
+        assert_eq!(commands.len(), 7);
+    }
 }

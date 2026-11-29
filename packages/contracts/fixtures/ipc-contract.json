@@ -102,6 +102,29 @@
         "INTERNAL"
       ],
       "clientOnly": []
+    },
+    "agent": {
+      "native": [
+        "WORKSPACE_DENIED",
+        "BUSY",
+        "INVALID_REQUEST",
+        "MODEL_UNAVAILABLE",
+        "MODEL_CANNOT_CALL_TOOLS",
+        "INFERENCE_FAILED",
+        "CLOUD_CONSENT_DECLINED",
+        "CLOUD_KEY_REQUIRED",
+        "CREDENTIAL_STORE",
+        "PROVIDER_UNAUTHORIZED",
+        "PROVIDER_RATE_LIMITED",
+        "PROVIDER_UNAVAILABLE",
+        "PROVIDER_NO_PRIVATE_ROUTE",
+        "PLAN_DECLINED",
+        "TASK_NOT_FOUND",
+        "CHECKPOINT_IO",
+        "ROLLBACK_INCOMPLETE",
+        "CANCELLED"
+      ],
+      "clientOnly": []
     }
   },
   "enums": {
@@ -492,6 +515,243 @@
             ]
           }
         ]
+      }
+    ],
+    "AgentEvent": [
+      {
+        "kind": "planning"
+      },
+      {
+        "kind": "plan",
+        "plan": {
+          "summary": "Update a file",
+          "steps": ["Edit and test"],
+          "files": ["src/a.rs"]
+        },
+        "verification": ["cargo", "test"],
+        "limits": {
+          "modelCalls": 30,
+          "totalTokens": 400000,
+          "toolCalls": 60,
+          "wallClockSecs": 1200,
+          "commandSecs": 300
+        },
+        "cloud": null
+      },
+      {
+        "kind": "executing",
+        "network": false,
+        "sandbox": {
+          "sandboxed": true,
+          "label": "test fixture"
+        }
+      },
+      {
+        "kind": "approval",
+        "reason": "unsandboxedTests",
+        "summary": "cargo test",
+        "granted": false
+      },
+      {
+        "kind": "read",
+        "relativePath": "src/a.rs",
+        "startLine": 1,
+        "endLine": 2
+      },
+      {
+        "kind": "edit",
+        "relativePath": "src/a.rs",
+        "change": "modified",
+        "before": "old",
+        "after": "new"
+      },
+      {
+        "kind": "command",
+        "argv": ["cargo", "test"],
+        "tests": true,
+        "network": false,
+        "outcome": {
+          "exitCode": 0,
+          "timedOut": false,
+          "cancelled": false,
+          "truncated": false,
+          "stdout": "passed",
+          "stderr": "",
+          "sandboxed": true
+        }
+      },
+      {
+        "kind": "modelCall",
+        "number": 2,
+        "sources": [
+          {
+            "relativePath": "src/a.rs",
+            "version": "v1",
+            "startLine": 1,
+            "endLine": 2
+          }
+        ],
+        "inputTokens": 100,
+        "outputTokens": null
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "INVALID_ARGUMENTS"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "SECRET_FILE"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "GIT_DIRECTORY"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "DIRTY_IN_EDITOR"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "NOT_IN_PHASE"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "DENIED_GIT"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "SHELL_INTERPRETER"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "UNKNOWN_GIT_SUBCOMMAND"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "EMPTY_ARGV"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "TESTS_NOT_APPROVED"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "SHORT_NAME"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "OUTSIDE_WORKSPACE"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "NOT_FOUND"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "NOT_TEXT"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "FILE_CONFLICT"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "OLD_TEXT_NOT_FOUND"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "OLD_TEXT_NOT_UNIQUE"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "APPROVAL_DECLINED"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "WORKSPACE_ERROR"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
+        "reason": "INTERRUPTED"
+      },
+      {
+        "kind": "error",
+        "code": "CANCELLED"
+      },
+      {
+        "kind": "review",
+        "reason": {
+          "kind": "limit",
+          "limit": "toolCalls"
+        },
+        "files": [],
+        "untrackedChanges": ["generated.txt"],
+        "verification": {
+          "status": "failed",
+          "exitCode": null,
+          "timedOut": true
+        },
+        "sandboxed": true,
+        "summary": null
+      },
+      {
+        "kind": "finished",
+        "outcome": "rollBack",
+        "report": {
+          "complete": true,
+          "files": [
+            {
+              "relativePath": "src/a.rs",
+              "outcome": "restored"
+            }
+          ]
+        }
+      }
+    ],
+    "AgentRecoveryReply": [
+      {
+        "kind": "list",
+        "tasks": [
+          {
+            "kind": "unfinished",
+            "taskId": "00000000-0000-0000-0000-000000000000",
+            "files": [
+              {
+                "relativePath": "src/a.rs",
+                "change": "modified"
+              }
+            ]
+          },
+          {
+            "kind": "corrupt",
+            "taskId": "00000000-0000-0000-0000-000000000001",
+            "reason": "invalid manifest"
+          }
+        ]
+      },
+      {
+        "kind": "resolved",
+        "report": null
       }
     ]
   }

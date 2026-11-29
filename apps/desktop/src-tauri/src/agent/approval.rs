@@ -1,0 +1,216 @@
+use super::{policy::AskReason, task::Approver, CloudScope, Limits, PlanView, SandboxView};
+use crate::ask::cloud::dialog_text;
+use tauri::WebviewWindow;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+pub(super) struct NativeApprover {
+    pub(super) window: WebviewWindow,
+    pub(super) working_directory: Option<String>,
+}
+
+impl NativeApprover {
+    fn dialog(&self, title: &str, text: String, allow: &str, deny: &str) -> bool {
+        self.window
+            .dialog()
+            .message(text)
+            .title(title)
+            .parent(&self.window)
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                allow.into(),
+                deny.into(),
+            ))
+            .blocking_show()
+    }
+}
+
+impl Approver for NativeApprover {
+    fn cloud_scope(&self, scope: &CloudScope) -> bool {
+        self.dialog(
+            "Let this agent task use OpenRouter?",
+            cloud_text(scope),
+            "Allow for this task",
+            "Cancel",
+        )
+    }
+
+    fn plan(
+        &self,
+        plan: &PlanView,
+        verification: Option<&[String]>,
+        sandbox: &SandboxView,
+        network: bool,
+        limits: &Limits,
+        cloud: Option<&CloudScope>,
+    ) -> bool {
+        self.dialog(
+            "Approve this agent plan?",
+            plan_text(plan, verification, sandbox, network, limits, cloud),
+            "Approve",
+            "Decline",
+        )
+    }
+
+    fn action(&self, reason: AskReason, summary: &str) -> bool {
+        let mut text = action_text(reason, summary);
+        if matches!(reason, AskReason::Command(_) | AskReason::UnsandboxedTests) {
+            if let Some(directory) = &self.working_directory {
+                text.push_str("\n\nWorking directory: ");
+                text.push_str(&field(directory));
+            }
+        }
+        self.dialog("Allow this agent action?", text, "Allow once", "Deny")
+    }
+
+    fn overwrite_after_agent(&self, path: &str) -> bool {
+        self.dialog("Overwrite your later change?", format!(
+            "This file changed after the agent last wrote it. Restore its original contents?\n\n{}", field(path)
+        ), "Restore original", "Keep my change")
+    }
+}
+
+fn field(value: &str) -> String {
+    let mut escaped = String::new();
+    // Bound before escaping too, so a long model field cannot allocate excessive dialog text.
+    for ch in value.chars().take(601) {
+        if ch.is_control() {
+            escaped.extend(ch.escape_default());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    let escaped = dialog_text(&escaped);
+    let mut chars = escaped.chars();
+    let mut visible: String = chars.by_ref().take(599).collect();
+    if chars.next().is_some() {
+        visible.push('…');
+    }
+    visible
+}
+
+fn cloud_text(scope: &CloudScope) -> String {
+    format!(
+        "Provider: {}\nModel: {}\nMaximum model calls: {}\nMaximum tokens: {}\n\nThis task may send non-secret workspace code to the provider.",
+        field(scope.provider), field(scope.model), scope.max_calls, scope.max_tokens,
+    )
+}
+
+fn plan_text(
+    plan: &PlanView,
+    verification: Option<&[String]>,
+    sandbox: &SandboxView,
+    network: bool,
+    limits: &Limits,
+    cloud: Option<&CloudScope>,
+) -> String {
+    let steps = plan
+        .steps
+        .iter()
+        .map(|step| field(step))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let paths = plan
+        .files
+        .iter()
+        .map(|path| field(path))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let verification = verification.map_or_else(
+        || "No verification command".to_owned(),
+        |argv| {
+            argv.iter()
+                .enumerate()
+                .map(|(index, arg)| format!("[{index}] {}", field(&format!("{arg:?}"))))
+                .collect::<Vec<_>>()
+                .join("\n")
+        },
+    );
+    let mut text = format!(
+        "{}\n\nSteps\n{}\n\nExpected files\n{}\n\nVerification argv\n{}\n\nRunning tests runs code the agent wrote.\n{}\nNetwork: {}\nModel calls: {}\nTokens: {}\nTool calls: {}\nTask time (seconds): {}\nCommand time (seconds): {}",
+        field(&plan.summary), steps, paths, verification, field(&sandbox.label),
+        if network { "on" } else { "off" }, limits.model_calls, limits.total_tokens,
+        limits.tool_calls, limits.wall_clock_secs, limits.command_secs,
+    );
+    if let Some(scope) = cloud {
+        text.push_str("\n\n");
+        text.push_str(&cloud_text(scope));
+    }
+    text
+}
+
+fn action_text(reason: AskReason, summary: &str) -> String {
+    let explanation = match reason {
+        AskReason::BuildConfigEdit => "Change a file that controls builds or tests?",
+        AskReason::Rename => "Rename this workspace path?",
+        AskReason::Delete => "Delete this workspace path?",
+        AskReason::UnsandboxedTests => "Run these tests without OS isolation? Running tests runs code the agent wrote.",
+        AskReason::Command(_) => "Run this command in the open workspace? Changes made by this command are not covered by rollback.",
+    };
+    format!("{explanation}\n\n{}", field(summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_text_escapes_and_clips() {
+        let text = action_text(
+            AskReason::UnsandboxedTests,
+            &format!("%\u{202e}\n{}", "a".repeat(10_000)),
+        );
+        let argument = text.lines().last().unwrap();
+        assert_eq!(argument.chars().count(), 600);
+        assert!(argument.starts_with(r"\u{25}\u{202e}\n"));
+        assert!(!text.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn plan_text_discloses_agent_code_and_sandbox_state() {
+        let sandbox = SandboxView {
+            sandboxed: false,
+            label:
+                "Isolation is checked after approval. Each unsandboxed test run requires approval."
+                    .into(),
+        };
+        let plan = PlanView {
+            summary: "Add tests".into(),
+            steps: vec![],
+            files: vec![],
+        };
+        let text = plan_text(
+            &plan,
+            Some(&["cargo".into(), "test".into()]),
+            &sandbox,
+            false,
+            &Limits::MAX,
+            None,
+        );
+        for expected in [
+            "Running tests runs code the agent wrote.",
+            "Each unsandboxed test run requires approval.",
+            "Network: off",
+            "[0] \"cargo\"",
+            "30",
+            "400000",
+            "60",
+            "1200",
+            "300",
+        ] {
+            assert!(text.contains(expected), "{expected}");
+        }
+    }
+
+    #[test]
+    fn cloud_text_states_model_provider_and_caps() {
+        let text = cloud_text(&CloudScope {
+            model: "qwen/qwen3-coder",
+            provider: "OpenRouter",
+            max_calls: 30,
+            max_tokens: 400_000,
+        });
+        for expected in ["OpenRouter", "qwen/qwen3-coder", "30", "400000"] {
+            assert!(text.contains(expected));
+        }
+    }
+}

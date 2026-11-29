@@ -26,6 +26,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(windows::Windows::default())
         .manage(drafts::DraftJournal::default())
+        .manage(agent::service::WorkspaceLeases::default())
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
                 webview
@@ -50,6 +51,13 @@ fn main() {
     let context = tauri::generate_context!();
     builder
         .invoke_handler(tauri::generate_handler![
+            agent::service::agent_start,
+            agent::service::agent_submit_plan,
+            agent::service::agent_stop,
+            agent::service::agent_review,
+            agent::service::agent_dirty_files,
+            agent::service::agent_review_file,
+            agent::service::agent_recovery,
             ask::ask_run,
             ask::ask_index,
             ask::ask_cancel,

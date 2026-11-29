@@ -1,4 +1,8 @@
 import type {
+  AgentError,
+  AgentEvent,
+  AgentRecoveryReply,
+  AgentRefusalCode,
   BranchInfo,
   RecoveryDraft,
   RecoveryError,
@@ -94,6 +98,26 @@ const shape =
     spec;
 
 const errors = {
+  agent: every<AgentError>()([
+    "WORKSPACE_DENIED",
+    "BUSY",
+    "INVALID_REQUEST",
+    "MODEL_UNAVAILABLE",
+    "MODEL_CANNOT_CALL_TOOLS",
+    "INFERENCE_FAILED",
+    "CLOUD_CONSENT_DECLINED",
+    "CLOUD_KEY_REQUIRED",
+    "CREDENTIAL_STORE",
+    "PROVIDER_UNAUTHORIZED",
+    "PROVIDER_RATE_LIMITED",
+    "PROVIDER_UNAVAILABLE",
+    "PROVIDER_NO_PRIVATE_ROUTE",
+    "PLAN_DECLINED",
+    "TASK_NOT_FOUND",
+    "CHECKPOINT_IO",
+    "ROLLBACK_INCOMPLETE",
+    "CANCELLED",
+  ]),
   recovery: every<RecoveryError>()([
     "PERMISSION_DENIED",
     "INVALID_DRAFT",
@@ -294,8 +318,6 @@ const workspaceFileEdit = shape<WorkspaceFileEdit>()({
   edits: { array: workspaceTextEdit },
 });
 
-type RecoveryPayload = "RecoveryRequest" | "RecoveryReply";
-
 const recoveryWorkspace = shape<
   Extract<RecoverySource, { kind: "workspace" }>
 >()({
@@ -365,16 +387,121 @@ const recoveryReplies = {
   }),
 } satisfies Record<RecoveryReply["kind"], Spec>;
 
+const agentRefusals = every<AgentRefusalCode>()([
+  "INVALID_ARGUMENTS",
+  "SECRET_FILE",
+  "GIT_DIRECTORY",
+  "DIRTY_IN_EDITOR",
+  "NOT_IN_PHASE",
+  "DENIED_GIT",
+  "SHELL_INTERPRETER",
+  "UNKNOWN_GIT_SUBCOMMAND",
+  "EMPTY_ARGV",
+  "TESTS_NOT_APPROVED",
+  "SHORT_NAME",
+  "OUTSIDE_WORKSPACE",
+  "NOT_FOUND",
+  "NOT_TEXT",
+  "FILE_CONFLICT",
+  "OLD_TEXT_NOT_FOUND",
+  "OLD_TEXT_NOT_UNIQUE",
+  "APPROVAL_DECLINED",
+  "WORKSPACE_ERROR",
+  "INTERRUPTED",
+]);
+const agentEventShapes = {
+  planning: shape<Extract<AgentEvent, { kind: "planning" }>>()({
+    kind: { values: ["planning"] },
+  }),
+  plan: shape<Extract<AgentEvent, { kind: "plan" }>>()({
+    kind: { values: ["plan"] },
+    plan: "required",
+    verification: "nullable",
+    limits: "required",
+    cloud: "nullable",
+  }),
+  executing: shape<Extract<AgentEvent, { kind: "executing" }>>()({
+    kind: { values: ["executing"] },
+    network: "required",
+    sandbox: "required",
+  }),
+  approval: shape<Extract<AgentEvent, { kind: "approval" }>>()({
+    kind: { values: ["approval"] },
+    reason: "required",
+    summary: "required",
+    granted: "required",
+  }),
+  read: shape<Extract<AgentEvent, { kind: "read" }>>()({
+    kind: { values: ["read"] },
+    relativePath: "required",
+    startLine: "required",
+    endLine: "required",
+  }),
+  edit: shape<Extract<AgentEvent, { kind: "edit" }>>()({
+    kind: { values: ["edit"] },
+    relativePath: "required",
+    change: "required",
+    before: "nullable",
+    after: "nullable",
+  }),
+  command: shape<Extract<AgentEvent, { kind: "command" }>>()({
+    kind: { values: ["command"] },
+    argv: "required",
+    tests: "required",
+    outcome: "required",
+    network: "required",
+  }),
+  modelCall: shape<Extract<AgentEvent, { kind: "modelCall" }>>()({
+    kind: { values: ["modelCall"] },
+    number: "required",
+    sources: "required",
+    inputTokens: "nullable",
+    outputTokens: "nullable",
+  }),
+  refused: shape<Extract<AgentEvent, { kind: "refused" }>>()({
+    kind: { values: ["refused"] },
+    tool: "required",
+    reason: { values: agentRefusals },
+  }),
+  error: shape<Extract<AgentEvent, { kind: "error" }>>()({
+    kind: { values: ["error"] },
+    code: { values: errors.agent },
+  }),
+  review: shape<Extract<AgentEvent, { kind: "review" }>>()({
+    kind: { values: ["review"] },
+    reason: "required",
+    files: "required",
+    untrackedChanges: "required",
+    verification: "required",
+    sandboxed: "nullable",
+    summary: "nullable",
+  }),
+  finished: shape<Extract<AgentEvent, { kind: "finished" }>>()({
+    kind: { values: ["finished"] },
+    outcome: { values: ["keep", "rollBack"] },
+    report: "nullable",
+  }),
+} satisfies Record<AgentEvent["kind"], Spec>;
+const agentRecoveryShapes = {
+  list: shape<Extract<AgentRecoveryReply, { kind: "list" }>>()({
+    kind: { values: ["list"] },
+    tasks: "required",
+  }),
+  resolved: shape<Extract<AgentRecoveryReply, { kind: "resolved" }>>()({
+    kind: { values: ["resolved"] },
+    report: "nullable",
+  }),
+} satisfies Record<AgentRecoveryReply["kind"], Spec>;
+
 const {
+  AgentEvent: agentEventCases,
+  AgentRecoveryReply: agentRecoveryCases,
   RecoveryRequest: recoveryRequestCases,
   RecoveryReply: recoveryReplyCases,
   ...ordinaryCases
 } = fixture.payloads;
 
-const payloads: Record<
-  Exclude<keyof typeof fixture.payloads, RecoveryPayload>,
-  Spec
-> = {
+const payloads: Record<keyof typeof ordinaryCases, Spec> = {
   WorkspaceDescriptor: shape<WorkspaceDescriptor>()({
     id: "required",
     name: "required",
@@ -584,6 +711,42 @@ describe("IPC contract fixtures", () => {
       expect(problems).toEqual([]);
     },
   );
+
+  it("covers each supervised agent event, refusal and recovery reply", () => {
+    expect(
+      sorted([...new Set(agentEventCases.map(({ kind }) => kind))]),
+    ).toEqual(sorted(Object.keys(agentEventShapes)));
+    expect(sorted(agentRecoveryCases.map(({ kind }) => kind))).toEqual(
+      sorted(Object.keys(agentRecoveryShapes)),
+    );
+    expect(
+      sorted(
+        agentEventCases.flatMap((event) =>
+          event.kind === "refused" && event.reason
+            ? [event.reason as string]
+            : [],
+        ),
+      ),
+    ).toEqual(sorted(agentRefusals));
+    for (const event of agentEventCases) {
+      expect(
+        mismatches(
+          event,
+          agentEventShapes[event.kind as AgentEvent["kind"]],
+          event.kind,
+        ),
+      ).toEqual([]);
+    }
+    for (const reply of agentRecoveryCases) {
+      expect(
+        mismatches(
+          reply,
+          agentRecoveryShapes[reply.kind as AgentRecoveryReply["kind"]],
+          reply.kind,
+        ),
+      ).toEqual([]);
+    }
+  });
 
   it("draft journal requests and replies satisfy each variant contract", () => {
     expect(sorted(recoveryRequestCases.map(({ action }) => action))).toEqual(

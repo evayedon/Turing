@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-agent"
+description = "Run, stop and review one supervised agent task, report dirty editor files, and recover unfinished agent checkpoints."
+commands.allow = ["agent_start", "agent_submit_plan", "agent_stop", "agent_review", "agent_dirty_files", "agent_review_file", "agent_recovery"]
