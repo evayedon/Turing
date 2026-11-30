@@ -182,6 +182,15 @@ export function Workbench() {
         : nativeProblems,
     [language.batches, compiler, monacoBatches, editor.tabs, nativeProblems],
   );
+  const agentDirtyPaths = useMemo(
+    () =>
+      editor.tabs.flatMap((tab) =>
+        tab.source.kind === "workspace" && isDirty(tab)
+          ? [tab.source.relativePath]
+          : [],
+      ),
+    [editor.tabs],
+  );
   const tabOrder = editor.tabs.map(({ key }) => key);
   const navigable = orderProblems(problems, tabOrder);
   const lastProblem = useRef<string>(undefined);
@@ -950,6 +959,10 @@ export function Workbench() {
               }
               clearAttachment={() => setAskAttachment(undefined)}
               focusRequest={askFocus}
+              dirtyPaths={agentDirtyPaths}
+              openFile={(path) => {
+                void editor.open(path);
+              }}
               openSource={(source) =>
                 editor.openWorkspaceRevision(
                   source.relativePath,

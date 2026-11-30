@@ -1,3 +1,4 @@
+import { AgentPanel } from "../agent/AgentPanel";
 import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import type { AskEvent, AskLocalStatus, AskSource } from "@turing/contracts";
@@ -72,15 +73,7 @@ const SUGGESTIONS = [
   "What does the main entry point do?",
 ];
 
-export function AskPanel({
-  workspaceId,
-  workspacePath,
-  visible = true,
-  openSource,
-  attachment,
-  clearAttachment,
-  focusRequest = 0,
-}: {
+type AskPanelProps = {
   workspaceId: string;
   workspacePath?: string;
   visible?: boolean;
@@ -90,7 +83,88 @@ export function AskPanel({
   clearAttachment?: () => void;
   /** Focuses the composer whenever it changes. */
   focusRequest?: number;
-}) {
+  dirtyPaths?: string[];
+  openFile?: (relativePath: string) => void;
+};
+
+const EMPTY_DIRTY_PATHS: string[] = [];
+
+export function AskPanel(props: AskPanelProps) {
+  const [mode, setMode] = useState(
+    () =>
+      loadProjectAsk(props.workspacePath).preferences.assistantMode ?? "ask",
+  );
+  const [agentBusy, setAgentBusy] = useState(false);
+  const group = useId();
+  function choose(next: "ask" | "agent") {
+    setMode(next);
+    if (props.workspacePath) {
+      try {
+        updateProjectAsk(props.workspacePath, (current) => ({
+          ...current,
+          preferences: { ...current.preferences, assistantMode: next },
+        }));
+      } catch {
+        // The mode remains usable when storage is unavailable.
+      }
+    }
+  }
+  return (
+    <div className="assistant-workbench">
+      <div
+        className="assistant-modes"
+        role="radiogroup"
+        aria-label="Assistant mode"
+      >
+        <label>
+          <input
+            type="radio"
+            name={group}
+            checked={mode === "ask"}
+            disabled={agentBusy}
+            onChange={() => choose("ask")}
+          />{" "}
+          Ask
+        </label>
+        <label>
+          <input
+            type="radio"
+            name={group}
+            checked={mode === "agent"}
+            onChange={() => choose("agent")}
+          />{" "}
+          Agent
+        </label>
+      </div>
+      <div className="assistant-view" hidden={mode !== "ask"}>
+        <AskModePanel
+          {...props}
+          visible={props.visible !== false && mode === "ask"}
+        />
+      </div>
+      {mode === "agent" && (
+        <div className="assistant-view">
+          <AgentPanel
+            workspaceId={props.workspaceId}
+            dirtyPaths={props.dirtyPaths ?? EMPTY_DIRTY_PATHS}
+            openFile={props.openFile}
+            activeChanged={setAgentBusy}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AskModePanel({
+  workspaceId,
+  workspacePath,
+  visible = true,
+  openSource,
+  attachment,
+  clearAttachment,
+  focusRequest = 0,
+}: AskPanelProps) {
   const questionField = useId();
   const modelField = useId();
   const active = useRef<string>(undefined);
@@ -218,7 +292,12 @@ export function AskPanel({
   }
 
   function savePreferences(next: AskPreferences) {
-    if (persist((current) => ({ ...current, preferences: next }))) {
+    if (
+      persist((current) => ({
+        ...current,
+        preferences: { ...current.preferences, ...next },
+      }))
+    ) {
       setPreferences(next);
       setNotice("Conventions saved.");
     }

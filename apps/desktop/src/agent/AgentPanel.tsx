@@ -1,0 +1,423 @@
+import { useEffect, useId, useState } from "react";
+import type { AgentEvent, AgentRequest } from "@turing/contracts";
+import { budgetUsage } from "../ask/AskPreferences";
+import { loadCloudBudget } from "../ask/ask-history";
+import { useAgentTask } from "./use-agent-task";
+import "./agent-panel.css";
+
+type Plan = Extract<AgentEvent, { kind: "plan" }>;
+
+export function AgentPanel({
+  workspaceId,
+  dirtyPaths,
+  openFile,
+  activeChanged,
+}: {
+  workspaceId: string;
+  dirtyPaths: string[];
+  openFile?: (path: string) => void;
+  activeChanged: (busy: boolean) => void;
+}) {
+  const agent = useAgentTask(workspaceId, dirtyPaths);
+  const { state } = agent;
+  const [task, setTask] = useState("");
+  const [model, setModel] = useState<AgentRequest["modelId"]>(
+    "openrouter-qwen3-coder",
+  );
+  const [confirmation, setConfirmation] = useState<string>();
+  const busy =
+    state.phase === "planning" ||
+    state.phase === "awaitingPlan" ||
+    state.phase === "executing" ||
+    state.phase === "review";
+  const status = agent.stopping
+    ? "Stopping agent…"
+    : state.review?.reason.kind === "cancelled" || state.error === "CANCELLED"
+      ? "Agent stopped"
+      : {
+          idle: "",
+          planning: "Planning…",
+          awaitingPlan: "Awaiting plan approval",
+          executing: "Agent working…",
+          review: "Ready for review",
+          finished: "Agent finished",
+          failed: errorMessage(state.error),
+        }[state.phase];
+  const field = useId();
+  const select = useId();
+
+  function start() {
+    activeChanged(true);
+    agent.start(task.trim(), model);
+    setConfirmation(undefined);
+  }
+  // Keep the mode locked until the task no longer has a live decision.
+  useEffect(() => {
+    activeChanged(busy);
+  }, [activeChanged, busy]);
+
+  return (
+    <section className="agent-panel" aria-label="Supervised agent">
+      <div className="agent-activity">
+        <p role="status" className="agent-status">
+          {status}
+        </p>
+        {agent.actionError && <p role="alert">{agent.actionError}</p>}
+        <Timeline events={state.entries} openFile={openFile} />
+        {state.phase === "awaitingPlan" && state.plan && (
+          <PlanCard
+            key={state.taskId}
+            plan={state.plan}
+            submitting={agent.submitting || agent.stopping}
+            submit={agent.submitPlan}
+          />
+        )}
+      </div>
+      <form
+        className="agent-composer"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (!task.trim() || busy) return;
+          const budget = budgetUsage(loadCloudBudget());
+          if (
+            model === "openrouter-qwen3-coder" &&
+            budget.exceeded &&
+            !confirmation
+          ) {
+            setConfirmation(budget.amount);
+            return;
+          }
+          start();
+        }}
+      >
+        {confirmation && (
+          <div role="group" aria-label="Cloud budget reached">
+            <p>Today&apos;s cloud budget is used: {confirmation}.</p>
+            <button type="button" onClick={() => setConfirmation(undefined)}>
+              Cancel
+            </button>
+            <button type="submit">Start anyway</button>
+          </div>
+        )}
+        <label htmlFor={field}>Describe a feature</label>
+        <textarea
+          id={field}
+          rows={3}
+          maxLength={4000}
+          value={task}
+          disabled={busy}
+          onChange={(event) => {
+            setTask(event.currentTarget.value);
+            setConfirmation(undefined);
+          }}
+        />
+        <div className="agent-controls">
+          <label className="visually-hidden" htmlFor={select}>
+            Agent model
+          </label>
+          <select
+            id={select}
+            value={model}
+            disabled={busy}
+            onChange={(event) => {
+              setModel(
+                event.currentTarget.value === "llama.cpp"
+                  ? "llama.cpp"
+                  : "openrouter-qwen3-coder",
+              );
+              setConfirmation(undefined);
+            }}
+          >
+            <option value="openrouter-qwen3-coder">
+              Qwen3-Coder via OpenRouter
+            </option>
+            <option value="llama.cpp">llama.cpp</option>
+          </select>
+          {busy && state.phase !== "review" ? (
+            <button
+              type="button"
+              onClick={agent.stop}
+              disabled={agent.stopping}
+            >
+              Stop
+            </button>
+          ) : (
+            <button
+              type="submit"
+              disabled={busy || !task.trim() || !!confirmation}
+            >
+              Start agent
+            </button>
+          )}
+        </div>
+      </form>
+    </section>
+  );
+}
+
+function PlanCard({
+  plan,
+  submitting,
+  submit,
+}: {
+  plan: Plan;
+  submitting: boolean;
+  submit: ReturnType<typeof useAgentTask>["submitPlan"];
+}) {
+  const [verification, setVerification] = useState(
+    plan.verification?.join("\n") ?? "",
+  );
+  const [network, setNetwork] = useState(false);
+  const field = useId();
+  return (
+    <form
+      className="agent-plan"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void submit({
+          verification: verification.trim()
+            ? verification.replace(/\r\n/g, "\n").split("\n")
+            : null,
+          allowNetwork: network,
+        });
+      }}
+    >
+      <h3>{plan.plan.summary}</h3>
+      <ol>
+        {plan.plan.steps.map((step, i) => (
+          <li key={i}>{step}</li>
+        ))}
+      </ol>
+      {plan.plan.files.length > 0 && (
+        <ul aria-label="Expected files">
+          {plan.plan.files.map((file, i) => (
+            <li key={i}>
+              <code>{file}</code>
+            </li>
+          ))}
+        </ul>
+      )}
+      <p>
+        {plan.limits.modelCalls} model calls · {plan.limits.toolCalls} tool
+        calls · {plan.limits.totalTokens.toLocaleString()} tokens ·{" "}
+        {plan.limits.wallClockSecs}s total · {plan.limits.commandSecs}s per
+        command
+      </p>
+      {plan.cloud && (
+        <p>
+          {plan.cloud.provider} · {plan.cloud.model} ·{" "}
+          {plan.cloud.maxTokens.toLocaleString()} token cap
+        </p>
+      )}
+      <label htmlFor={field}>Verification command</label>
+      <textarea
+        id={field}
+        rows={4}
+        value={verification}
+        disabled={submitting}
+        onChange={(e) => setVerification(e.currentTarget.value)}
+      />
+      <small>Enter one argument per line.</small>
+      <label>
+        <input
+          type="checkbox"
+          role="switch"
+          checked={network}
+          disabled={submitting}
+          onChange={(e) => setNetwork(e.currentTarget.checked)}
+        />{" "}
+        Allow network for tests
+      </label>
+      <button type="submit" disabled={submitting}>
+        Review and approve…
+      </button>
+    </form>
+  );
+}
+
+function Timeline({
+  events,
+  openFile,
+}: {
+  events: AgentEvent[];
+  openFile?: (path: string) => void;
+}) {
+  const rows = [];
+  for (let i = 0; i < events.length; i++) {
+    const event = events[i];
+    if (event.kind === "read") {
+      const reads = [event];
+      const first = i;
+      while (events[i + 1]?.kind === "read") {
+        const next = events[++i];
+        if (next.kind === "read") reads.push(next);
+      }
+      rows.push(
+        <li key={first}>
+          <details>
+            <summary>
+              Read {reads.length} {reads.length === 1 ? "file" : "files"}
+            </summary>
+            <ul>
+              {reads.map((read, n) => (
+                <li key={n}>
+                  {read.relativePath}:{read.startLine}–{read.endLine}
+                </li>
+              ))}
+            </ul>
+          </details>
+        </li>,
+      );
+      continue;
+    }
+    switch (event.kind) {
+      case "plan":
+        rows.push(<li key={i}>Plan proposed · {event.plan.summary}</li>);
+        break;
+      case "executing":
+        rows.push(
+          <li key={i}>
+            {event.sandbox.sandboxed
+              ? event.sandbox.label
+              : "Tests are not sandboxed on this machine."}
+            {!event.sandbox.sandboxed && <div>{event.sandbox.label}</div>}
+            <div>Test network {event.network ? "on" : "off"}</div>
+          </li>,
+        );
+        break;
+      case "edit":
+        rows.push(
+          <li key={i}>
+            <details>
+              <summary>
+                {event.change} · {event.relativePath}
+              </summary>
+              <pre>{inlineDiff(event.before, event.after)}</pre>
+              {openFile && event.change !== "deleted" && (
+                <button
+                  type="button"
+                  onClick={() => openFile(event.relativePath)}
+                >
+                  Open file
+                </button>
+              )}
+            </details>
+          </li>,
+        );
+        break;
+      case "command":
+        rows.push(
+          <li key={i}>
+            <details>
+              <summary>
+                <code>
+                  {event.argv.map((arg) => JSON.stringify(arg)).join(" ")}
+                </code>
+                {event.outcome.cancelled
+                  ? " · cancelled"
+                  : event.outcome.timedOut
+                    ? " · timed out"
+                    : ` · exit ${event.outcome.exitCode ?? "unavailable"}`}
+              </summary>
+              <p>
+                {event.outcome.sandboxed ? "Sandboxed" : "Unsandboxed"} ·
+                network {event.network ? "on" : "off"}
+              </p>
+              <pre>
+                {event.outcome.stdout}
+                {event.outcome.stderr}
+              </pre>
+              {event.outcome.truncated && <p>Output truncated</p>}
+            </details>
+          </li>,
+        );
+        break;
+      case "approval":
+        rows.push(
+          <li key={i}>
+            {event.granted ? "Allowed once" : "Denied"} · {event.summary}
+          </li>,
+        );
+        break;
+      case "modelCall":
+        rows.push(
+          <li key={i}>
+            <details>
+              <summary>
+                Call {event.number} · {event.sources.length} files
+                {event.inputTokens !== null && event.outputTokens !== null
+                  ? ` · ${event.inputTokens.toLocaleString()} in / ${event.outputTokens.toLocaleString()} out tokens`
+                  : ""}
+              </summary>
+              <ul>
+                {event.sources.map((source, n) => (
+                  <li key={n}>
+                    {source.relativePath}:{source.startLine}–{source.endLine}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          </li>,
+        );
+        break;
+      case "refused":
+        rows.push(
+          <li key={i}>
+            {event.tool} refused ·{" "}
+            {event.reason.toLowerCase().replaceAll("_", " ")}
+          </li>,
+        );
+        break;
+      case "error":
+        rows.push(<li key={i}>{errorMessage(event.code)}</li>);
+        break;
+      default:
+        break;
+    }
+  }
+  return (
+    <ol className="agent-timeline" aria-label="Agent activity">
+      {rows}
+    </ol>
+  );
+}
+
+function inlineDiff(before: string | null, after: string | null) {
+  const previous = before?.split("\n") ?? [];
+  const current = after?.split("\n") ?? [];
+  let start = 0;
+  let end = 0;
+  while (start < previous.length && previous[start] === current[start]) start++;
+  while (
+    end < Math.min(previous.length, current.length) - start &&
+    previous[previous.length - 1 - end] === current[current.length - 1 - end]
+  )
+    end++;
+  return [
+    ...previous.slice(Math.max(0, start - 2), start).map((line) => ` ${line}`),
+    ...previous.slice(start, previous.length - end).map((line) => `-${line}`),
+    ...current.slice(start, current.length - end).map((line) => `+${line}`),
+    ...current
+      .slice(current.length - end, current.length - end + 2)
+      .map((line) => ` ${line}`),
+  ].join("\n");
+}
+
+function errorMessage(code: string | undefined) {
+  switch (code) {
+    case "PLAN_DECLINED":
+      return "Plan declined";
+    case "CLOUD_CONSENT_DECLINED":
+      return "Cloud access declined";
+    case "CLOUD_KEY_REQUIRED":
+      return "Save an OpenRouter API key in Ask to use this model.";
+    case "MODEL_CANNOT_CALL_TOOLS":
+      return "The local model does not support tool calling.";
+    case "MODEL_UNAVAILABLE":
+      return "The local model is unavailable.";
+    case "BUSY":
+      return "An agent task is already active for this workspace.";
+    default:
+      return "The agent task could not continue.";
+  }
+}

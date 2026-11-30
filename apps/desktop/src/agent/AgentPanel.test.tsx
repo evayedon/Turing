@@ -1,0 +1,215 @@
+// @vitest-environment jsdom
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { AgentEvent } from "@turing/contracts";
+import { AskPanel } from "../ask/AskPanel";
+import {
+  startAgent,
+  submitAgentPlan,
+  reportDirtyFiles,
+  stopAgent,
+} from "./agent-ipc";
+import { agentReducer, idleAgentTask } from "./use-agent-task";
+
+vi.mock("./agent-ipc", () => ({
+  startAgent: vi.fn(() => new Promise(() => {})),
+  submitAgentPlan: vi.fn(async () => {}),
+  reportDirtyFiles: vi.fn(async () => {}),
+  stopAgent: vi.fn(async () => {}),
+  reviewAgent: vi.fn(async () => {}),
+}));
+vi.mock("../ask/ask-ipc", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../ask/ask-ipc")>()),
+  cloudCredential: vi.fn(async () => false),
+  localAskStatus: vi.fn(async () => "ready"),
+}));
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  // jsdom lacks CSS.escape, and user-event uses it for native radio groups.
+  if (!globalThis.CSS)
+    vi.stubGlobal("CSS", { escape: (value: string) => value });
+});
+afterEach(() => {
+  cleanup();
+  localStorage.clear();
+  vi.unstubAllGlobals();
+});
+
+const props = {
+  workspaceId: "ws",
+  workspacePath: "/project",
+  openSource: vi.fn(),
+};
+const plan: AgentEvent = {
+  kind: "plan",
+  plan: {
+    summary: "Fix the sum",
+    steps: ["Change the function"],
+    files: ["src/sum.js"],
+  },
+  verification: ["npm", "test"],
+  limits: {
+    modelCalls: 30,
+    totalTokens: 400000,
+    toolCalls: 60,
+    wallClockSecs: 1200,
+    commandSecs: 300,
+  },
+  cloud: null,
+};
+
+function emit(event: AgentEvent) {
+  const call = vi.mocked(startAgent).mock.lastCall;
+  if (!call) throw new Error("Expected a running agent");
+  act(() => call[2](event));
+}
+
+async function start() {
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("radio", { name: "Agent" }));
+  await user.type(
+    screen.getByRole("textbox", { name: "Describe a feature" }),
+    "Fix the sum",
+  );
+  await user.click(screen.getByRole("button", { name: "Start agent" }));
+  return user;
+}
+
+it("changes assistant mode with the keyboard and remembers it for the workspace", async () => {
+  const ui = render(<AskPanel {...props} />);
+  const user = userEvent.setup();
+  const ask = screen.getByRole("radio", { name: "Ask" });
+  ask.focus();
+  await user.keyboard("{ArrowRight}");
+  expect(screen.getByRole("radio", { name: "Agent" })).toHaveProperty(
+    "checked",
+    true,
+  );
+  expect(
+    screen.getByRole("textbox", { name: "Describe a feature" }),
+  ).toBeTruthy();
+  const model = screen.getByRole("combobox", { name: "Agent model" });
+  expect(model).toHaveProperty("value", "openrouter-qwen3-coder");
+  expect(
+    screen.getAllByRole("option").map((option) => option.textContent),
+  ).toEqual(["Qwen3-Coder via OpenRouter", "llama.cpp"]);
+  ui.unmount();
+  render(<AskPanel {...props} />);
+  expect(screen.getByRole("radio", { name: "Agent" })).toHaveProperty(
+    "checked",
+    true,
+  );
+});
+
+it("submits adjusted argv and network to the native plan dialog and updates dirty paths", async () => {
+  const ui = render(<AskPanel {...props} dirtyPaths={["src/a.js"]} />);
+  const user = await start();
+  const id = vi.mocked(startAgent).mock.lastCall?.[0];
+  emit({ kind: "planning" });
+  emit(plan);
+  ui.rerender(<AskPanel {...props} dirtyPaths={["src/b.js"]} />);
+  await waitFor(() =>
+    expect(reportDirtyFiles).toHaveBeenLastCalledWith(id, ["src/b.js"]),
+  );
+  const command = screen.getByRole("textbox", { name: "Verification command" });
+  await user.clear(command);
+  await user.type(command, "pnpm{Enter}test{Enter}--{Enter}-u");
+  await user.click(
+    screen.getByRole("switch", { name: "Allow network for tests" }),
+  );
+  await user.click(screen.getByRole("button", { name: "Review and approve…" }));
+  await waitFor(() =>
+    expect(submitAgentPlan).toHaveBeenCalledWith(id, {
+      verification: ["pnpm", "test", "--", "-u"],
+      allowNetwork: true,
+    }),
+  );
+});
+
+it("renders supervised activity and announces a stopped task", async () => {
+  render(<AskPanel {...props} />);
+  const user = await start();
+  emit({
+    kind: "executing",
+    network: false,
+    sandbox: { sandboxed: false, label: "Unavailable" },
+  });
+  emit({ kind: "read", relativePath: "one.js", startLine: 1, endLine: 1 });
+  emit({ kind: "read", relativePath: "two.js", startLine: 1, endLine: 2 });
+  emit({
+    kind: "edit",
+    relativePath: "one.js",
+    change: "modified",
+    before: "wrong",
+    after: "fixed",
+  });
+  emit({
+    kind: "command",
+    argv: ["npm", "test"],
+    tests: true,
+    network: false,
+    outcome: {
+      exitCode: 1,
+      timedOut: false,
+      cancelled: false,
+      truncated: false,
+      stdout: "",
+      stderr: "Test failed",
+      sandboxed: false,
+    },
+  });
+  emit({
+    kind: "modelCall",
+    number: 3,
+    inputTokens: 1204,
+    outputTokens: 311,
+    sources: [
+      { relativePath: "one.js", version: "v", startLine: 1, endLine: 1 },
+      { relativePath: "two.js", version: "v", startLine: 1, endLine: 2 },
+    ],
+  });
+  expect(
+    screen.getByText("Tests are not sandboxed on this machine."),
+  ).toBeTruthy();
+  expect(screen.getByText("Read 2 files").closest("details")?.open).toBe(false);
+  expect(screen.getByText(/\+fixed/)).toBeTruthy();
+  expect(screen.getByText(/exit 1/)).toBeTruthy();
+  expect(screen.getByText(/Call 3 · 2 files/)).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Stop" }));
+  expect(stopAgent).toHaveBeenCalled();
+  emit({
+    kind: "review",
+    reason: { kind: "cancelled" },
+    files: [],
+    untrackedChanges: [],
+    verification: { status: "notRun" },
+    sandboxed: null,
+    summary: null,
+  });
+  expect(screen.getByRole("status", { name: "" }).textContent).toBe(
+    "Agent stopped",
+  );
+});
+
+it("reduces events into the current task phase and measured token count", () => {
+  const state = agentReducer(idleAgentTask, plan);
+  expect(state.phase).toBe("awaitingPlan");
+  expect(state.plan).toEqual(plan);
+  const called = agentReducer(state, {
+    kind: "modelCall",
+    number: 1,
+    inputTokens: 100,
+    outputTokens: 20,
+    sources: [],
+  });
+  expect(called.tokens).toBe(120);
+  expect(
+    agentReducer(called, { kind: "finished", outcome: "keep", report: null })
+      .phase,
+  ).toBe("finished");
+  expect(
+    agentReducer(called, { kind: "error", code: "INFERENCE_FAILED" }).error,
+  ).toBe("INFERENCE_FAILED");
+});

@@ -13,6 +13,7 @@ export interface SavedTurn {
 }
 
 export interface AskPreferences {
+  assistantMode?: "ask" | "agent";
   modelId: string;
   conventions: string;
 }
@@ -144,6 +145,9 @@ export function loadProjectAsk(path: string | undefined): ProjectAsk {
       )
         ? {
             modelId: String(prefs.modelId),
+            ...(prefs.assistantMode === "agent"
+              ? { assistantMode: "agent" as const }
+              : {}),
             conventions: prefs.conventions.slice(0, 256),
           }
         : defaultPreferences;

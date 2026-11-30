@@ -1,0 +1,108 @@
+.assistant-modes {
+  display: flex;
+  gap: var(--nebula-s3);
+  padding: var(--nebula-s2) var(--nebula-s3);
+  border-bottom: 1px solid var(--nebula-border);
+}
+.assistant-modes label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--nebula-s1);
+  cursor: pointer;
+}
+.assistant-view {
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+}
+.agent-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  font-size: var(--nebula-sm);
+}
+.agent-panel :where(button, select, input, textarea, summary):focus-visible,
+.assistant-modes input:focus-visible {
+  outline: var(--nebula-focus);
+  outline-offset: 2px;
+}
+.agent-activity {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: var(--nebula-s3);
+}
+.agent-status {
+  color: var(--nebula-text);
+}
+.agent-status:empty {
+  display: none;
+}
+.agent-timeline {
+  list-style: none;
+  padding: 0 0 0 var(--nebula-s2);
+  border-inline-start: 1px solid var(--nebula-border);
+  overflow-wrap: anywhere;
+}
+.agent-timeline > li {
+  padding-block: var(--nebula-s1);
+  color: var(--nebula-muted);
+}
+.agent-panel summary {
+  cursor: pointer;
+  color: var(--nebula-text);
+}
+.agent-panel pre {
+  overflow: auto;
+  max-block-size: 15rem;
+  white-space: pre-wrap;
+}
+.agent-plan,
+.agent-composer {
+  display: grid;
+  gap: var(--nebula-s2);
+  padding: var(--nebula-s3);
+  border: 1px solid var(--nebula-border);
+}
+.agent-plan :where(h3, p, ul, ol),
+.agent-composer p {
+  margin: 0;
+}
+.agent-composer {
+  border-width: 1px 0 0;
+}
+.agent-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--nebula-s2);
+}
+.agent-controls select {
+  min-width: 0;
+}
+.agent-panel textarea {
+  resize: vertical;
+  min-width: 0;
+}
+.agent-panel :where(textarea, select, button) {
+  font: inherit;
+  color: var(--nebula-text);
+  background: var(--nebula-active);
+  border: 1px solid var(--nebula-border);
+  border-radius: var(--nebula-overlay-radius);
+  padding: var(--nebula-s1) var(--nebula-s2);
+}
+.agent-panel button:disabled {
+  opacity: 0.55;
+}
+.assistant-workbench {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: calc(100% - 32px);
+}
+.assistant-view:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+}
