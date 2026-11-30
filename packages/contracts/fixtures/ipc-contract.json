@@ -547,6 +547,9 @@
         }
       },
       {
+        "kind": "verifying"
+      },
+      {
         "kind": "approval",
         "reason": "unsandboxedTests",
         "summary": "cargo test",

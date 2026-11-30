@@ -1126,31 +1126,62 @@ streaming text only while the reader is at the bottom of the conversation.
 
 ### Supervised Agent (v0.3)
 
-_Implemented progressively by the v0.3 plan; check against the code._ The agent loop runs in the Rust host (SAD ADR-011), with no separate runtime.
+The agent loop runs in the Rust host (SAD ADR-011). Turing AI offers separate
+**Ask** and **Agent** modes. The frontend sends requests through scoped Tauri
+commands and renders the Rust event stream.
 
 Modules under `apps/desktop/src-tauri/src/`:
 
-- `agent.rs`: `AgentService`, commands, events and errors.
-- `agent/policy.rs`: pure `decide()`, command classification, secret and build-config path lists.
-- `agent/checkpoint.rs`: durable manifest and blobs, rollback, crash recovery.
-- `agent/model.rs`: OpenAI-compatible tool-call client.
-- `agent/tools.rs`: strict tool parsing and execution.
-- `agent/task.rs`: state machine, limits and the loop.
-- `agent/approval.rs`: native approval dialogs.
-- `execution/argv.rs` and `execution/sandbox.rs`: argv runner and test sandbox.
-- `workspace/agent.rs`: registry methods for agent writes.
+- `agent.rs` defines events and errors. `agent/service.rs` binds sessions and
+  recovery to the calling workbench and approved workspace identity.
+- `agent/policy.rs` owns tool decisions, command classification, and secret
+  and build-configuration rules.
+- `agent/model.rs` handles OpenAI-compatible tool calls.
+- `agent/tools.rs` validates tool arguments. `agent/task.rs` and
+  `agent/task/workspace_tools.rs` run the task and execute authorized actions.
+- `agent/approval.rs` shows native approval dialogs.
+- `agent/checkpoint.rs` stores the manifest and original file bytes.
+  `workspace/agent.rs` provides the scoped workspace file operations.
+- `execution/argv.rs` and `execution/sandbox.rs` run commands with structured
+  arguments, a stripped environment, bounded output, and a timeout.
 
-Policy-gate rule: every tool call passes one Rust policy gate. Model text, file contents and tool output never change a decision, and approvals are native dialogs that the webview cannot grant.
+Every tool call passes the Rust policy gate. Only native dialogs grant
+approvals. In cloud mode, task consent precedes model calls. The timeline
+records the files and ranges sent for each call and the provider's measured
+token usage.
 
-Checkpoints are stored before each first write to a path, under `<app_local_data_dir>/agent-checkpoints/<task-id>/`.
+Rust creates checkpoints under
+`<app_local_data_dir>/agent-checkpoints/<task-id>/` and records each
+original before the first edit. The review shows checkpoint-backed diffs,
+the latest applicable verification result, and files changed outside the
+agent edit operations. **Keep** discards the checkpoint. **Roll back** checks
+file versions and asks before replacing later user changes. Interrupted
+checkpoints are offered for recovery when their workspace opens again.
 
-Test runs are sandboxed per OS: macOS `sandbox-exec` profile; Linux bubblewrap (network namespace, read-only binds), otherwise Landlock, disclosed as "Landlock (network: TCP only)"; Windows AppContainer. The plan dialog shows the mechanism label. Without a sandbox, each run needs a native approval that says it is unsandboxed. Node-family programs always run unsandboxed on Windows.
+The native **Approve this agent plan?** dialog shows the adjusted argv and
+network setting. Rust checks the sandbox after approval, and the timeline
+reports the actual result. **Running tests…** is announced before verification
+starts. Each unsandboxed run requires its own native approval.
 
-- Network is off by default. With network on, the download caches (Cargo registry and git, npm and pnpm stores and caches, pip, Go modules) become writable; offline they are read-only.
-- `.git`, at any depth and in any case, is read-only inside the sandbox (a deny rule on macOS, read-only binds under bubblewrap, a deny ACE plus no delete-child right on its parent on Windows). Landlock cannot carve it out, so a workspace with `.git` needs bubblewrap.
-- A file in the workspace hard-linked to a name outside it (a pnpm store file) is read-only: a per-file deny rule on macOS, a read-only bind under bubblewrap. Landlock refuses such a workspace and Windows refuses any hard link.
-- Windows adds ACEs only in the user profile, the workspace and the task directory. A program elsewhere keeps its ACL; if the container cannot run it, the self-check fails and the run needs the unsandboxed approval.
-- Every end path (Keep, complete or partial rollback, crash recovery, a corrupt checkpoint) revokes the logged Windows grants and deletes the AppContainer profile before the grant log is deleted. A failed revocation keeps the log.
+- macOS uses a `sandbox-exec` profile with read-only toolchain access and
+  writable workspace and scratch directories. The shipped profile protects
+  Git metadata and workspace files hard-linked outside the granted scope.
+- Linux prefers bubblewrap and falls back to Landlock. Landlock requires
+  ABI 4+ for offline verification, with a supplemental socket filter. Git
+  metadata and externally linked workspace files require read-only mounts
+  through bubblewrap.
+- Windows AppContainer uses a per-task profile and job. Turing records
+  temporary grants before applying them to the workspace, scratch directory,
+  and eligible toolchain paths under the user profile. Revocation removes
+  the logged grants and profile before checkpoint removal. A failed
+  revocation keeps the log. Windows Git workspaces and Node-family programs
+  require the unsandboxed approval fallback.
+- Network is off by default. With network enabled, supported toolchain
+  download caches can be writable. The allowlist is platform-specific.
+
+The [native v0.3 acceptance checklist](testing/v0.3-acceptance.md) is the
+release gate. Three-platform CI covers automated tests and native lifecycle
+smoke checks.
 
 ### Model availability
 

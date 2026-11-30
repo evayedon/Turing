@@ -46,7 +46,10 @@ export function AgentPanel({
             idle: "",
             planning: "Planning…",
             awaitingPlan: "Awaiting plan approval",
-            executing: "Agent working…",
+            executing:
+              state.entries.at(-1)?.kind === "verifying"
+                ? "Running tests…"
+                : "Agent working…",
             review: "Ready for review",
             finished: "Agent finished",
             failed: errorMessage(state.error),

@@ -219,10 +219,12 @@ fn plan_edit_fail_fix_pass_review_rollback() {
         "modelCall",
         "edit",
         "modelCall",
+        "verifying",
         "command",
         "modelCall",
         "edit",
         "modelCall",
+        "verifying",
         "command",
         "modelCall",
         "review",
@@ -242,7 +244,7 @@ fn plan_edit_fail_fix_pass_review_rollback() {
     }
     if !sandboxed {
         for index in (0..expected.len()).rev() {
-            if expected[index] == "command" {
+            if expected[index] == "verifying" {
                 expected.insert(index, "approval");
             }
         }

@@ -768,6 +768,10 @@ impl Task<'_> {
             Action::RunCommand { argv }
         };
         self.authorize_action(phase, &action)?;
+        if tests {
+            self.emit(AgentEvent::Verifying)
+                .map_err(|_| ToolRefusal::Interrupted)?;
+        }
         let stopped = AtomicBool::new(false);
         let complete = AtomicBool::new(false);
         let (host, workspace, owner, id) = (

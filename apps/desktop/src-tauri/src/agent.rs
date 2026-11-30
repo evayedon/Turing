@@ -74,6 +74,7 @@ pub(crate) enum AgentEvent {
         network: bool,
         sandbox: SandboxView,
     },
+    Verifying,
     Approval {
         reason: &'static str,
         summary: String,
@@ -301,6 +302,7 @@ mod contract_tests {
                     label: "test fixture".into(),
                 },
             },
+            AgentEvent::Verifying,
             AgentEvent::Approval {
                 reason: "unsandboxedTests",
                 summary: "cargo test".into(),

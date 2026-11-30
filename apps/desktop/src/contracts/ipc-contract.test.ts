@@ -410,6 +410,9 @@ const agentRefusals = every<AgentRefusalCode>()([
   "INTERRUPTED",
 ]);
 const agentEventShapes = {
+  verifying: shape<Extract<AgentEvent, { kind: "verifying" }>>()({
+    kind: { values: ["verifying"] },
+  }),
   planning: shape<Extract<AgentEvent, { kind: "planning" }>>()({
     kind: { values: ["planning"] },
   }),

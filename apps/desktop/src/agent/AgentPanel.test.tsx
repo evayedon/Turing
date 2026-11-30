@@ -145,6 +145,8 @@ it("renders supervised activity and announces a stopped task", async () => {
     before: "wrong",
     after: "fixed",
   });
+  emit({ kind: "verifying" });
+  expect(screen.getByRole("status").textContent).toBe("Running tests…");
   emit({
     kind: "command",
     argv: ["npm", "test"],

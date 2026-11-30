@@ -105,6 +105,7 @@ export interface AgentRollbackReport {
 
 export type AgentEvent =
   | { kind: "planning" }
+  | { kind: "verifying" }
   | {
       kind: "plan";
       plan: AgentPlan;
