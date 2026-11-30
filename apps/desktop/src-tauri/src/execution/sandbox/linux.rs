@@ -362,10 +362,27 @@ impl Policy {
         for path in [&self.workspace, &self.temp] {
             command.arg("--bind").arg(path).arg(path);
         }
+        // Git finds `core.hooksPath` by path, and a read-only bind moves with a renamed
+        // ancestor, so renaming `tools` in `tools/hooks` would let a test recreate the path
+        // with its own hooks. Each directory between the workspace root and a hooks path is
+        // bound onto itself (still writable): a mount point cannot be renamed or removed
+        // (EBUSY). These come first because a bind would hide read-only binds beneath it.
+        let ancestors: std::collections::BTreeSet<&Path> = scan
+            .hooks
+            .iter()
+            .flat_map(|path| path.ancestors().skip(1))
+            .filter(|ancestor| ancestor.starts_with(&self.workspace) && *ancestor != self.workspace)
+            .collect();
+        for ancestor in ancestors {
+            if fs::symlink_metadata(ancestor).is_ok_and(|metadata| metadata.is_dir()) {
+                command.arg("--bind").arg(ancestor).arg(ancestor);
+            }
+        }
         // Later mounts cover earlier ones. Links with a protected name are skipped: binding
-        // one would mount its target, which may lie outside the workspace. A bind moves with
-        // a renamed ancestor, a mount point cannot itself be renamed or unlinked (EBUSY), and
-        // a nested namespace cannot unmount it, so no ancestor needs its own bind.
+        // one would mount its target, which may lie outside the workspace. A protected entry
+        // or shared file keeps its read-only bind when an ancestor is renamed, a mount point
+        // cannot itself be renamed or unlinked (EBUSY), and a nested namespace cannot unmount
+        // it. Git metadata moves with its repository, and a shared file is protected by inode.
         for path in scan.protected.iter().chain(&scan.shared) {
             if !fs::symlink_metadata(path)?.file_type().is_symlink() {
                 command.arg("--ro-bind").arg(path).arg(path);

@@ -1088,7 +1088,21 @@ mod conformance {
                 sandbox: Some(sandbox),
                 stopped: &AtomicBool::new(false),
             })
-            .unwrap()
+            .unwrap_or_else(|error| {
+                // Say why the sandbox refused, so a CI failure explains itself.
+                #[cfg(not(windows))]
+                let reason = format!(
+                    "{:?}",
+                    scan(
+                        &self.workspace.canonicalize().unwrap(),
+                        &self.temp.canonicalize().unwrap()
+                    )
+                    .err()
+                );
+                #[cfg(windows)]
+                let reason = "";
+                panic!("{argv:?} could not start in the sandbox: {error:?}; scan: {reason}")
+            })
         }
     }
 
@@ -1470,15 +1484,29 @@ mod conformance {
             assert!(result.exit_code.is_some_and(|code| code != 0), "{path:?}");
             assert_ne!(fs::read(&path).ok(), Some(b"probe".to_vec()), "{path:?}");
         }
-        // Renaming the hooks directory's parent must not free it either.
-        let rename_then_write = "const fs = require('fs'); \
+        // Renaming the hooks directory's parent must not free it either: neither through the
+        // new name nor by recreating the configured path with the test's own hook.
+        let rename_then_plant = "const fs = require('fs'); \
             try { fs.renameSync(process.argv[1], process.argv[2]); } catch {} \
-            fs.writeFileSync(process.argv[3], 'probe')";
-        let [from, to, write] =
-            ["tools", "moved", "moved/hooks/pre-commit"].map(|path| fixture.workspace.join(path));
-        let result = fixture.run(&sandbox, false, rename_then_write, &[&from, &to, &write]);
+            try { fs.writeFileSync(process.argv[3], 'probe'); } catch {} \
+            fs.mkdirSync(process.argv[4], { recursive: true }); \
+            fs.writeFileSync(process.argv[5], 'probe')";
+        let paths = [
+            "tools",
+            "moved",
+            "moved/hooks/pre-commit",
+            "tools/hooks",
+            "tools/hooks/pre-commit",
+        ]
+        .map(|path| fixture.workspace.join(path));
+        let args: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        let result = fixture.run(&sandbox, false, rename_then_plant, &args);
         assert!(result.exit_code.is_some_and(|code| code != 0));
-        assert!(!write.exists() && !fixture.workspace.join("tools/hooks/pre-commit").exists());
+        assert!(
+            fixture.workspace.join("tools/hooks").is_dir(),
+            "hooks moved"
+        );
+        assert!(!paths[1].exists() && !paths[4].exists());
         let ordinary = fixture.workspace.join("tools/notes.txt");
         let result = fixture.run(&sandbox, false, WRITE, &[&ordinary]);
         assert_eq!(result.exit_code, Some(0), "{}", result.stderr);
