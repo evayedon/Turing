@@ -56,15 +56,14 @@ const NETWORK: &str = r#"
     (subpath (string-append (param "HOME") "/go/pkg/mod")))
 "#;
 
-const PREFIX: &str = r#"
-(allow file-read* (subpath (param "PREFIX")))
-"#;
-
-// Last, so it overrides the workspace write rule. A `.git` entry at any depth, in any case,
-// stays read-only: hooks or config planted there would run unsandboxed later.
-const GIT: &str = r##"
-(deny file-write* (require-all
-    (subpath (param "WORKSPACE")) (regex #"/\.[gG][iI][tT](/|$)")))
+// Last, so it overrides the workspace write rule. Every `protected_name` entry at any depth,
+// in any case, stays read-only, including against creation and renaming: hooks or config
+// planted there would run unsandboxed later.
+const PROTECTED: &str = r##"
+(deny file-write* (require-all (subpath (param "WORKSPACE")) (regex
+    #"/\.([gG][iI][tT]|[hH][uU][sS][kK][yY]|[gG][iI][tT][hH][oO][oO][kK][sS])(/|$)"
+    #"/\.?[lL][eE][fF][tT][hH][oO][oO][kK](-[lL][oO][cC][aA][lL])?\.[yY][aA]?[mM][lL](/|$)"
+    #"/\.[pP][rR][eE]-[cC][oO][mM][mM][iI][tT]-[cC][oO][nN][fF][iI][gG]\.[yY][aA]?[mM][lL](/|$)")))
 "##;
 
 fn directory_id(path: &Path) -> Option<(u64, u64)> {
@@ -92,7 +91,7 @@ pub(super) struct Policy {
     home: PathBuf,
     program: PathBuf,
     invocation: PathBuf,
-    prefix: Option<PathBuf>,
+    install: Vec<PathBuf>,
     network: bool,
 }
 
@@ -120,7 +119,7 @@ impl Policy {
             temp_id: directory_id(&temp)?,
             workspace,
             temp,
-            prefix: super::install_prefix(program, &home),
+            install: super::install_roots(program, &home),
             home,
             program: program.canonicalize().ok()?,
             invocation: program.to_path_buf(),
@@ -158,23 +157,47 @@ impl Policy {
         if self.network {
             profile.push_str(NETWORK);
         }
-        if self.prefix.is_some() {
-            profile.push_str(PREFIX);
-        }
-        profile.push_str(GIT);
         // Paths reach the profile only as parameters, never as profile text.
         let mut parameters = vec![
-            ("WORKSPACE".to_owned(), &self.workspace),
-            ("TASK_TMP".to_owned(), &self.temp),
-            ("HOME".to_owned(), &self.home),
-            ("PROGRAM".to_owned(), &self.program),
+            ("WORKSPACE".to_owned(), self.workspace.clone()),
+            ("TASK_TMP".to_owned(), self.temp.clone()),
+            ("HOME".to_owned(), self.home.clone()),
+            ("PROGRAM".to_owned(), self.program.clone()),
         ];
-        parameters.extend(self.prefix.iter().map(|path| ("PREFIX".to_owned(), path)));
-        if !scan.shared.is_empty() {
+        for (index, path) in self.install.iter().enumerate() {
+            profile.push_str(&format!(
+                "(allow file-read* (subpath (param \"INSTALL{index}\")))\n"
+            ));
+            parameters.push((format!("INSTALL{index}"), path.clone()));
+        }
+        profile.push_str(PROTECTED);
+        // A literal rule stops matching once an ancestor is renamed, so every directory
+        // between a root and a shared file or hooks directory is protected too; renaming one
+        // is a write to it. The roots stay writable, and their parents already are not.
+        let mut literals = std::collections::BTreeSet::new();
+        for path in scan.shared.iter().chain(&scan.hooks) {
+            let root = [&self.workspace, &self.temp]
+                .into_iter()
+                .find(|root| path.starts_with(root))
+                .ok_or_else(|| std::io::Error::other("protected path outside the roots"))?;
+            literals.extend(
+                path.ancestors()
+                    .take_while(|ancestor| ancestor != root)
+                    .map(Path::to_path_buf),
+            );
+        }
+        if literals.len() + scan.hooks.len() > super::MAX_PROTECTED_PATHS {
+            return Err(std::io::Error::other("too many paths to protect"));
+        }
+        if !literals.is_empty() {
             profile.push_str("(deny file-write*");
-            for (index, path) in scan.shared.iter().enumerate() {
-                profile.push_str(&format!(" (literal (param \"SHARED{index}\"))"));
-                parameters.push((format!("SHARED{index}"), path));
+            for (index, path) in literals.iter().enumerate() {
+                profile.push_str(&format!(" (literal (param \"LITERAL{index}\"))"));
+                parameters.push((format!("LITERAL{index}"), path.clone()));
+            }
+            for (index, path) in scan.hooks.iter().enumerate() {
+                profile.push_str(&format!(" (subpath (param \"HOOKS{index}\"))"));
+                parameters.push((format!("HOOKS{index}"), path.clone()));
             }
             profile.push_str(")\n");
         }
@@ -216,7 +239,7 @@ mod tests {
         let args: Vec<_> = command.get_args().collect();
         let profile = args[1].to_str().unwrap();
         assert!(!profile.contains("allow default"));
-        assert!(profile.contains("SHARED0"));
+        assert!(profile.contains("LITERAL0"));
         assert!(args
             .iter()
             .any(|arg| arg.to_str().unwrap().ends_with("/linked")));

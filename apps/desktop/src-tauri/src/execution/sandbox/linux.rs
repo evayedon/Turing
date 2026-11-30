@@ -11,7 +11,7 @@ use std::{
 };
 
 pub(super) const UNAVAILABLE: &str =
-    "Linux sandbox needs bubblewrap (or Landlock ABI 4+ for a folder without .git or shared hard links)";
+    "Linux sandbox needs bubblewrap (or Landlock ABI 4+ for a folder without Git, hook or shared hard-link files)";
 
 // Restrict host reads to system toolchains and named caches. In particular,
 // /run, /proc, /sys and a mirror of the host root would expose unrelated data.
@@ -181,7 +181,7 @@ impl Policy {
         };
         let mut reads: Vec<PathBuf> = SYSTEM_READS.iter().map(PathBuf::from).collect();
         reads.extend(named(HOME_READS));
-        reads.extend(super::install_prefix(program, &home));
+        reads.extend(super::install_roots(program, &home));
         let writes = if network {
             named(CACHE_WRITES).collect()
         } else {
@@ -226,12 +226,12 @@ impl Policy {
         let filter = socket_filter(self.network)?;
         match self.kind {
             Kind::Landlock(abi) => {
-                // Landlock only adds access beneath a path and cannot carve out `.git` or a
-                // shared file below the writable workspace, so it refuses such a workspace.
-                if !scan.git.is_empty() || !scan.shared.is_empty() {
+                // Landlock only adds access beneath a path and cannot carve out `.git`, hook
+                // files or a shared file below the writable workspace, so it refuses them.
+                if !scan.protected.is_empty() || !scan.shared.is_empty() || !scan.hooks.is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
-                        "Landlock cannot keep .git or shared hard links read-only",
+                        "Landlock cannot keep Git, hook or shared hard-link files read-only",
                     ));
                 }
                 let mut command = self.landlock(cwd, abi, args)?;
@@ -357,12 +357,31 @@ impl Policy {
         for path in [&self.workspace, &self.temp] {
             command.arg("--bind").arg(path).arg(path);
         }
-        // Later mounts cover earlier ones. Directory links named `.git` are skipped: binding
-        // one would mount its target, which may lie outside the workspace.
-        for path in scan.git.iter().chain(&scan.shared) {
+        // Later mounts cover earlier ones. Links with a protected name are skipped: binding
+        // one would mount its target, which may lie outside the workspace. A bind moves with
+        // a renamed ancestor, a mount point cannot itself be renamed or unlinked (EBUSY), and
+        // a nested namespace cannot unmount it, so no ancestor needs its own bind.
+        for path in scan.protected.iter().chain(&scan.shared) {
             if !fs::symlink_metadata(path)?.file_type().is_symlink() {
                 command.arg("--ro-bind").arg(path).arg(path);
             }
+        }
+        for path in &scan.hooks {
+            if scan
+                .protected
+                .iter()
+                .any(|protected| path.starts_with(protected))
+            {
+                continue;
+            }
+            // A missing hooks directory could be created by the test and run later.
+            if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "core.hooksPath is not a directory bubblewrap can bind read-only",
+                ));
+            }
+            command.arg("--ro-bind").arg(path).arg(path);
         }
         // Seal the synthetic root and its parent scaffolding. This does not
         // change the mode of the workspace, scratch, or other mounted paths.

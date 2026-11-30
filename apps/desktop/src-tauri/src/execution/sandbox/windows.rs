@@ -196,7 +196,7 @@ fn final_path(handle: HANDLE) -> io::Result<PathBuf> {
     )))
 }
 
-/// Returns every entry named `.git` (any case) below `root`.
+/// Returns every entry with a protected Git or hook name below `root`.
 fn check_inheritance_scope(root: &Path) -> io::Result<Vec<PathBuf>> {
     // Inheritable DACL changes can affect existing children. Reject links
     // rather than granting access to an object with a name outside the scope.
@@ -210,7 +210,7 @@ fn check_inheritance_scope(root: &Path) -> io::Result<Vec<PathBuf>> {
             if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 return Err(invalid());
             }
-            if entry.file_name().eq_ignore_ascii_case(".git") {
+            if super::protected_name(&entry.file_name()) {
                 git.push(path.clone());
             }
             if metadata.is_dir() {
@@ -458,7 +458,7 @@ impl Policy {
                 // inherited allow, so refuse this workspace before granting.
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "AppContainer cannot protect Git metadata inside this workspace",
+                    "AppContainer cannot protect Git or hook metadata inside this workspace",
                 ));
             }
         }
@@ -1028,15 +1028,26 @@ mod tests {
     }
 
     #[test]
-    fn refuses_git_workspaces_before_granting_access() {
-        let fixture = Fixture::new();
-        fs::create_dir_all(fixture.workspace.join("nested/.GIT/hooks")).unwrap();
-        let mut grants = Vec::new();
-        let result = fixture.policy(Uuid::new_v4(), &mut |path| {
-            grants.push(path.to_path_buf());
-            Ok(())
-        });
-        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::Unsupported);
-        assert!(grants.is_empty());
+    fn refuses_git_and_hook_workspaces_before_granting_access() {
+        for entry in ["nested/.GIT/hooks", ".husky/_", ".githooks", "lefthook.yml"] {
+            let fixture = Fixture::new();
+            let path = fixture.workspace.join(entry);
+            if entry.ends_with(".yml") {
+                fs::write(&path, "").unwrap();
+            } else {
+                fs::create_dir_all(&path).unwrap();
+            }
+            let mut grants = Vec::new();
+            let result = fixture.policy(Uuid::new_v4(), &mut |path| {
+                grants.push(path.to_path_buf());
+                Ok(())
+            });
+            assert_eq!(
+                result.err().unwrap().kind(),
+                io::ErrorKind::Unsupported,
+                "{entry}"
+            );
+            assert!(grants.is_empty(), "{entry}");
+        }
     }
 }

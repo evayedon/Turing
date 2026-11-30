@@ -1165,17 +1165,24 @@ starts. Each unsandboxed run requires its own native approval.
 
 - macOS uses a `sandbox-exec` profile with read-only toolchain access and
   writable workspace and scratch directories. The shipped profile protects
-  Git metadata and workspace files hard-linked outside the granted scope.
+  Git metadata, hook definitions and workspace files hard-linked outside the
+  granted scope. Every directory between the workspace root and a protected
+  file is also protected, so renaming a parent cannot free it.
 - Linux prefers bubblewrap and falls back to Landlock. Landlock requires
   ABI 4+ for offline verification, with a supplemental socket filter. Git
-  metadata and externally linked workspace files require read-only mounts
-  through bubblewrap.
+  metadata, hook definitions and externally linked workspace files require
+  read-only mounts through bubblewrap.
 - Windows AppContainer uses a per-task profile and job. Turing records
   temporary grants before applying them to the workspace, scratch directory,
   and eligible toolchain paths under the user profile. Revocation removes
   the logged grants and profile before checkpoint removal. A failed
-  revocation keeps the log. Windows Git workspaces and Node-family programs
-  require the unsandboxed approval fallback.
+  revocation keeps the log. Windows workspaces with Git or hook definitions,
+  and Node-family programs, require the unsandboxed approval fallback.
+- Hook definitions are `.husky`, `.githooks`, lefthook and pre-commit
+  configuration (any depth, any case), and the `core.hooksPath` directory
+  when the repository's config sets one inside the workspace. A config that
+  cannot be read safely (includes, unusual escapes) leaves only the fixed
+  names protected.
 - Network is off by default. With network enabled, supported toolchain
   download caches can be writable. The allowlist is platform-specific.
 

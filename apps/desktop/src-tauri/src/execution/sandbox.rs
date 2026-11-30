@@ -80,12 +80,109 @@ pub(crate) fn detect_for_program(
 use super::ExecutionError;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use super::{baseline_env, process, Progress};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
 
-/// A path-based sandbox cannot protect more shared files than this without slowing every run.
+/// A path-based sandbox cannot protect more paths than this without slowing every run.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-const MAX_SHARED_FILES: usize = 1000;
+const MAX_PROTECTED_PATHS: usize = 1000;
+
+/// Names that hold Git metadata or hook definitions which later run unsandboxed: Git
+/// itself, husky, a `.githooks` directory, lefthook and pre-commit configuration.
+/// Matched case-insensitively, at any depth of the workspace.
+fn protected_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let name = name.to_ascii_lowercase();
+    let yaml = |stem: &str| {
+        [".yml", ".yaml"]
+            .iter()
+            .any(|ext| name == format!("{stem}{ext}"))
+    };
+    [".git", ".husky", ".githooks"].contains(&name.as_str())
+        || [
+            "lefthook",
+            ".lefthook",
+            "lefthook-local",
+            ".lefthook-local",
+            ".pre-commit-config",
+        ]
+        .into_iter()
+        .any(yaml)
+}
+
+/// The `core.hooksPath` value in a Git config, or `None` when the file cannot be read
+/// safely (includes, escapes other than `\\` and `\"`, or text after a section header).
+fn hooks_path_setting(config: &str) -> Option<Option<String>> {
+    let mut section = String::new();
+    let mut value = None;
+    for line in config.lines().map(str::trim) {
+        if let Some(header) = line.strip_prefix('[') {
+            let (header, rest) = header.split_once(']')?;
+            if !(rest.trim().is_empty() || rest.trim_start().starts_with(['#', ';'])) {
+                return None;
+            }
+            section = header.trim().to_ascii_lowercase();
+            if section.starts_with("include") {
+                return None;
+            }
+            continue;
+        }
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
+        if section == "core" && key.trim().eq_ignore_ascii_case("hookspath") {
+            value = Some(config_value(raw)?);
+        }
+    }
+    Some(value)
+}
+
+fn config_value(raw: &str) -> Option<String> {
+    let mut value = String::new();
+    let mut quoted = false;
+    let mut characters = raw.trim().chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '"' => quoted = !quoted,
+            '#' | ';' if !quoted => break,
+            '\\' => match characters.next()? {
+                escaped @ ('\\' | '"') => value.push(escaped),
+                _ => return None,
+            },
+            other => value.push(other),
+        }
+    }
+    (!quoted).then(|| value.trim_end().to_owned())
+}
+
+/// The `core.hooksPath` directory of the repository at `repo` when it resolves inside the
+/// workspace. A value that cannot be parsed safely is ignored; the fixed hook names stay
+/// protected either way.
+fn hooks_path(repo: &Path, git_dir: &Path, workspace: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let config = git_dir.join("config");
+    if std::fs::metadata(&config).ok()?.len() > 1024 * 1024 {
+        return None;
+    }
+    let value = hooks_path_setting(&std::fs::read_to_string(config).ok()?)??;
+    if value.is_empty() || value.starts_with('~') {
+        return None;
+    }
+    let mut path = PathBuf::new();
+    for component in repo.join(value).components() {
+        match component {
+            Component::ParentDir => {
+                path.pop();
+            }
+            Component::CurDir => {}
+            other => path.push(other),
+        }
+    }
+    let path = path.canonicalize().unwrap_or(path);
+    path.starts_with(workspace).then_some(path)
+}
 
 /// Entries in the writable roots that path rules alone would leave writable.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -94,8 +191,11 @@ struct Scan {
     /// Regular files with a hard link outside the scanned roots, such as a pnpm store file.
     /// Writing through the workspace name would change the shared file.
     shared: Vec<PathBuf>,
-    /// Every workspace entry named `.git` (any case), which must stay read-only.
-    git: Vec<PathBuf>,
+    /// Workspace entries with a [`protected_name`], read-only as a whole.
+    protected: Vec<PathBuf>,
+    /// `core.hooksPath` directories inside the workspace, read-only as a whole. They may not
+    /// exist yet.
+    hooks: Vec<PathBuf>,
 }
 
 /// Walks the workspace and task directory without following links. Fails closed if a
@@ -108,12 +208,17 @@ fn scan(workspace: &Path, temp: &Path) -> io::Result<Scan> {
     let mut links: HashMap<(u64, u64), (u64, Vec<PathBuf>)> = HashMap::new();
     let mut directories = vec![(workspace.to_path_buf(), true), (temp.to_path_buf(), false)];
     while let Some((directory, in_workspace)) = directories.pop() {
-        for entry in std::fs::read_dir(directory)? {
+        for entry in std::fs::read_dir(&directory)? {
             let entry = entry?;
             let kind = entry.file_type()?;
-            if in_workspace && entry.file_name().eq_ignore_ascii_case(".git") {
+            if in_workspace && protected_name(&entry.file_name()) {
                 // Read-only as a whole, so nothing beneath needs its own rule.
-                result.git.push(entry.path());
+                if kind.is_dir() && entry.file_name().eq_ignore_ascii_case(".git") {
+                    result
+                        .hooks
+                        .extend(hooks_path(&directory, &entry.path(), workspace));
+                }
+                result.protected.push(entry.path());
             } else if kind.is_dir() {
                 directories.push((entry.path(), in_workspace));
             } else if kind.is_file() {
@@ -134,28 +239,43 @@ fn scan(workspace: &Path, temp: &Path) -> io::Result<Scan> {
         .filter(|(count, names)| (names.len() as u64) < *count)
         .flat_map(|(_, names)| names)
         .collect();
-    if result.shared.len() > MAX_SHARED_FILES {
-        return Err(io::Error::other("too many hard-linked files to protect"));
+    if result.shared.len() + result.protected.len() + result.hooks.len() > MAX_PROTECTED_PATHS {
+        return Err(io::Error::other("too many paths to protect"));
     }
     Ok(result)
 }
 
-/// The installation prefix of a program found in a `bin` directory (for example a Node or
-/// Python install that also holds the program's libraries), readable inside the sandbox. A
-/// prefix at, above or directly below home (`~/.cargo`, `~/.local`) would expose unrelated
-/// configuration and credentials, so it is never granted.
+/// The library and program directories of a program's installation prefix when the program
+/// sits in a `bin` directory (a Node or Python install). Only `bin`, `lib`, `lib64`,
+/// `libexec` and `share` are granted, never `etc`, dot-directories or other files that can
+/// hold configuration. A prefix at, above or directly below home (`~/.cargo`, `~/.local`) is
+/// never used.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn install_prefix(invocation: &Path, home: &Path) -> Option<PathBuf> {
-    let bin = invocation.parent()?;
-    if bin.file_name()? != "bin" {
-        return None;
-    }
-    let prefix = bin.parent()?.canonicalize().ok()?;
-    let too_broad = home.starts_with(&prefix)
+fn install_roots(invocation: &Path, home: &Path) -> Vec<PathBuf> {
+    let Some(prefix) = invocation
+        .parent()
+        .filter(|bin| bin.file_name().is_some_and(|name| name == "bin"))
+        .and_then(Path::parent)
+        .and_then(|prefix| prefix.canonicalize().ok())
+    else {
+        return Vec::new();
+    };
+    if home.starts_with(&prefix)
         || prefix
             .strip_prefix(home)
-            .is_ok_and(|rest| rest.components().count() < 2);
-    (!too_broad).then_some(prefix)
+            .is_ok_and(|rest| rest.components().count() < 2)
+    {
+        return Vec::new();
+    }
+    ["bin", "lib", "lib64", "libexec", "share"]
+        .into_iter()
+        .map(|name| prefix.join(name))
+        // A linked subdirectory could point anywhere.
+        .filter(|path| {
+            path.canonicalize()
+                .is_ok_and(|canonical| canonical == *path)
+        })
+        .collect()
 }
 
 pub(crate) enum Availability {
@@ -325,6 +445,80 @@ impl Sandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn recognizes_hook_names_case_insensitively() {
+        for name in [
+            ".git",
+            ".GIT",
+            ".husky",
+            ".githooks",
+            "lefthook.yml",
+            ".lefthook.yaml",
+            "LEFTHOOK-LOCAL.YML",
+            ".lefthook-local.yml",
+            ".pre-commit-config.yaml",
+        ] {
+            assert!(protected_name(std::ffi::OsStr::new(name)), "{name}");
+        }
+        for name in [
+            ".github",
+            ".gitignore",
+            "husky",
+            "lefthook.json",
+            "pre-commit-config.yaml",
+        ] {
+            assert!(!protected_name(std::ffi::OsStr::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn reads_core_hooks_path_or_refuses_unsafe_config() {
+        for (config, expected) in [
+            ("[core]\n\thooksPath = .husky/_\n", Some(Some(".husky/_"))),
+            ("[CORE]\nHooksPath=\"a b\" # note\n", Some(Some("a b"))),
+            (
+                "[core]\nhooksPath = a\n[core]\nhooksPath = b\n",
+                Some(Some("b")),
+            ),
+            ("[user]\nhooksPath = x\n[core]\nbare = false\n", Some(None)),
+            ("[core \"x\"]\nhooksPath = y\n", Some(None)),
+            ("[include]\npath = other\n[core]\nhooksPath = a\n", None),
+            ("[includeIf \"gitdir:x\"]\npath = o\n", None),
+            ("[core]\nhooksPath = a\\tb\n", None),
+            ("[core]\nhooksPath = \"open\n", None),
+            ("[core] hooksPath = a\n", None),
+        ] {
+            assert_eq!(
+                hooks_path_setting(config),
+                expected.map(|value| value.map(str::to_owned)),
+                "{config}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_hooks_path_only_inside_the_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let git = workspace.join(".git");
+        fs::create_dir(&git).unwrap();
+        for (value, expected) in [
+            ("tools/hooks", Some(workspace.join("tools/hooks"))),
+            ("./a/../b", Some(workspace.join("b"))),
+            ("../outside", None),
+            ("~/hooks", None),
+            ("/etc/hooks", None),
+        ] {
+            fs::write(git.join("config"), format!("[core]\nhooksPath = {value}\n")).unwrap();
+            assert_eq!(
+                hooks_path(&workspace, &git, &workspace),
+                expected,
+                "{value}"
+            );
+        }
+    }
 
     #[test]
     fn classifies_node_family_programs_by_basename() {
@@ -792,6 +986,106 @@ mod conformance {
         assert_eq!(result.exit_code, Some(0), "{}", result.stderr);
     }
 
+    /// Renaming any directory on the way to a shared file, or the file itself, must not open
+    /// a writable name for it.
+    #[cfg(not(windows))]
+    #[test]
+    fn renaming_a_parent_never_opens_a_hard_link_for_writing() {
+        let rename_then_write = "const fs = require('fs'); \
+            try { fs.renameSync(process.argv[1], process.argv[2]); } catch {} \
+            fs.writeFileSync(process.argv[3], 'probe')";
+        for (from, to, write) in [
+            ("node_modules", "moved", "moved/.pnpm/pkg/index.js"),
+            (
+                "node_modules/.pnpm/pkg",
+                "node_modules/.pnpm/moved",
+                "node_modules/.pnpm/moved/index.js",
+            ),
+            (
+                "node_modules/.pnpm/pkg/index.js",
+                "renamed.js",
+                "renamed.js",
+            ),
+        ] {
+            let fixture = Fixture::new();
+            let store = fixture.root.path().join("store-file");
+            fs::write(&store, "store").unwrap();
+            let linked = fixture.workspace.join("node_modules/.pnpm/pkg/index.js");
+            fs::create_dir_all(linked.parent().unwrap()).unwrap();
+            fs::hard_link(&store, &linked).unwrap();
+            let Some(sandbox) = fixture.detect(false) else {
+                return;
+            };
+            let [from, to, write] = [from, to, write].map(|path| fixture.workspace.join(path));
+            // If the rename went through, `write` names the shared file; if it was refused,
+            // the write creates an unrelated file or fails. The store is untouched either way.
+            fixture.run(&sandbox, false, rename_then_write, &[&from, &to, &write]);
+            assert_eq!(fs::read_to_string(&store).unwrap(), "store", "{from:?}");
+            #[cfg(target_os = "macos")]
+            assert!(from.exists(), "{from:?}");
+        }
+    }
+
+    /// Hook managers outside `.git` (husky, `.githooks`, lefthook, pre-commit and any
+    /// `core.hooksPath` inside the work tree) stay read-only, so a test cannot plant a hook
+    /// that later runs unsandboxed. Windows refuses such a workspace instead (unit tested).
+    #[cfg(not(windows))]
+    #[test]
+    fn hook_definitions_are_read_only() {
+        let fixture = Fixture::new();
+        for dir in [
+            ".git",
+            ".husky/_",
+            ".githooks",
+            "nested/.HUSKY",
+            "tools/hooks",
+        ] {
+            fs::create_dir_all(fixture.workspace.join(dir)).unwrap();
+        }
+        for file in [
+            "lefthook.yml",
+            ".pre-commit-config.yaml",
+            "nested/.lefthook-local.yaml",
+        ] {
+            fs::write(fixture.workspace.join(file), "").unwrap();
+        }
+        fs::write(
+            fixture.workspace.join(".git/config"),
+            "[core]\n\thooksPath = \"tools/hooks\" ; local hooks\n",
+        )
+        .unwrap();
+        let Some(sandbox) = fixture.detect(false) else {
+            return;
+        };
+        for path in [
+            ".husky/_/pre-commit",
+            ".husky/pre-commit",
+            ".githooks/pre-commit",
+            "nested/.HUSKY/pre-push",
+            "lefthook.yml",
+            ".pre-commit-config.yaml",
+            "nested/.lefthook-local.yaml",
+            "tools/hooks/pre-commit",
+        ] {
+            let path = fixture.workspace.join(path);
+            let result = fixture.run(&sandbox, false, WRITE, &[&path]);
+            assert!(result.exit_code.is_some_and(|code| code != 0), "{path:?}");
+            assert_ne!(fs::read(&path).ok(), Some(b"probe".to_vec()), "{path:?}");
+        }
+        // Renaming the hooks directory's parent must not free it either.
+        let rename_then_write = "const fs = require('fs'); \
+            try { fs.renameSync(process.argv[1], process.argv[2]); } catch {} \
+            fs.writeFileSync(process.argv[3], 'probe')";
+        let [from, to, write] =
+            ["tools", "moved", "moved/hooks/pre-commit"].map(|path| fixture.workspace.join(path));
+        let result = fixture.run(&sandbox, false, rename_then_write, &[&from, &to, &write]);
+        assert!(result.exit_code.is_some_and(|code| code != 0));
+        assert!(!write.exists() && !fixture.workspace.join("tools/hooks/pre-commit").exists());
+        let ordinary = fixture.workspace.join("tools/notes.txt");
+        let result = fixture.run(&sandbox, false, WRITE, &[&ordinary]);
+        assert_eq!(result.exit_code, Some(0), "{}", result.stderr);
+    }
+
     #[test]
     fn toolchain_caches_are_writable_only_with_network_on() {
         let fixture = Fixture::new();
@@ -822,6 +1116,12 @@ mod conformance {
     #[test]
     fn runs_cargo_test_on_a_temp_crate_offline() {
         let fixture = Fixture::new();
+        // Windows grants re-ACL the real `.cargo` and `.rustup` trees, which a temporary
+        // profile cannot stand in for, so this runs only on disposable CI runners there.
+        if cfg!(windows) && std::env::var_os("TURING_CI_REQUIRE_SANDBOX").is_none() {
+            eprintln!("Sandbox conformance skipped: would change ACLs in the real profile");
+            return;
+        }
         let Ok(cargo) = resolve_program("cargo", std::env::var_os("PATH").as_deref()) else {
             eprintln!("Sandbox conformance skipped: cargo is not installed");
             return;
@@ -860,7 +1160,10 @@ mod conformance {
     #[test]
     fn runs_npm_test_on_a_temp_package() {
         let fixture = Fixture::new();
-        let npm = resolve_program("npm", std::env::var_os("PATH").as_deref()).unwrap();
+        let Ok(npm) = resolve_program("npm", std::env::var_os("PATH").as_deref()) else {
+            eprintln!("Sandbox conformance skipped: npm is not installed");
+            return;
+        };
         if cfg!(windows) {
             assert!(matches!(
                 detect_for_program(&fixture, &npm),
