@@ -18,6 +18,12 @@ use tauri::{Manager, WebviewWindow};
 use crate::workspace::WorkspaceService;
 
 const MAX_LOG_ENTRIES: u32 = 200;
+
+/// A hooks directory that holds no hooks: hook lookups under the null device fail.
+#[cfg(windows)]
+const NO_HOOKS: &str = "core.hooksPath=NUL";
+#[cfg(not(windows))]
+const NO_HOOKS: &str = "core.hooksPath=/dev/null";
 const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
 const MAX_COMMIT_MESSAGE_BYTES: usize = 64 * 1024;
 
@@ -169,6 +175,17 @@ fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
         // Never colourise, never quote non-ASCII paths, never take optional locks
         // that would contend with the user's own git commands.
         .args(["-c", "color.ui=never", "-c", "core.quotepath=false"])
+        // The repository's own config can name programs to run (for example after an agent
+        // test created `.git` where the sandbox could not stop it). Turing's commands never
+        // run an fsmonitor, hook or pager; diffs also pass `--no-ext-diff --no-textconv`.
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            NO_HOOKS,
+            "-c",
+            "core.pager=cat",
+        ])
         .arg("--no-optional-locks")
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -387,7 +404,7 @@ fn status_at(root: &Path) -> Result<GitStatus> {
 
 fn diff_at(root: &Path, relative_path: &str, staged: bool) -> Result<GitDiff> {
     validate_git_path(relative_path)?;
-    let mut args = vec!["diff", "--no-ext-diff"];
+    let mut args = vec!["diff", "--no-ext-diff", "--no-textconv"];
     if staged {
         args.push("--cached");
     }
@@ -610,6 +627,44 @@ mod tests {
         git(root, &["config", "user.email", "test@turing.invalid"]);
         git(root, &["config", "commit.gpgsign", "false"]);
         folder
+    }
+
+    /// Repository config cannot make Turing's own Git commands run a program.
+    #[cfg(unix)]
+    #[test]
+    fn status_and_commit_run_no_fsmonitor_or_hook_from_repository_config() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = repository();
+        let root = folder.path();
+        let marker = |name: &str| root.join(format!("ran-{name}"));
+        for (name, path) in [
+            ("fsmonitor", root.join("monitor.sh")),
+            ("hook", root.join(".git/hooks/pre-commit")),
+        ] {
+            fs::write(
+                &path,
+                format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker(name).display()),
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git(root, &["config", "core.fsmonitor", "./monitor.sh"]);
+        fs::write(root.join("a.txt"), "a").unwrap();
+        status_at(root).unwrap();
+        stage_at(root, "a.txt").unwrap();
+        commit_at(root, "Add a").unwrap();
+        assert!(!marker("fsmonitor").exists(), "fsmonitor ran");
+        assert!(!marker("hook").exists(), "pre-commit hook ran");
+        // The same repository does run them for plain git, so the test is meaningful.
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(marker("fsmonitor").exists(), "fixture fsmonitor never runs");
     }
 
     #[test]

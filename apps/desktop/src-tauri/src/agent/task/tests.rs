@@ -1078,3 +1078,40 @@ fn review_lists_untracked_changes_outside_agent_edits() {
     assert_eq!(review["files"][0]["relativePath"], "a.txt");
     assert_eq!(review["files"][0]["after"], "b\n");
 }
+
+/// Where the sandbox cannot deny creating `.git` by name (Linux, Windows), a sandboxed test
+/// that creates one is reported, shown in the review, and every later test run needs the
+/// per-run unsandboxed approval.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_test_that_creates_git_metadata_is_reported_and_later_runs_need_approval() {
+    let fixture = Fixture::new(&[("a.txt", "a\n")]);
+    let stub = Stub {
+        approve_actions: true,
+        ..Stub::tests(&["npm", "test"])
+    };
+    let root = fixture.workspace.path().to_path_buf();
+    let mut verifier = FakeVerifier::new(true, &[]);
+    verifier.on_run = Some(Box::new(move |_| {
+        fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        None
+    }));
+    let (result, _) = fixture.run(
+        vec![
+            plan(None),
+            one("run_tests", json!({})),
+            one("run_tests", json!({})),
+            finish(),
+        ],
+        &stub,
+        &mut verifier,
+    );
+    assert_eq!(result, Ok(()));
+    let events = stub.events();
+    let warnings = of_kind(&events, "gitWarning");
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["relativePath"], ".git");
+    assert_eq!(review(&events)["gitWarnings"], json!([".git"]));
+    assert_eq!(stub.prompts(), [AskReason::UnsandboxedTests]);
+    assert_eq!(verifier.runs().len(), 2);
+}

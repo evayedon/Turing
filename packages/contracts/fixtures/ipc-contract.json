@@ -698,6 +698,10 @@
         "reason": "INTERRUPTED"
       },
       {
+        "kind": "gitWarning",
+        "relativePath": ".git"
+      },
+      {
         "kind": "error",
         "code": "CANCELLED"
       },
@@ -709,6 +713,7 @@
         },
         "files": [],
         "untrackedChanges": ["generated.txt"],
+        "gitWarnings": [".git"],
         "verification": {
           "status": "failed",
           "exitCode": null,

@@ -206,6 +206,7 @@ struct Task<'a> {
     sandboxed: bool,
     latest_test: Option<ArgvOutcome>,
     verify_pending: bool,
+    git_warnings: Vec<String>,
 }
 
 pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
@@ -246,6 +247,7 @@ pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
         sandboxed: false,
         latest_test: None,
         verify_pending: false,
+        git_warnings: Vec::new(),
     };
     task.emit(AgentEvent::Planning)?;
     let plan = match task.run_phase(&client, None).await {
@@ -713,6 +715,7 @@ impl Task<'_> {
             reason,
             files,
             untracked_changes,
+            git_warnings: self.git_warnings.clone(),
             verification,
             sandboxed: self.latest_test.as_ref().map(|outcome| outcome.sandboxed),
             summary,
@@ -781,6 +784,19 @@ impl Task<'_> {
             self.ctx.workspace_id,
         );
         let deadline = self.started + Duration::from_secs(self.limits.wall_clock_secs);
+        // Where the sandbox cannot deny creating `.git` or hook config by name, compare the
+        // workspace before and after each sandboxed test run.
+        let watched = (tests && self.sandboxed && !sandbox::DENIES_HOOK_CREATION)
+            .then(|| {
+                let root = self
+                    .registry()
+                    .ok()?
+                    .language_root(owner, id)
+                    .ok()?
+                    .to_path_buf();
+                Some((sandbox::hook_entries(&root).ok(), root))
+            })
+            .flatten();
         let outcome = std::thread::scope(|threads| {
             let watcher = threads.spawn(|| {
                 while !complete.load(Relaxed) {
@@ -825,6 +841,22 @@ impl Task<'_> {
             network: !tests || self.network,
         })
         .map_err(|_| ToolRefusal::WorkspaceError)?;
+        if let Some((before, root)) = watched {
+            let created = match (before, sandbox::hook_entries(&root)) {
+                (Some(before), Ok(after)) => sandbox::created_hook_entries(&before, &after, &root),
+                // Unknown counts as created: fail closed.
+                _ => vec![".".into()],
+            };
+            if !created.is_empty() {
+                // Git could run something the test planted, so later runs need approval.
+                self.sandboxed = false;
+            }
+            for relative_path in created {
+                self.git_warnings.push(relative_path.clone());
+                self.emit(AgentEvent::GitWarning { relative_path })
+                    .map_err(|_| ToolRefusal::WorkspaceError)?;
+            }
+        }
         let mut result = serde_json::to_value(outcome).map_err(|_| ToolRefusal::WorkspaceError)?;
         // The two streams together send at most the last 16 KiB of output.
         for key in ["stdout", "stderr"] {

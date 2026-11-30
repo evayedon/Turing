@@ -387,6 +387,14 @@ function Timeline({
           </li>,
         );
         break;
+      case "gitWarning":
+        rows.push(
+          <li key={i} role="alert">
+            A test created {event.relativePath}. Review it before running git.
+            Later test runs need your approval.
+          </li>,
+        );
+        break;
       case "error":
         rows.push(<li key={i}>{errorMessage(event.code)}</li>);
         break;

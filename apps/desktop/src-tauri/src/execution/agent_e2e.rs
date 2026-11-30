@@ -110,7 +110,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let workspace = tempfile::tempdir().unwrap();
+        let workspace = crate::execution::sandbox::isolated_tempdir();
         fs::create_dir(workspace.path().join("src")).unwrap();
         fs::write(workspace.path().join("src/sum.js"), ORIGINAL_SUM).unwrap();
         fs::write(

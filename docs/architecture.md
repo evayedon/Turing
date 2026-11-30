@@ -1187,6 +1187,17 @@ starts. Each unsandboxed run requires its own native approval.
   when the workspace sits inside a repository whose `.git` is above it, or
   when any `.git` in the workspace is a file (worktree or submodule
   pointer): Turing does not read Git metadata outside the workspace.
+  `.git/config.worktree` gets the same checks as `.git/config`.
+- macOS denies creating `.git` at any depth. Linux and Windows cannot deny
+  creation by name, so the agent compares Git and hook entries before and
+  after each sandboxed test run. A new one emits a `gitWarning` timeline
+  event, is listed in the review, and every later test run in that task
+  needs the per-run approval.
+- Turing's own Git commands pass `core.fsmonitor=false`, a null
+  `core.hooksPath` and `core.pager=cat`, and diffs use `--no-ext-diff
+--no-textconv`, so repository config cannot make the Git panel run a
+  program through those settings. Commits from the Git panel therefore do
+  not run repository hooks.
 - When lefthook, pre-commit or husky v4 (`.huskyrc*`, `husky.config.*` or a
   `"husky"` key in `package.json`, which is then read-only) is in use (a
   config file exists or a hook in `.git/hooks` calls it), its absent config names must not be creatable:

@@ -102,6 +102,11 @@ pub(crate) enum AgentEvent {
         tool: String,
         reason: &'static str,
     },
+    /// A sandboxed test created Git or hook files the sandbox could not stop. Every later
+    /// test run in the task needs the per-run unsandboxed approval.
+    GitWarning {
+        relative_path: String,
+    },
     Error {
         code: AgentError,
     },
@@ -196,6 +201,8 @@ pub(crate) struct ReviewView {
     pub reason: ReviewReason,
     pub files: Vec<ChangedFile>,
     pub untracked_changes: Vec<String>,
+    /// Git or hook files a sandboxed test created; review them before running git.
+    pub git_warnings: Vec<String>,
     pub verification: Verification,
     pub sandboxed: Option<bool>,
     pub summary: Option<String>,
@@ -374,6 +381,9 @@ mod contract_tests {
             }),
         );
         events.extend([
+            AgentEvent::GitWarning {
+                relative_path: ".git".into(),
+            },
             AgentEvent::Error {
                 code: AgentError::Cancelled,
             },
@@ -381,6 +391,7 @@ mod contract_tests {
                 reason: ReviewReason::Limit { limit: "toolCalls" },
                 files: vec![],
                 untracked_changes: vec!["generated.txt".into()],
+                git_warnings: vec![".git".into()],
                 verification: Verification::Failed {
                     exit_code: None,
                     timed_out: true,

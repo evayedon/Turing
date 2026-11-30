@@ -23,6 +23,7 @@ const review: Review = {
     { relativePath: "a.txt", change: "modified", before: "old", after: "new" },
   ],
   untrackedChanges: ["snap.txt"],
+  gitWarnings: [],
   verification: { status: "failed", exitCode: 1, timedOut: false },
 };
 
@@ -98,4 +99,17 @@ it("reports files skipped during rollback", () => {
     "Some files were not rolled back",
   );
   expect(screen.getByText("a.txt")).toBeTruthy();
+});
+
+it("warns about Git or hook files a sandboxed test created", () => {
+  render(
+    <AgentReview
+      taskId="task"
+      review={{ ...review, gitWarnings: [".git"] }}
+      onDecide={vi.fn()}
+    />,
+  );
+  const alert = screen.getByRole("alert");
+  expect(alert.textContent).toContain("review before running git");
+  expect(alert.querySelector("li")?.textContent).toBe(".git");
 });

@@ -80,7 +80,6 @@ pub(crate) fn detect_for_program(
 use super::ExecutionError;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use super::{baseline_env, process, Progress};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
 
 /// A path-based sandbox cannot protect more paths than this without slowing every run.
@@ -148,6 +147,8 @@ const HOOK_CONFIG_CREATABLE: &str =
 fn git_config_hooks(config: &str) -> Result<Option<String>, &'static str> {
     let mut section = String::new();
     let mut value = None;
+    // Git skips a leading byte order mark; so must the parser, or the first header is lost.
+    let config = config.strip_prefix('\u{feff}').unwrap_or(config);
     for line in config.lines().map(str::trim) {
         if let Some(header) = line.strip_prefix('[') {
             let (header, rest) = header.split_once(']').ok_or(GIT_CONFIG_UNREADABLE)?;
@@ -201,20 +202,29 @@ fn repo_hooks(repo: &Path, git_dir: &Path) -> Result<Option<PathBuf>, &'static s
     use std::{io::Read as _, path::Component};
     const MAX_CONFIG: u64 = 1024 * 1024;
 
-    let config = git_dir.join("config");
-    let text = match std::fs::symlink_metadata(&config) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        // A link or FIFO could point anywhere or block the read.
-        Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_CONFIG => {
-            let mut bytes = Vec::new();
-            std::fs::File::open(&config)
-                .and_then(|file| file.take(MAX_CONFIG + 1).read_to_end(&mut bytes))
-                .map_err(|_| GIT_CONFIG_UNREADABLE)?;
-            String::from_utf8(bytes).map_err(|_| GIT_CONFIG_UNREADABLE)?
+    // Git also reads `config.worktree` (when `extensions.worktreeConfig` is set, for example
+    // after `git sparse-checkout init`); it is checked whenever it exists and wins over
+    // `config`, as in Git.
+    let mut value = None;
+    for name in ["config", "config.worktree"] {
+        let config = git_dir.join(name);
+        let text = match std::fs::symlink_metadata(&config) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            // A link or FIFO could point anywhere or block the read.
+            Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_CONFIG => {
+                let mut bytes = Vec::new();
+                std::fs::File::open(&config)
+                    .and_then(|file| file.take(MAX_CONFIG + 1).read_to_end(&mut bytes))
+                    .map_err(|_| GIT_CONFIG_UNREADABLE)?;
+                String::from_utf8(bytes).map_err(|_| GIT_CONFIG_UNREADABLE)?
+            }
+            _ => return Err(GIT_CONFIG_UNREADABLE),
+        };
+        if let Some(found) = git_config_hooks(&text)? {
+            value = Some(found);
         }
-        _ => return Err(GIT_CONFIG_UNREADABLE),
-    };
-    let Some(value) = git_config_hooks(&text)? else {
+    }
+    let Some(value) = value else {
         return Ok(None);
     };
     let relative = Path::new(&value);
@@ -242,7 +252,9 @@ fn repo_hooks(repo: &Path, git_dir: &Path) -> Result<Option<PathBuf>, &'static s
 /// the fixed protected names that hold hook configuration (husky v4's `package.json`, which
 /// may not exist). A manager is in use when one of its config files exists or a hook in
 /// `.git/hooks` calls it. Creating the config of a manager that is not in use is harmless:
-/// nothing runs it, and installing its hooks needs `.git`, which stays read-only. husky v9
+/// nothing runs it, and installing its hooks needs `.git`, which stays read-only (where the
+/// sandbox cannot deny creating a new `.git`, the agent reports one after the run and asks
+/// before every later run; see [`DENIES_HOOK_CREATION`]). husky v9
 /// needs no entry: it runs only through an existing `.husky` (protected) or a
 /// `core.hooksPath`, which must be a real directory.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -338,6 +350,65 @@ fn refusal_reason(error: &io::Error) -> Option<&'static str> {
         .get_ref()?
         .downcast_ref::<Refusal>()
         .map(|refusal| refusal.0)
+}
+
+/// A temporary directory outside any Git repository, so sandbox tests do not depend on where
+/// `TMPDIR` points ([`repository_outside`] would otherwise refuse their workspaces).
+#[cfg(test)]
+pub(crate) fn isolated_tempdir() -> tempfile::TempDir {
+    let mut candidates = vec![std::env::temp_dir()];
+    if cfg!(unix) {
+        candidates.extend(["/tmp", "/var/tmp"].map(PathBuf::from));
+    }
+    candidates
+        .into_iter()
+        .filter_map(|dir| dir.canonicalize().ok())
+        .find(|dir| {
+            !dir.ancestors()
+                .any(|ancestor| std::fs::symlink_metadata(ancestor.join(".git")).is_ok())
+        })
+        .and_then(|dir| tempfile::tempdir_in(dir).ok())
+        .expect("no temporary directory outside a Git repository; set TMPDIR to one")
+}
+
+/// Whether the platform sandbox itself stops a test from creating `.git` or hook config by
+/// name. macOS denies it by rule. Elsewhere the agent compares [`hook_entries`] before and
+/// after each sandboxed run and warns about anything new.
+pub(crate) const DENIES_HOOK_CREATION: bool = cfg!(target_os = "macos");
+
+/// Every workspace entry with a [`protected_name`] (not descending into them), without
+/// following links.
+pub(crate) fn hook_entries(workspace: &Path) -> io::Result<std::collections::BTreeSet<PathBuf>> {
+    let mut found = std::collections::BTreeSet::new();
+    let mut directories = vec![workspace.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            if protected_name(&entry.file_name()) {
+                found.insert(entry.path());
+            } else if entry.file_type()?.is_dir() {
+                directories.push(entry.path());
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Workspace-relative paths in `after` but not in `before`.
+pub(crate) fn created_hook_entries(
+    before: &std::collections::BTreeSet<PathBuf>,
+    after: &std::collections::BTreeSet<PathBuf>,
+    workspace: &Path,
+) -> Vec<String> {
+    after
+        .difference(before)
+        .map(|path| {
+            path.strip_prefix(workspace)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect()
 }
 
 /// Entries in the writable roots that path rules alone would leave writable.
@@ -638,7 +709,6 @@ impl Sandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::fs;
 
     #[test]
@@ -731,6 +801,59 @@ mod tests {
         // A config that is a link could point anywhere, including a FIFO.
         std::os::unix::fs::symlink("/dev/zero", git.join("config")).unwrap();
         assert_eq!(repo_hooks(&workspace, &git), Err(GIT_CONFIG_UNREADABLE));
+    }
+
+    /// Fix round 4: `config.worktree` gets the same checks and overrides `config`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn checks_config_worktree_like_config() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let git = workspace.join(".git");
+        for dir in [".git", "tools/hooks", "scripts/hooks"] {
+            fs::create_dir_all(workspace.join(dir)).unwrap();
+        }
+        fs::write(git.join("config"), "[core]\nhooksPath = tools/hooks\n").unwrap();
+        for (worktree, expected) in [
+            (
+                "[core]\nhooksPath = scripts/hooks\n",
+                Ok(Some(workspace.join("scripts/hooks"))),
+            ),
+            (
+                "[user]\nname = x\n",
+                Ok(Some(workspace.join("tools/hooks"))),
+            ),
+            ("[include]\npath = ../x\n", Err(GIT_INCLUDE)),
+            ("[core]\nfsmonitor = ./x.sh\n", Err(GIT_FSMONITOR)),
+            ("[core]\nhooksPath = .\n", Err(GIT_HOOKS_PATH)),
+            // A byte order mark must not hide the first section header.
+            ("\u{feff}[core]\nfsmonitor = ./x.sh\n", Err(GIT_FSMONITOR)),
+        ] {
+            fs::write(git.join("config.worktree"), worktree).unwrap();
+            assert_eq!(repo_hooks(&workspace, &git), expected, "{worktree:?}");
+        }
+        fs::write(git.join("config"), "\u{feff}[include]\npath = x\n").unwrap();
+        fs::remove_file(git.join("config.worktree")).unwrap();
+        assert_eq!(repo_hooks(&workspace, &git), Err(GIT_INCLUDE));
+    }
+
+    #[test]
+    fn reports_only_newly_created_hook_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path();
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::write(workspace.join("lefthook.yml"), "").unwrap();
+        let before = hook_entries(workspace).unwrap();
+        assert_eq!(before.len(), 1);
+        fs::create_dir_all(workspace.join(".git/hooks")).unwrap();
+        fs::create_dir_all(workspace.join("src/nested/.husky")).unwrap();
+        fs::write(workspace.join("src/plain.txt"), "").unwrap();
+        let after = hook_entries(workspace).unwrap();
+        assert_eq!(
+            created_hook_entries(&before, &after, workspace),
+            [".git", "src/nested/.husky"].map(String::from)
+        );
+        assert!(created_hook_entries(&after, &after, workspace).is_empty());
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -859,7 +982,7 @@ mod conformance {
 
     impl Fixture {
         fn new() -> Self {
-            let root = tempfile::tempdir().unwrap();
+            let root = isolated_tempdir();
             #[cfg(not(windows))]
             let workspace = root
                 .path()
@@ -1641,6 +1764,32 @@ mod conformance {
                 assert!(result.exit_code.is_some_and(|code| code != 0), "{path:?}");
                 assert_ne!(fs::read(path).ok(), Some(b"probe".to_vec()), "{path:?}");
             }
+        }
+    }
+
+    /// Fix round 4: macOS denies creating `.git`, as a directory or a file, at any depth, so a
+    /// test cannot plant a repository whose config Turing's git would later read.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn creating_git_metadata_is_denied_at_any_depth() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.workspace.join("sub")).unwrap();
+        let Some(sandbox) = fixture.detect(false) else {
+            return;
+        };
+        let mkdir = "require('fs').mkdirSync(process.argv[1], { recursive: true })";
+        for (script, path) in [
+            (mkdir, ".git/hooks"),
+            (mkdir, "sub/.Git"),
+            (WRITE, ".git"),
+            (WRITE, "sub/.GIT"),
+        ] {
+            let path = fixture.workspace.join(path);
+            let result = fixture.run(&sandbox, false, script, &[&path]);
+            assert!(result.exit_code.is_some_and(|code| code != 0), "{path:?}");
+        }
+        for path in [".git", "sub/.Git", "sub/.GIT"] {
+            assert!(!fixture.workspace.join(path).exists(), "{path}");
         }
     }
 }

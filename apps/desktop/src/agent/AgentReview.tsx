@@ -110,6 +110,16 @@ export function AgentReview({
       ) : (
         <p>No agent file changes.</p>
       )}
+      {review.gitWarnings.length > 0 && (
+        <div role="alert">
+          <h4>Created by a test: review before running git</h4>
+          <ul>
+            {review.gitWarnings.map((path) => (
+              <li key={path}>{path}</li>
+            ))}
+          </ul>
+        </div>
+      )}
       {review.untrackedChanges.length > 0 && (
         <div>
           <h4>Not covered by rollback</h4>

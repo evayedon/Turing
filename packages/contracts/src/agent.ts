@@ -88,6 +88,8 @@ export interface AgentReview {
   reason: AgentReviewReason;
   files: AgentChangedFile[];
   untrackedChanges: string[];
+  /** Git or hook files a sandboxed test created; review them before running git. */
+  gitWarnings: string[];
   verification: AgentVerification;
   sandboxed: boolean | null;
   summary: string | null;
@@ -137,6 +139,7 @@ export type AgentEvent =
       outputTokens: number | null;
     }
   | { kind: "refused"; tool: string; reason: AgentRefusalCode }
+  | { kind: "gitWarning"; relativePath: string }
   | { kind: "error"; code: AgentError }
   | ({ kind: "review" } & AgentReview)
   | {
