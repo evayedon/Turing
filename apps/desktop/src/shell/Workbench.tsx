@@ -1,3 +1,4 @@
+import { AgentRecoveryPrompt } from "../agent/AgentRecoveryPrompt";
 import { isLargeDocument } from "../editor/performance-budget";
 import { canMoveDocumentToNextGroup } from "../editor/editor-groups";
 import { isDirty } from "../editor/use-draft-recovery";
@@ -983,6 +984,12 @@ export function Workbench() {
           )}
         </Panel>
       </div>
+      {explorer.native && explorer.workspace && (
+        <AgentRecoveryPrompt
+          key={explorer.workspace.id}
+          workspaceId={explorer.workspace.id}
+        />
+      )}
       <footer
         className="statusbar"
         aria-label="Workbench status"

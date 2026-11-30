@@ -106,3 +106,32 @@
   display: flex;
   flex-direction: column;
 }
+.agent-review-files {
+  padding: 0;
+  list-style: none;
+}
+.agent-review-files li {
+  padding-block: var(--nebula-s1);
+  overflow-wrap: anywhere;
+}
+.agent-diff {
+  height: 17rem;
+  min-width: 0;
+  border: 1px solid var(--nebula-border);
+}
+.agent-recovery {
+  position: fixed;
+  z-index: 5;
+  inset-inline-end: var(--nebula-s3);
+  inset-block-end: calc(30px + var(--nebula-s3));
+  height: auto;
+  width: min(24rem, calc(100vw - 2 * var(--nebula-s3)));
+  max-height: 65vh;
+  overflow: auto;
+  gap: var(--nebula-s2);
+  padding: var(--nebula-s3);
+  color: var(--nebula-text);
+  background: var(--nebula-panel);
+  border: 1px solid var(--nebula-border);
+  border-radius: var(--nebula-overlay-radius);
+}

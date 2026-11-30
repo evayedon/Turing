@@ -60,7 +60,7 @@ const reads = () =>
     .map(([, args]) => (args as { relativePath: string }).relativePath);
 
 describe("editor watcher reconciliation", () => {
-  it("checks a shared document once and exposes the same flag in both groups", async () => {
+  it("keeps a dirty draft after an agent write and flags the conflict in both groups", async () => {
     const { result } = renderHook(() => useEditor("workspace", true));
     await act(async () => result.current.open("src/a.ts"));
     act(() => result.current.splitEditor());

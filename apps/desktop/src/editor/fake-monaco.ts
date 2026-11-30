@@ -299,6 +299,13 @@ export const Uri = {
 
 export const editor = {
   defineTheme() {},
+  createDiffEditor() {
+    return {
+      setModel() {},
+      dispose() {},
+      layout() {},
+    };
+  },
   create(container: HTMLElement, options: Record<string, unknown>) {
     const instance = new FakeEditor(container);
     instance.updateOptions(options);

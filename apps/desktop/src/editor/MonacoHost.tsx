@@ -1,10 +1,9 @@
 import { useEffectEvent, useLayoutEffect, useRef } from "react";
 import * as monaco from "monaco-editor";
-import EditorWorker from "monaco-editor/editor/editor.worker?worker";
-import CssWorker from "monaco-editor/language/css/css.worker?worker";
-import HtmlWorker from "monaco-editor/language/html/html.worker?worker";
-import JsonWorker from "monaco-editor/language/json/json.worker?worker";
-import TypeScriptWorker from "monaco-editor/language/typescript/ts.worker?worker";
+import {
+  defineWorkbenchMonacoTheme,
+  workbenchMonacoTheme as theme,
+} from "./monaco-runtime";
 import { workspaceNavigationPath } from "./navigation";
 import type { NavigationTarget } from "./navigation";
 import { attachLanguage } from "../language/monaco-language";
@@ -24,31 +23,6 @@ import type { EditorInfo } from "./editor-info";
 import type { GroupId } from "./editor-groups";
 import type { ModelRegistry } from "./model-registry";
 import type { EditorLocation, EditorReveal, EditorTab } from "./use-editor";
-
-const environment = {
-  getWorker(_moduleId: string, language: string) {
-    switch (language) {
-      case "json":
-        return new JsonWorker();
-      case "css":
-      case "scss":
-      case "less":
-        return new CssWorker();
-      case "html":
-      case "handlebars":
-      case "razor":
-        return new HtmlWorker();
-      case "typescript":
-      case "javascript":
-        return new TypeScriptWorker();
-      default:
-        return new EditorWorker();
-    }
-  },
-};
-Object.assign(globalThis, { MonacoEnvironment: environment });
-
-const theme = "turing-nebula";
 
 const navigationPreconditions = new Map<MonacoCommand, string>([
   ["definition", "editorHasDefinitionProvider"],
@@ -363,48 +337,7 @@ export default function MonacoHost({
     const overflow = document.createElement("div");
     overflow.className = "monaco-editor vs-dark monaco-overflow-host";
     (host.closest(".workbench") ?? host.parentElement)?.append(overflow);
-    monaco.editor.defineTheme(theme, {
-      base: "vs-dark",
-      inherit: true,
-      rules: [],
-      colors: {
-        "editorHoverWidget.background": colors
-          .getPropertyValue("--nebula-panel")
-          .trim(),
-        "editorHoverWidget.foreground": colors
-          .getPropertyValue("--nebula-text")
-          .trim(),
-        "editorHoverWidget.border": colors
-          .getPropertyValue("--nebula-border")
-          .trim(),
-        "editorSuggestWidget.background": colors
-          .getPropertyValue("--nebula-panel")
-          .trim(),
-        "editorSuggestWidget.foreground": colors
-          .getPropertyValue("--nebula-text")
-          .trim(),
-        "editorSuggestWidget.border": colors
-          .getPropertyValue("--nebula-border")
-          .trim(),
-        "editor.background": colors.getPropertyValue("--nebula-canvas").trim(),
-        "editor.foreground": colors.getPropertyValue("--nebula-text").trim(),
-        "editorLineNumber.foreground": colors
-          .getPropertyValue("--nebula-muted")
-          .trim(),
-        "editorCursor.foreground": colors
-          .getPropertyValue("--nebula-accent")
-          .trim(),
-        "editor.lineHighlightBackground": colors
-          .getPropertyValue("--nebula-panel")
-          .trim(),
-        "editorLineNumber.activeForeground": colors
-          .getPropertyValue("--nebula-cyan")
-          .trim(),
-        "editor.selectionBackground": colors
-          .getPropertyValue("--nebula-active")
-          .trim(),
-      },
-    });
+    defineWorkbenchMonacoTheme(colors);
     const instance = monaco.editor.create(host, {
       model: null,
       theme,

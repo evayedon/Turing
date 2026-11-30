@@ -21,6 +21,12 @@ import { useLayout } from "../state/layout";
 vi.mock("./draft-ipc", () => import("../test/mock-draft-ipc"));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), isTauri: vi.fn() }));
 
+// Recovery checks on workspace open, independently of the primary IPC flow.
+vi.mock("../agent/agent-ipc", async (original) => ({
+  ...(await original<typeof import("../agent/agent-ipc")>()),
+  agentRecovery: vi.fn(async () => ({ kind: "list", tasks: [] })),
+}));
+
 // The workspace watcher polls in the background; hold it out of IPC sequences.
 vi.mock("../explorer/watch-ipc", () => ({
   pollWorkspaceChanges: vi.fn(() => new Promise(() => {})),

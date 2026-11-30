@@ -1,3 +1,4 @@
+import { AgentReview, RollbackIssues } from "./AgentReview";
 import { useEffect, useId, useState } from "react";
 import type { AgentEvent, AgentRequest } from "@turing/contracts";
 import { budgetUsage } from "../ask/AskPreferences";
@@ -30,19 +31,26 @@ export function AgentPanel({
     state.phase === "awaitingPlan" ||
     state.phase === "executing" ||
     state.phase === "review";
-  const status = agent.stopping
-    ? "Stopping agent…"
-    : state.review?.reason.kind === "cancelled" || state.error === "CANCELLED"
-      ? "Agent stopped"
-      : {
-          idle: "",
-          planning: "Planning…",
-          awaitingPlan: "Awaiting plan approval",
-          executing: "Agent working…",
-          review: "Ready for review",
-          finished: "Agent finished",
-          failed: errorMessage(state.error),
-        }[state.phase];
+  const finished = state.entries.find((event) => event.kind === "finished");
+  const status = finished
+    ? finished.outcome === "keep"
+      ? "Changes kept"
+      : finished.report?.complete === false
+        ? "Rollback incomplete"
+        : "Changes rolled back"
+    : agent.stopping
+      ? "Stopping agent…"
+      : state.review?.reason.kind === "cancelled" || state.error === "CANCELLED"
+        ? "Agent stopped"
+        : {
+            idle: "",
+            planning: "Planning…",
+            awaitingPlan: "Awaiting plan approval",
+            executing: "Agent working…",
+            review: "Ready for review",
+            finished: "Agent finished",
+            failed: errorMessage(state.error),
+          }[state.phase];
   const field = useId();
   const select = useId();
 
@@ -64,6 +72,14 @@ export function AgentPanel({
         </p>
         {agent.actionError && <p role="alert">{agent.actionError}</p>}
         <Timeline events={state.entries} openFile={openFile} />
+        {state.phase === "review" && state.review && state.taskId && (
+          <AgentReview
+            taskId={state.taskId}
+            review={state.review}
+            onDecide={agent.review}
+          />
+        )}
+        {finished && <RollbackIssues report={finished.report} />}
         {state.phase === "awaitingPlan" && state.plan && (
           <PlanCard
             key={state.taskId}
