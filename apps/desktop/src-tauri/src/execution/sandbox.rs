@@ -103,6 +103,9 @@ fn protected_name(name: &std::ffi::OsStr) -> bool {
         })
     });
     lefthook
+        || name == ".huskyrc"
+        || name.starts_with(".huskyrc.")
+        || name.starts_with("husky.config.")
         || [
             ".git",
             ".husky",
@@ -122,6 +125,19 @@ const GIT_FSMONITOR: &str = "Git config sets core.fsmonitor, which the sandbox c
 const GIT_HOOKS_PATH: &str =
     "core.hooksPath is not a plain directory inside the workspace, so the sandbox cannot protect it";
 const GIT_CONFIG_UNREADABLE: &str = "Git config cannot be read safely for the sandbox";
+const GIT_POINTER: &str =
+    "A .git file points to repository metadata outside the workspace, which Turing does not read";
+const GIT_ANCESTOR: &str =
+    "The workspace is inside a repository whose Git config is outside the workspace";
+
+/// The workspace belongs to a repository whose `.git` lies above it, so its config (includes,
+/// `core.hooksPath`, `core.fsmonitor`) cannot be checked without reading outside the
+/// workspace. Only the existence of `.git` in each ancestor is looked up, nothing is opened.
+fn repository_outside(workspace: &Path) -> Option<&'static str> {
+    let has_git = |dir: &Path| std::fs::symlink_metadata(dir.join(".git")).is_ok();
+    (!has_git(workspace) && workspace.ancestors().skip(1).any(has_git)).then_some(GIT_ANCESTOR)
+}
+
 #[cfg(target_os = "linux")]
 const HOOK_CONFIG_CREATABLE: &str =
     "A hook manager is in use and bubblewrap cannot stop a test from creating its config";
@@ -221,13 +237,16 @@ fn repo_hooks(repo: &Path, git_dir: &Path) -> Result<Option<PathBuf>, &'static s
     Ok(Some(path))
 }
 
-/// Config files of hook managers in use at `repo` that do not exist yet. A manager is in use
-/// when one of its config files exists or a hook in `.git/hooks` calls it. Creating the config
-/// of a manager that is not in use is harmless: nothing runs it, and installing its hooks
-/// needs `.git`, which stays read-only. husky needs no entry here: it is in use only through
-/// an existing `.husky` (protected) or a `core.hooksPath`, which must be a real directory.
+/// Config files of hook managers in use at `repo`: `(absent, protect)`. `absent` lists the
+/// config names that do not exist yet and must not be created; `protect` lists files outside
+/// the fixed protected names that hold hook configuration (husky v4's `package.json`, which
+/// may not exist). A manager is in use when one of its config files exists or a hook in
+/// `.git/hooks` calls it. Creating the config of a manager that is not in use is harmless:
+/// nothing runs it, and installing its hooks needs `.git`, which stays read-only. husky v9
+/// needs no entry: it runs only through an existing `.husky` (protected) or a
+/// `core.hooksPath`, which must be a real directory.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn absent_hook_configs(repo: &Path, git_dir: &Path) -> Vec<PathBuf> {
+fn hook_manager_configs(repo: &Path, git_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     use std::io::Read as _;
 
     let hooks_mention = |marker: &str| {
@@ -255,13 +274,42 @@ fn absent_hook_configs(repo: &Path, git_dir: &Path) -> Vec<PathBuf> {
         }
     }
     let pre_commit = vec![repo.join(".pre-commit-config.yaml")];
+    let husky: Vec<_> = [
+        ".huskyrc",
+        ".huskyrc.json",
+        ".huskyrc.yaml",
+        ".huskyrc.yml",
+        ".huskyrc.js",
+        ".huskyrc.cjs",
+        "husky.config.js",
+        "husky.config.cjs",
+    ]
+    .map(|name| repo.join(name))
+    .into();
+    // husky v4 reads a top-level "husky" key in package.json before its rc files.
+    let package = repo.join("package.json");
+    let package_has_husky = std::fs::symlink_metadata(&package)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= 1024 * 1024)
+        && std::fs::read(&package)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|value| value.get("husky").is_some());
+    let husky_in_use = package_has_husky || husky.iter().any(exists) || hooks_mention("husky");
     let mut absent = Vec::new();
     for (configs, marker) in [(lefthook, "lefthook"), (pre_commit, "pre-commit")] {
         if configs.iter().any(exists) || hooks_mention(marker) {
             absent.extend(configs.into_iter().filter(|path| !exists(path)));
         }
     }
-    absent
+    let mut protect = Vec::new();
+    if husky_in_use {
+        absent.extend(husky.into_iter().filter(|path| !exists(path)));
+        if !exists(&package) {
+            absent.push(package.clone());
+        }
+        protect.push(package);
+    }
+    (absent, protect)
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -301,8 +349,9 @@ struct Scan {
     shared: Vec<PathBuf>,
     /// Workspace entries with a [`protected_name`], read-only as a whole.
     protected: Vec<PathBuf>,
-    /// `core.hooksPath` directories, real directories strictly inside the workspace,
-    /// read-only as a whole.
+    /// `core.hooksPath` directories (real directories strictly inside the workspace) and
+    /// hook config files outside the fixed names, read-only as a whole. A config file may not
+    /// exist yet; it is then also listed in `absent_configs`.
     hooks: Vec<PathBuf>,
     /// Absent config files of hook managers in use, which must not be created.
     absent_configs: Vec<PathBuf>,
@@ -315,6 +364,9 @@ struct Scan {
 fn scan(workspace: &Path, temp: &Path) -> io::Result<Scan> {
     use std::{collections::HashMap, os::unix::fs::MetadataExt};
 
+    if let Some(reason) = repository_outside(workspace) {
+        return Err(refusal(reason));
+    }
     let mut result = Scan::default();
     let mut links: HashMap<(u64, u64), (u64, Vec<PathBuf>)> = HashMap::new();
     let mut directories = vec![(workspace.to_path_buf(), true), (temp.to_path_buf(), false)];
@@ -324,14 +376,18 @@ fn scan(workspace: &Path, temp: &Path) -> io::Result<Scan> {
             let kind = entry.file_type()?;
             if in_workspace && protected_name(&entry.file_name()) {
                 // Read-only as a whole, so nothing beneath needs its own rule.
-                if kind.is_dir() && entry.file_name().eq_ignore_ascii_case(".git") {
+                if entry.file_name().eq_ignore_ascii_case(".git") {
+                    // A worktree or submodule pointer names metadata outside the workspace.
+                    if !kind.is_dir() {
+                        return Err(refusal(GIT_POINTER));
+                    }
                     let git_dir = entry.path();
                     result
                         .hooks
                         .extend(repo_hooks(&directory, &git_dir).map_err(refusal)?);
-                    result
-                        .absent_configs
-                        .extend(absent_hook_configs(&directory, &git_dir));
+                    let (absent, protect) = hook_manager_configs(&directory, &git_dir);
+                    result.absent_configs.extend(absent);
+                    result.hooks.extend(protect);
                 }
                 result.protected.push(entry.path());
             } else if kind.is_dir() {
@@ -427,6 +483,13 @@ impl Sandbox {
         network: bool,
         grants: TaskGrants<'_>,
     ) -> Availability {
+        if let Some(reason) = workspace
+            .canonicalize()
+            .ok()
+            .and_then(|root| repository_outside(&root))
+        {
+            return Availability::Unavailable(reason);
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let _ = (grants.task_id, grants.record);
@@ -678,10 +741,10 @@ mod tests {
         let git = repo.join(".git");
         fs::create_dir_all(git.join("hooks")).unwrap();
         fs::write(git.join("hooks/pre-commit.sample"), "lefthook pre-commit").unwrap();
-        assert!(absent_hook_configs(repo, &git).is_empty());
+        assert_eq!(hook_manager_configs(repo, &git), (vec![], vec![]));
 
         fs::write(repo.join("lefthook.yml"), "").unwrap();
-        let absent = absent_hook_configs(repo, &git);
+        let (absent, _) = hook_manager_configs(repo, &git);
         assert!(absent.contains(&repo.join("lefthook-local.yml")));
         assert!(absent.contains(&repo.join(".config/lefthook.toml")));
         assert!(!absent.contains(&repo.join("lefthook.yml")));
@@ -695,9 +758,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            absent_hook_configs(repo, &git),
+            hook_manager_configs(repo, &git).0,
             [repo.join(".pre-commit-config.yaml")]
         );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn detects_husky_v4_from_package_json_rc_files_or_installed_hooks() {
+        for setup in ["package", "rc", "hook", "none"] {
+            let root = tempfile::tempdir().unwrap();
+            let repo = root.path();
+            let git = repo.join(".git");
+            fs::create_dir_all(git.join("hooks")).unwrap();
+            let package = repo.join("package.json");
+            match setup {
+                "package" => fs::write(&package, r#"{"husky":{"hooks":{}}}"#).unwrap(),
+                "rc" => fs::write(repo.join(".huskyrc.json"), "{}").unwrap(),
+                "hook" => fs::write(git.join("hooks/pre-commit"), "# husky").unwrap(),
+                _ => fs::write(&package, r#"{"scripts":{"husky":"x"}}"#).unwrap(),
+            }
+            let (absent, protect) = hook_manager_configs(repo, &git);
+            if setup == "none" {
+                assert_eq!((absent, protect), (vec![], vec![]), "{setup}");
+                continue;
+            }
+            assert_eq!(protect, std::slice::from_ref(&package), "{setup}");
+            assert!(absent.contains(&repo.join(".huskyrc")), "{setup}");
+            // A missing package.json could be created with a "husky" key.
+            assert_eq!(absent.contains(&package), setup != "package", "{setup}");
+        }
+        for name in [".huskyrc", ".huskyrc.json", "husky.config.js"] {
+            assert!(protected_name(std::ffi::OsStr::new(name)), "{name}");
+        }
     }
 
     #[test]
@@ -1481,6 +1574,72 @@ mod conformance {
                 let result = fixture.run(&sandbox, false, WRITE, &[&path]);
                 assert!(result.exit_code.is_some_and(|code| code != 0), "{path:?}");
                 assert!(!path.exists(), "{path:?}");
+            }
+        }
+    }
+
+    fn detect_reason(fixture: &Fixture) -> Option<&'static str> {
+        let cwd = Dir::open_ambient_dir(&fixture.workspace, ambient_authority()).unwrap();
+        match Sandbox::detect(
+            &cwd,
+            &fixture.workspace,
+            &fixture.temp,
+            Some(&fixture.home),
+            &fixture.node,
+            false,
+            TaskGrants {
+                task_id: Uuid::new_v4(),
+                record: &mut |_| Ok(()),
+            },
+        ) {
+            Availability::Available(_) => None,
+            Availability::Unavailable(reason) => Some(reason),
+        }
+    }
+
+    /// Fix round 3: a repository whose metadata Turing cannot read inside the workspace (an
+    /// ancestor repository or a `.git` pointer file) makes the sandbox unavailable.
+    #[test]
+    fn repositories_outside_the_workspace_make_the_sandbox_unavailable() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.root.path().join(".git")).unwrap();
+        assert_eq!(detect_reason(&fixture), Some(GIT_ANCESTOR));
+        // The workspace's own repository is checked instead of the ancestor.
+        fs::create_dir(fixture.workspace.join(".git")).unwrap();
+        assert_ne!(detect_reason(&fixture), Some(GIT_ANCESTOR));
+
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.workspace.join("module")).unwrap();
+        fs::write(
+            fixture.workspace.join("module/.git"),
+            "gitdir: ../../elsewhere/.git/modules/module\n",
+        )
+        .unwrap();
+        let reason = detect_reason(&fixture).expect("sandbox offered for a .git file");
+        // Windows refuses every Git entry with its own reason.
+        assert!(cfg!(windows) || reason == GIT_POINTER, "{reason}");
+    }
+
+    /// husky v4 keeps its hooks in package.json or rc files: macOS keeps them read-only and
+    /// not creatable; bubblewrap cannot stop creation, so Linux reports unavailable.
+    #[cfg(not(windows))]
+    #[test]
+    fn husky_v4_configuration_is_read_only() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.workspace.join(".git")).unwrap();
+        let package = fixture.workspace.join("package.json");
+        fs::write(&package, r#"{"husky":{"hooks":{"pre-commit":"npm test"}}}"#).unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(detect_reason(&fixture), Some(HOOK_CONFIG_CREATABLE));
+        #[cfg(target_os = "macos")]
+        {
+            let Some(sandbox) = fixture.detect(false) else {
+                return;
+            };
+            for path in [&package, &fixture.workspace.join(".huskyrc.js")] {
+                let result = fixture.run(&sandbox, false, WRITE, &[path]);
+                assert!(result.exit_code.is_some_and(|code| code != 0), "{path:?}");
+                assert_ne!(fs::read(path).ok(), Some(b"probe".to_vec()), "{path:?}");
             }
         }
     }

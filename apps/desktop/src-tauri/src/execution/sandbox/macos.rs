@@ -63,7 +63,9 @@ const PROTECTED: &str = r##"
 (deny file-write* (require-all (subpath (param "WORKSPACE")) (regex
     #"/\.([gG][iI][tT]|[hH][uU][sS][kK][yY]|[gG][iI][tT][hH][oO][oO][kK][sS])(/|$)"
     #"/\.?[lL][eE][fF][tT][hH][oO][oO][kK](-[lL][oO][cC][aA][lL])?\.([yY][aA]?[mM][lL]|[jJ][sS][oO][nN]|[tT][oO][mM][lL])(/|$)"
-    #"/\.[pP][rR][eE]-[cC][oO][mM][mM][iI][tT]-[cC][oO][nN][fF][iI][gG]\.[yY][aA]?[mM][lL](/|$)")))
+    #"/\.[pP][rR][eE]-[cC][oO][mM][mM][iI][tT]-[cC][oO][nN][fF][iI][gG]\.[yY][aA]?[mM][lL](/|$)"
+    #"/\.[hH][uU][sS][kK][yY][rR][cC](\.[^/]*)?(/|$)"
+    #"/[hH][uU][sS][kK][yY]\.[cC][oO][nN][fF][iI][gG]\.[^/]*(/|$)")))
 "##;
 
 fn directory_id(path: &Path) -> Option<(u64, u64)> {

@@ -1183,9 +1183,13 @@ starts. Each unsandboxed run requires its own native approval.
   The sandbox is unavailable (per-run approval) when a repository's Git
   config includes another file, sets `core.fsmonitor`, cannot be read
   safely, or sets a `core.hooksPath` that is not a plain relative path of
-  real directories strictly inside the workspace.
-- When lefthook or pre-commit is in use (a config file exists or a hook in
-  `.git/hooks` calls it), its absent config names must not be creatable:
+  real directories strictly inside the workspace. It is also unavailable
+  when the workspace sits inside a repository whose `.git` is above it, or
+  when any `.git` in the workspace is a file (worktree or submodule
+  pointer): Turing does not read Git metadata outside the workspace.
+- When lefthook, pre-commit or husky v4 (`.huskyrc*`, `husky.config.*` or a
+  `"husky"` key in `package.json`, which is then read-only) is in use (a
+  config file exists or a hook in `.git/hooks` calls it), its absent config names must not be creatable:
   macOS denies creation, and Linux reports the sandbox unavailable because
   bubblewrap can only protect existing files.
 - Network is off by default. With network enabled, supported toolchain

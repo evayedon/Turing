@@ -379,11 +379,12 @@ impl Policy {
             {
                 continue;
             }
-            // A missing hooks directory could be created by the test and run later.
-            if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+            // A missing hooks path could be created by the test and run later; a link could
+            // mount its target.
+            if !fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.is_symlink()) {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "core.hooksPath is not a directory bubblewrap can bind read-only",
+                    "a hook path is not a file or directory bubblewrap can bind read-only",
                 ));
             }
             command.arg("--ro-bind").arg(path).arg(path);
