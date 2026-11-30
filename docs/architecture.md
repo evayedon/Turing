@@ -1193,11 +1193,12 @@ starts. Each unsandboxed run requires its own native approval.
   after each sandboxed test run. A new one emits a `gitWarning` timeline
   event, is listed in the review, and every later test run in that task
   needs the per-run approval.
-- Turing's own Git commands pass `core.fsmonitor=false`, a null
-  `core.hooksPath` and `core.pager=cat`, and diffs use `--no-ext-diff
---no-textconv`, so repository config cannot make the Git panel run a
-  program through those settings. Commits from the Git panel therefore do
-  not run repository hooks.
+- Turing's own Git commands pass `core.fsmonitor=false` and
+  `core.pager=cat`, and diffs use `--no-ext-diff --no-textconv`, so
+  repository config cannot make the Git panel run a program through those
+  settings. Git panel commits still run the developer's repository hooks:
+  `.git` and hook directories are read-only inside the sandbox, Windows
+  refuses Git workspaces, and hook files a test creates are flagged.
 - When lefthook, pre-commit or husky v4 (`.huskyrc*`, `husky.config.*` or a
   `"husky"` key in `package.json`, which is then read-only) is in use (a
   config file exists or a hook in `.git/hooks` calls it), its absent config names must not be creatable:

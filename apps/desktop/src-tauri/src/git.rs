@@ -19,11 +19,6 @@ use crate::workspace::WorkspaceService;
 
 const MAX_LOG_ENTRIES: u32 = 200;
 
-/// A hooks directory that holds no hooks: hook lookups under the null device fail.
-#[cfg(windows)]
-const NO_HOOKS: &str = "core.hooksPath=NUL";
-#[cfg(not(windows))]
-const NO_HOOKS: &str = "core.hooksPath=/dev/null";
 const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
 const MAX_COMMIT_MESSAGE_BYTES: usize = 64 * 1024;
 
@@ -177,15 +172,10 @@ fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
         .args(["-c", "color.ui=never", "-c", "core.quotepath=false"])
         // The repository's own config can name programs to run (for example after an agent
         // test created `.git` where the sandbox could not stop it). Turing's commands never
-        // run an fsmonitor, hook or pager; diffs also pass `--no-ext-diff --no-textconv`.
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            NO_HOOKS,
-            "-c",
-            "core.pager=cat",
-        ])
+        // run an fsmonitor or pager; diffs also pass `--no-ext-diff --no-textconv`. The
+        // developer's commit hooks still run: `.git` and hook directories are read-only in the
+        // sandbox, and hook files a test creates are flagged before any later run.
+        .args(["-c", "core.fsmonitor=false", "-c", "core.pager=cat"])
         .arg("--no-optional-locks")
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -629,10 +619,11 @@ mod tests {
         folder
     }
 
-    /// Repository config cannot make Turing's own Git commands run a program.
+    /// Repository config cannot make Turing's Git commands run an fsmonitor, while the
+    /// developer's commit hooks keep running on a Git panel commit.
     #[cfg(unix)]
     #[test]
-    fn status_and_commit_run_no_fsmonitor_or_hook_from_repository_config() {
+    fn status_runs_no_fsmonitor_and_commit_runs_the_repository_hooks() {
         use std::os::unix::fs::PermissionsExt;
 
         let folder = repository();
@@ -655,7 +646,7 @@ mod tests {
         stage_at(root, "a.txt").unwrap();
         commit_at(root, "Add a").unwrap();
         assert!(!marker("fsmonitor").exists(), "fsmonitor ran");
-        assert!(!marker("hook").exists(), "pre-commit hook ran");
+        assert!(marker("hook").exists(), "pre-commit hook did not run");
         // The same repository does run them for plain git, so the test is meaningful.
         let output = Command::new("git")
             .arg("-C")
