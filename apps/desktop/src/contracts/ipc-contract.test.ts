@@ -466,6 +466,10 @@ const agentEventShapes = {
     tool: "required",
     reason: { values: agentRefusals },
   }),
+  gitWarning: shape<Extract<AgentEvent, { kind: "gitWarning" }>>()({
+    kind: { values: ["gitWarning"] },
+    relativePath: "required",
+  }),
   error: shape<Extract<AgentEvent, { kind: "error" }>>()({
     kind: { values: ["error"] },
     code: { values: errors.agent },
@@ -475,6 +479,7 @@ const agentEventShapes = {
     reason: "required",
     files: "required",
     untrackedChanges: "required",
+    gitWarnings: "required",
     verification: "required",
     sandboxed: "nullable",
     summary: "nullable",
