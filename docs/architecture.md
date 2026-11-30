@@ -1179,10 +1179,15 @@ starts. Each unsandboxed run requires its own native approval.
   revocation keeps the log. Windows workspaces with Git or hook definitions,
   and Node-family programs, require the unsandboxed approval fallback.
 - Hook definitions are `.husky`, `.githooks`, lefthook and pre-commit
-  configuration (any depth, any case), and the `core.hooksPath` directory
-  when the repository's config sets one inside the workspace. A config that
-  cannot be read safely (includes, unusual escapes) leaves only the fixed
-  names protected.
+  configuration (any depth, any case), and the `core.hooksPath` directory.
+  The sandbox is unavailable (per-run approval) when a repository's Git
+  config includes another file, sets `core.fsmonitor`, cannot be read
+  safely, or sets a `core.hooksPath` that is not a plain relative path of
+  real directories strictly inside the workspace.
+- When lefthook or pre-commit is in use (a config file exists or a hook in
+  `.git/hooks` calls it), its absent config names must not be creatable:
+  macOS denies creation, and Linux reports the sandbox unavailable because
+  bubblewrap can only protect existing files.
 - Network is off by default. With network enabled, supported toolchain
   download caches can be writable. The allowlist is platform-specific.
 

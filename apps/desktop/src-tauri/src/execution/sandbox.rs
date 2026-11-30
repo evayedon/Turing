@@ -80,6 +80,7 @@ pub(crate) fn detect_for_program(
 use super::ExecutionError;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use super::{baseline_env, process, Progress};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
 
 /// A path-based sandbox cannot protect more paths than this without slowing every run.
@@ -94,48 +95,68 @@ fn protected_name(name: &std::ffi::OsStr) -> bool {
         return false;
     };
     let name = name.to_ascii_lowercase();
-    let yaml = |stem: &str| {
-        [".yml", ".yaml"]
-            .iter()
-            .any(|ext| name == format!("{stem}{ext}"))
-    };
-    [".git", ".husky", ".githooks"].contains(&name.as_str())
+    let lefthook = ["", "."].iter().any(|dot| {
+        ["", "-local"].iter().any(|local| {
+            LEFTHOOK_EXTENSIONS
+                .iter()
+                .any(|ext| name == format!("{dot}lefthook{local}{ext}"))
+        })
+    });
+    lefthook
         || [
-            "lefthook",
-            ".lefthook",
-            "lefthook-local",
-            ".lefthook-local",
-            ".pre-commit-config",
+            ".git",
+            ".husky",
+            ".githooks",
+            ".pre-commit-config.yaml",
+            ".pre-commit-config.yml",
         ]
-        .into_iter()
-        .any(yaml)
+        .contains(&name.as_str())
 }
 
-/// The `core.hooksPath` value in a Git config, or `None` when the file cannot be read
-/// safely (includes, escapes other than `\\` and `\"`, or text after a section header).
-fn hooks_path_setting(config: &str) -> Option<Option<String>> {
+const LEFTHOOK_EXTENSIONS: [&str; 4] = [".yml", ".yaml", ".json", ".toml"];
+
+/// Why a repository's hook setup keeps the sandbox from protecting it. Each one routes the
+/// run to the per-run unsandboxed approval instead of running with a gap.
+const GIT_INCLUDE: &str = "Git config includes another file, which the sandbox cannot protect";
+const GIT_FSMONITOR: &str = "Git config sets core.fsmonitor, which the sandbox cannot protect";
+const GIT_HOOKS_PATH: &str =
+    "core.hooksPath is not a plain directory inside the workspace, so the sandbox cannot protect it";
+const GIT_CONFIG_UNREADABLE: &str = "Git config cannot be read safely for the sandbox";
+#[cfg(target_os = "linux")]
+const HOOK_CONFIG_CREATABLE: &str =
+    "A hook manager is in use and bubblewrap cannot stop a test from creating its config";
+
+/// The `core.hooksPath` value in a Git config. Refuses includes (the included file may be
+/// writable), `core.fsmonitor`, and anything it cannot read safely: escapes other than `\\`
+/// and `\"`, an unclosed quote, a line continuation or text after a section header.
+fn git_config_hooks(config: &str) -> Result<Option<String>, &'static str> {
     let mut section = String::new();
     let mut value = None;
     for line in config.lines().map(str::trim) {
         if let Some(header) = line.strip_prefix('[') {
-            let (header, rest) = header.split_once(']')?;
+            let (header, rest) = header.split_once(']').ok_or(GIT_CONFIG_UNREADABLE)?;
             if !(rest.trim().is_empty() || rest.trim_start().starts_with(['#', ';'])) {
-                return None;
+                return Err(GIT_CONFIG_UNREADABLE);
             }
             section = header.trim().to_ascii_lowercase();
             if section.starts_with("include") {
-                return None;
+                return Err(GIT_INCLUDE);
             }
             continue;
         }
-        let Some((key, raw)) = line.split_once('=') else {
+        let key = line.split_once('=').map_or(line, |(key, _)| key).trim();
+        if section != "core" {
             continue;
-        };
-        if section == "core" && key.trim().eq_ignore_ascii_case("hookspath") {
-            value = Some(config_value(raw)?);
+        }
+        if key.eq_ignore_ascii_case("fsmonitor") {
+            return Err(GIT_FSMONITOR);
+        }
+        if key.eq_ignore_ascii_case("hookspath") {
+            let raw = line.split_once('=').ok_or(GIT_HOOKS_PATH)?.1;
+            value = Some(config_value(raw).ok_or(GIT_CONFIG_UNREADABLE)?);
         }
     }
-    Some(value)
+    Ok(value)
 }
 
 fn config_value(raw: &str) -> Option<String> {
@@ -156,32 +177,119 @@ fn config_value(raw: &str) -> Option<String> {
     (!quoted).then(|| value.trim_end().to_owned())
 }
 
-/// The `core.hooksPath` directory of the repository at `repo` when it resolves inside the
-/// workspace. A value that cannot be parsed safely is ignored; the fixed hook names stay
-/// protected either way.
-fn hooks_path(repo: &Path, git_dir: &Path, workspace: &Path) -> Option<PathBuf> {
-    use std::path::Component;
+/// The protected `core.hooksPath` directory of the repository at `repo`, if one is set. Only
+/// a plain relative path of real directories strictly inside the workspace can be protected:
+/// a link anywhere on the path, `.`, `..`, an absolute, `~` or missing path is refused.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn repo_hooks(repo: &Path, git_dir: &Path) -> Result<Option<PathBuf>, &'static str> {
+    use std::{io::Read as _, path::Component};
+    const MAX_CONFIG: u64 = 1024 * 1024;
 
     let config = git_dir.join("config");
-    if std::fs::metadata(&config).ok()?.len() > 1024 * 1024 {
-        return None;
+    let text = match std::fs::symlink_metadata(&config) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        // A link or FIFO could point anywhere or block the read.
+        Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_CONFIG => {
+            let mut bytes = Vec::new();
+            std::fs::File::open(&config)
+                .and_then(|file| file.take(MAX_CONFIG + 1).read_to_end(&mut bytes))
+                .map_err(|_| GIT_CONFIG_UNREADABLE)?;
+            String::from_utf8(bytes).map_err(|_| GIT_CONFIG_UNREADABLE)?
+        }
+        _ => return Err(GIT_CONFIG_UNREADABLE),
+    };
+    let Some(value) = git_config_hooks(&text)? else {
+        return Ok(None);
+    };
+    let relative = Path::new(&value);
+    if value.is_empty()
+        || value.starts_with('~')
+        || !relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(GIT_HOOKS_PATH);
     }
-    let value = hooks_path_setting(&std::fs::read_to_string(config).ok()?)??;
-    if value.is_empty() || value.starts_with('~') {
-        return None;
-    }
-    let mut path = PathBuf::new();
-    for component in repo.join(value).components() {
-        match component {
-            Component::ParentDir => {
-                path.pop();
-            }
-            Component::CurDir => {}
-            other => path.push(other),
+    let mut path = repo.to_path_buf();
+    for component in relative.components() {
+        path.push(component);
+        // `is_dir` on link metadata is false for a link.
+        if !std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+            return Err(GIT_HOOKS_PATH);
         }
     }
-    let path = path.canonicalize().unwrap_or(path);
-    path.starts_with(workspace).then_some(path)
+    Ok(Some(path))
+}
+
+/// Config files of hook managers in use at `repo` that do not exist yet. A manager is in use
+/// when one of its config files exists or a hook in `.git/hooks` calls it. Creating the config
+/// of a manager that is not in use is harmless: nothing runs it, and installing its hooks
+/// needs `.git`, which stays read-only. husky needs no entry here: it is in use only through
+/// an existing `.husky` (protected) or a `core.hooksPath`, which must be a real directory.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn absent_hook_configs(repo: &Path, git_dir: &Path) -> Vec<PathBuf> {
+    use std::io::Read as _;
+
+    let hooks_mention = |marker: &str| {
+        std::fs::read_dir(git_dir.join("hooks"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| !entry.file_name().to_string_lossy().ends_with(".sample"))
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .any(|entry| {
+                let mut head = Vec::new();
+                std::fs::File::open(entry.path())
+                    .and_then(|file| file.take(64 * 1024).read_to_end(&mut head))
+                    .is_ok()
+                    && String::from_utf8_lossy(&head).contains(marker)
+            })
+    };
+    let exists = |path: &PathBuf| std::fs::symlink_metadata(path).is_ok();
+    let mut lefthook = Vec::new();
+    for directory in [repo.to_path_buf(), repo.join(".config")] {
+        for name in ["lefthook", ".lefthook", "lefthook-local", ".lefthook-local"] {
+            for extension in LEFTHOOK_EXTENSIONS {
+                lefthook.push(directory.join(format!("{name}{extension}")));
+            }
+        }
+    }
+    let pre_commit = vec![repo.join(".pre-commit-config.yaml")];
+    let mut absent = Vec::new();
+    for (configs, marker) in [(lefthook, "lefthook"), (pre_commit, "pre-commit")] {
+        if configs.iter().any(exists) || hooks_mention(marker) {
+            absent.extend(configs.into_iter().filter(|path| !exists(path)));
+        }
+    }
+    absent
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Debug)]
+struct Refusal(&'static str);
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl std::error::Error for Refusal {}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn refusal(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, Refusal(reason))
+}
+
+/// The reason a scan refused the workspace, for the unavailable message.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn refusal_reason(error: &io::Error) -> Option<&'static str> {
+    error
+        .get_ref()?
+        .downcast_ref::<Refusal>()
+        .map(|refusal| refusal.0)
 }
 
 /// Entries in the writable roots that path rules alone would leave writable.
@@ -193,13 +301,16 @@ struct Scan {
     shared: Vec<PathBuf>,
     /// Workspace entries with a [`protected_name`], read-only as a whole.
     protected: Vec<PathBuf>,
-    /// `core.hooksPath` directories inside the workspace, read-only as a whole. They may not
-    /// exist yet.
+    /// `core.hooksPath` directories, real directories strictly inside the workspace,
+    /// read-only as a whole.
     hooks: Vec<PathBuf>,
+    /// Absent config files of hook managers in use, which must not be created.
+    absent_configs: Vec<PathBuf>,
 }
 
 /// Walks the workspace and task directory without following links. Fails closed if a
-/// directory cannot be read or too many shared files would need their own rule.
+/// directory cannot be read, too many paths would need their own rule, or a repository's
+/// hook setup cannot be protected ([`refusal_reason`] names it).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn scan(workspace: &Path, temp: &Path) -> io::Result<Scan> {
     use std::{collections::HashMap, os::unix::fs::MetadataExt};
@@ -214,9 +325,13 @@ fn scan(workspace: &Path, temp: &Path) -> io::Result<Scan> {
             if in_workspace && protected_name(&entry.file_name()) {
                 // Read-only as a whole, so nothing beneath needs its own rule.
                 if kind.is_dir() && entry.file_name().eq_ignore_ascii_case(".git") {
+                    let git_dir = entry.path();
                     result
                         .hooks
-                        .extend(hooks_path(&directory, &entry.path(), workspace));
+                        .extend(repo_hooks(&directory, &git_dir).map_err(refusal)?);
+                    result
+                        .absent_configs
+                        .extend(absent_hook_configs(&directory, &git_dir));
                 }
                 result.protected.push(entry.path());
             } else if kind.is_dir() {
@@ -336,6 +451,21 @@ impl Sandbox {
                 .ok()??;
                 status.success().then_some(Self { policy })
             };
+            // Name a hook setup the sandbox cannot protect instead of the generic reason.
+            if let (Ok(root), Ok(scratch)) = (workspace.canonicalize(), temp.canonicalize()) {
+                match scan(&root, &scratch) {
+                    Err(error) => {
+                        if let Some(reason) = refusal_reason(&error) {
+                            return Availability::Unavailable(reason);
+                        }
+                    }
+                    #[cfg(target_os = "linux")]
+                    Ok(found) if !found.absent_configs.is_empty() => {
+                        return Availability::Unavailable(HOOK_CONFIG_CREATABLE);
+                    }
+                    Ok(_) => {}
+                }
+            }
             match platform::policies(workspace, temp, home, program, network).find_map(probe) {
                 Some(sandbox) => Availability::Available(sandbox),
                 None => Availability::Unavailable(platform::UNAVAILABLE),
@@ -445,6 +575,7 @@ impl Sandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::fs;
 
     #[test]
@@ -459,6 +590,8 @@ mod tests {
             "LEFTHOOK-LOCAL.YML",
             ".lefthook-local.yml",
             ".pre-commit-config.yaml",
+            "lefthook.json",
+            ".lefthook-local.TOML",
         ] {
             assert!(protected_name(std::ffi::OsStr::new(name)), "{name}");
         }
@@ -466,7 +599,7 @@ mod tests {
             ".github",
             ".gitignore",
             "husky",
-            "lefthook.json",
+            "lefthook.ini",
             "pre-commit-config.yaml",
         ] {
             assert!(!protected_name(std::ffi::OsStr::new(name)), "{name}");
@@ -476,48 +609,95 @@ mod tests {
     #[test]
     fn reads_core_hooks_path_or_refuses_unsafe_config() {
         for (config, expected) in [
-            ("[core]\n\thooksPath = .husky/_\n", Some(Some(".husky/_"))),
-            ("[CORE]\nHooksPath=\"a b\" # note\n", Some(Some("a b"))),
+            ("[core]\n\thooksPath = .husky/_\n", Ok(Some(".husky/_"))),
+            ("[CORE]\nHooksPath=\"a b\" # note\n", Ok(Some("a b"))),
             (
                 "[core]\nhooksPath = a\n[core]\nhooksPath = b\n",
-                Some(Some("b")),
+                Ok(Some("b")),
             ),
-            ("[user]\nhooksPath = x\n[core]\nbare = false\n", Some(None)),
-            ("[core \"x\"]\nhooksPath = y\n", Some(None)),
-            ("[include]\npath = other\n[core]\nhooksPath = a\n", None),
-            ("[includeIf \"gitdir:x\"]\npath = o\n", None),
-            ("[core]\nhooksPath = a\\tb\n", None),
-            ("[core]\nhooksPath = \"open\n", None),
-            ("[core] hooksPath = a\n", None),
+            ("[user]\nhooksPath = x\n[core]\nbare = false\n", Ok(None)),
+            ("[core \"x\"]\nhooksPath = y\n", Ok(None)),
+            ("[include]\npath = ../.gitconfig\n", Err(GIT_INCLUDE)),
+            ("[includeIf \"gitdir:x\"]\npath = o\n", Err(GIT_INCLUDE)),
+            ("[core]\n\tfsmonitor = ./watch.sh\n", Err(GIT_FSMONITOR)),
+            ("[core]\n\tFSMonitor\n", Err(GIT_FSMONITOR)),
+            ("[core]\nhooksPath = a\\tb\n", Err(GIT_CONFIG_UNREADABLE)),
+            ("[core]\nhooksPath = a\\\nb\n", Err(GIT_CONFIG_UNREADABLE)),
+            ("[core]\nhooksPath = \"open\n", Err(GIT_CONFIG_UNREADABLE)),
+            ("[core] hooksPath = a\n", Err(GIT_CONFIG_UNREADABLE)),
         ] {
             assert_eq!(
-                hooks_path_setting(config),
+                git_config_hooks(config),
                 expected.map(|value| value.map(str::to_owned)),
                 "{config}"
             );
         }
     }
 
+    /// Only a plain relative path of real directories strictly inside the workspace is
+    /// protected; anything else makes the sandbox unavailable.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    fn resolves_hooks_path_only_inside_the_workspace() {
+    fn protects_only_a_plain_real_hooks_directory() {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().canonicalize().unwrap();
         let git = workspace.join(".git");
-        fs::create_dir(&git).unwrap();
+        for dir in [".git", "tools/hooks", "scripts/hooks"] {
+            fs::create_dir_all(workspace.join(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink("scripts", workspace.join("link")).unwrap();
+        std::os::unix::fs::symlink("scripts/hooks", workspace.join("hooks-link")).unwrap();
         for (value, expected) in [
-            ("tools/hooks", Some(workspace.join("tools/hooks"))),
-            ("./a/../b", Some(workspace.join("b"))),
-            ("../outside", None),
-            ("~/hooks", None),
-            ("/etc/hooks", None),
+            ("tools/hooks", Ok(Some(workspace.join("tools/hooks")))),
+            ("\"tools/hooks\"", Ok(Some(workspace.join("tools/hooks")))),
+            ("hooks-link", Err(GIT_HOOKS_PATH)),
+            ("link/hooks", Err(GIT_HOOKS_PATH)),
+            (".", Err(GIT_HOOKS_PATH)),
+            ("./tools/hooks", Err(GIT_HOOKS_PATH)),
+            ("tools/../tools/hooks", Err(GIT_HOOKS_PATH)),
+            ("missing", Err(GIT_HOOKS_PATH)),
+            ("../outside", Err(GIT_HOOKS_PATH)),
+            ("~/hooks", Err(GIT_HOOKS_PATH)),
+            ("/etc/hooks", Err(GIT_HOOKS_PATH)),
         ] {
             fs::write(git.join("config"), format!("[core]\nhooksPath = {value}\n")).unwrap();
-            assert_eq!(
-                hooks_path(&workspace, &git, &workspace),
-                expected,
-                "{value}"
-            );
+            assert_eq!(repo_hooks(&workspace, &git), expected, "{value}");
         }
+        fs::remove_file(git.join("config")).unwrap();
+        assert_eq!(repo_hooks(&workspace, &git), Ok(None));
+        // A config that is a link could point anywhere, including a FIFO.
+        std::os::unix::fs::symlink("/dev/zero", git.join("config")).unwrap();
+        assert_eq!(repo_hooks(&workspace, &git), Err(GIT_CONFIG_UNREADABLE));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn lists_absent_configs_only_for_hook_managers_in_use() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path();
+        let git = repo.join(".git");
+        fs::create_dir_all(git.join("hooks")).unwrap();
+        fs::write(git.join("hooks/pre-commit.sample"), "lefthook pre-commit").unwrap();
+        assert!(absent_hook_configs(repo, &git).is_empty());
+
+        fs::write(repo.join("lefthook.yml"), "").unwrap();
+        let absent = absent_hook_configs(repo, &git);
+        assert!(absent.contains(&repo.join("lefthook-local.yml")));
+        assert!(absent.contains(&repo.join(".config/lefthook.toml")));
+        assert!(!absent.contains(&repo.join("lefthook.yml")));
+        assert!(!absent.contains(&repo.join(".pre-commit-config.yaml")));
+
+        // An installed pre-commit hook puts pre-commit in use even without its config.
+        fs::remove_file(repo.join("lefthook.yml")).unwrap();
+        fs::write(
+            git.join("hooks/pre-commit"),
+            "# File generated by pre-commit",
+        )
+        .unwrap();
+        assert_eq!(
+            absent_hook_configs(repo, &git),
+            [repo.join(".pre-commit-config.yaml")]
+        );
     }
 
     #[test]
@@ -1042,8 +1222,10 @@ mod conformance {
         ] {
             fs::create_dir_all(fixture.workspace.join(dir)).unwrap();
         }
+        // A lefthook config at the repository root would put lefthook in use, which Linux
+        // cannot protect (see `configs_of_a_hook_manager_in_use_cannot_be_created`).
         for file in [
-            "lefthook.yml",
+            "nested/lefthook.yml",
             ".pre-commit-config.yaml",
             "nested/.lefthook-local.yaml",
         ] {
@@ -1062,7 +1244,7 @@ mod conformance {
             ".husky/pre-commit",
             ".githooks/pre-commit",
             "nested/.HUSKY/pre-push",
-            "lefthook.yml",
+            "nested/lefthook.yml",
             ".pre-commit-config.yaml",
             "nested/.lefthook-local.yaml",
             "tools/hooks/pre-commit",
@@ -1224,6 +1406,82 @@ mod conformance {
         .collect();
         if std::env::var_os("TURING_CI_REQUIRE_SANDBOX").is_some() {
             assert_eq!(labels, ["bubblewrap", "Landlock (network: TCP only)"]);
+        }
+    }
+
+    /// Fix round 2: a Git config include (whose target may be writable), `core.fsmonitor`,
+    /// a linked `core.hooksPath` and `core.hooksPath = .` cannot be protected, so the sandbox
+    /// is unavailable and each run needs the unsandboxed approval.
+    #[test]
+    fn unprotectable_hook_setups_make_the_sandbox_unavailable() {
+        for (config, link, reason) in [
+            (
+                "[include]\n\tpath = ../shared.gitconfig\n",
+                false,
+                "includes another file",
+            ),
+            (
+                "[core]\n\tfsmonitor = ./watch.sh\n",
+                false,
+                "core.fsmonitor",
+            ),
+            ("[core]\n\thooksPath = hooks-link\n", true, "core.hooksPath"),
+            ("[core]\n\thooksPath = .\n", false, "core.hooksPath"),
+        ] {
+            let fixture = Fixture::new();
+            fs::create_dir_all(fixture.workspace.join(".git")).unwrap();
+            fs::create_dir_all(fixture.workspace.join("scripts/hooks")).unwrap();
+            fs::write(fixture.workspace.join("shared.gitconfig"), "").unwrap();
+            fs::write(fixture.workspace.join(".git/config"), config).unwrap();
+            #[cfg(unix)]
+            if link {
+                std::os::unix::fs::symlink("scripts/hooks", fixture.workspace.join("hooks-link"))
+                    .unwrap();
+            }
+            #[cfg(not(unix))]
+            let _ = link;
+            match detect_for_program(&fixture, &fixture.node) {
+                Availability::Available(_) => panic!("sandbox offered for {config:?}"),
+                // Windows refuses every Git workspace, with its own reason.
+                Availability::Unavailable(actual) => {
+                    assert!(
+                        cfg!(windows) || actual.contains(reason),
+                        "{config:?}: {actual}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// When lefthook is in use, its other config names must not be creatable: macOS denies
+    /// creation; bubblewrap can only bind existing files, so Linux reports unavailable.
+    #[cfg(not(windows))]
+    #[test]
+    fn configs_of_a_hook_manager_in_use_cannot_be_created() {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.workspace.join(".git")).unwrap();
+        fs::write(fixture.workspace.join("lefthook.yml"), "").unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(matches!(
+            detect_for_program(&fixture, &fixture.node),
+            Availability::Unavailable(reason) if reason == HOOK_CONFIG_CREATABLE
+        ));
+        #[cfg(target_os = "macos")]
+        {
+            let Some(sandbox) = fixture.detect(false) else {
+                return;
+            };
+            fs::create_dir(fixture.workspace.join(".config")).unwrap();
+            for path in [
+                "lefthook-local.yml",
+                ".lefthook.json",
+                ".config/lefthook.toml",
+            ] {
+                let path = fixture.workspace.join(path);
+                let result = fixture.run(&sandbox, false, WRITE, &[&path]);
+                assert!(result.exit_code.is_some_and(|code| code != 0), "{path:?}");
+                assert!(!path.exists(), "{path:?}");
+            }
         }
     }
 }

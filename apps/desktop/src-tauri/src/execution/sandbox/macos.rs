@@ -62,7 +62,7 @@ const NETWORK: &str = r#"
 const PROTECTED: &str = r##"
 (deny file-write* (require-all (subpath (param "WORKSPACE")) (regex
     #"/\.([gG][iI][tT]|[hH][uU][sS][kK][yY]|[gG][iI][tT][hH][oO][oO][kK][sS])(/|$)"
-    #"/\.?[lL][eE][fF][tT][hH][oO][oO][kK](-[lL][oO][cC][aA][lL])?\.[yY][aA]?[mM][lL](/|$)"
+    #"/\.?[lL][eE][fF][tT][hH][oO][oO][kK](-[lL][oO][cC][aA][lL])?\.([yY][aA]?[mM][lL]|[jJ][sS][oO][nN]|[tT][oO][mM][lL])(/|$)"
     #"/\.[pP][rR][eE]-[cC][oO][mM][mM][iI][tT]-[cC][oO][nN][fF][iI][gG]\.[yY][aA]?[mM][lL](/|$)")))
 "##;
 
@@ -189,7 +189,7 @@ impl Policy {
         if literals.len() + scan.hooks.len() > super::MAX_PROTECTED_PATHS {
             return Err(std::io::Error::other("too many paths to protect"));
         }
-        if !literals.is_empty() {
+        if !literals.is_empty() || !scan.hooks.is_empty() {
             profile.push_str("(deny file-write*");
             for (index, path) in literals.iter().enumerate() {
                 profile.push_str(&format!(" (literal (param \"LITERAL{index}\"))"));

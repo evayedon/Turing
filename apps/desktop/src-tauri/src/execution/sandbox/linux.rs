@@ -238,6 +238,11 @@ impl Policy {
                 restrict_sockets(&mut command, filter);
                 Ok(command)
             }
+            // A bind needs an existing file, so an absent config of a hook manager in use
+            // could be created by the test and run later.
+            Kind::Bubblewrap if !scan.absent_configs.is_empty() => {
+                Err(super::refusal(super::HOOK_CONFIG_CREATABLE))
+            }
             Kind::Bubblewrap => self.bubblewrap(args, &scan, &filter),
         }
     }
