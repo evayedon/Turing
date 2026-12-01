@@ -617,8 +617,8 @@ pub(crate) async fn agent_recovery(
                     window: window.clone(),
                     working_directory: None,
                 };
-                delete_damaged(&data, task_id, &identity, |task_id| {
-                    native.delete_damaged_checkpoint(task_id)
+                delete_damaged(&data, task_id, &identity, |task_id, unrevocable| {
+                    native.delete_damaged_checkpoint(task_id, unrevocable)
                 })?;
                 Ok(RecoveryReply::Resolved { report: None })
             }
@@ -683,12 +683,14 @@ fn delete_damaged(
     data: &std::path::Path,
     task_id: Uuid,
     identity: &str,
-    confirm: impl FnOnce(Uuid) -> bool,
+    confirm: impl FnOnce(Uuid, bool) -> bool,
 ) -> Result<(), AgentError> {
     if checkpoint::damaged(data, task_id, identity).is_none() {
         return Err(AgentError::TaskNotFound);
     }
-    if !confirm(task_id) {
+    // Only Windows logs grants; an unreadable log leaves ACEs that cannot be found to revoke.
+    let unrevocable = cfg!(windows) && checkpoint::raw_grant_log(data, task_id).is_none();
+    if !confirm(task_id, unrevocable) {
         return Err(AgentError::Cancelled);
     }
     checkpoint::discard_unreadable(data, task_id).map_err(|_| AgentError::CheckpointIo)
@@ -725,25 +727,27 @@ mod tests {
 
         // Declining the native confirmation keeps it.
         assert_eq!(
-            delete_damaged(data.path(), task, "B", |_| false),
+            delete_damaged(data.path(), task, "B", |_, _| false),
             Err(AgentError::Cancelled)
         );
         assert!(dir.exists());
         let mut asked = None;
-        delete_damaged(data.path(), task, "B", |id| {
-            asked = Some(id);
+        delete_damaged(data.path(), task, "B", |id, unrevocable| {
+            asked = Some((id, unrevocable));
             true
         })
         .unwrap();
-        assert_eq!(asked, Some(task));
+        // On Windows the garbage manifest hid the grant log, and the dialog says ACEs may remain.
+        assert_eq!(asked, Some((task, cfg!(windows))));
         assert!(!dir.exists());
+        assert!(checkpoint::retired(data.path(), task));
         // Workspace files are left as they are.
         assert_eq!(
             std::fs::read_to_string(folder.path().join("a.txt")).unwrap(),
             "agent"
         );
         assert_eq!(
-            delete_damaged(data.path(), task, "B", |_| true),
+            delete_damaged(data.path(), task, "B", |_, _| true),
             Err(AgentError::TaskNotFound)
         );
     }
@@ -756,7 +760,7 @@ mod tests {
         checkpoint.record("a.txt", Some((b"a", "v"))).unwrap();
         // A readable checkpoint is resolved with Keep or Roll back, never deleted as damaged.
         assert_eq!(
-            delete_damaged(data.path(), task, "A", |_| panic!("asked")),
+            delete_damaged(data.path(), task, "A", |_, _| panic!("asked")),
             Err(AgentError::TaskNotFound)
         );
         let blob = std::fs::read_dir(
@@ -773,10 +777,10 @@ mod tests {
         std::fs::write(blob, "tampered").unwrap();
         // The manifest names workspace A, so B cannot delete it.
         assert_eq!(
-            delete_damaged(data.path(), task, "B", |_| panic!("asked")),
+            delete_damaged(data.path(), task, "B", |_, _| panic!("asked")),
             Err(AgentError::TaskNotFound)
         );
-        delete_damaged(data.path(), task, "A", |_| true).unwrap();
+        delete_damaged(data.path(), task, "A", |_, _| true).unwrap();
     }
 
     #[test]

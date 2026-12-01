@@ -26,10 +26,10 @@ impl NativeApprover {
 
 impl NativeApprover {
     /// Destructive and not undoable, so Rust asks natively whatever the webview sent.
-    pub(super) fn delete_damaged_checkpoint(&self, task_id: uuid::Uuid) -> bool {
+    pub(super) fn delete_damaged_checkpoint(&self, task_id: uuid::Uuid, unrevocable: bool) -> bool {
         self.dialog(
             "Delete damaged checkpoint?",
-            delete_damaged_text(task_id),
+            delete_damaged_text(task_id, unrevocable),
             "Delete checkpoint",
             "Cancel",
         )
@@ -64,9 +64,14 @@ fn git_warning_text(paths: &[String]) -> String {
     )
 }
 
-fn delete_damaged_text(task_id: uuid::Uuid) -> String {
+fn delete_damaged_text(task_id: uuid::Uuid, unrevocable: bool) -> String {
     format!(
-        "This interrupted agent task's checkpoint is damaged, so its changes can't be rolled back. Deleting it removes only the checkpoint: workspace files stay as they are. This can't be undone.\n\nTask: {task_id}"
+        "This interrupted agent task's checkpoint is damaged, so its changes can't be rolled back. Deleting it removes only the checkpoint: workspace files stay as they are. This can't be undone.{}\n\nTask: {task_id}",
+        if unrevocable {
+            " Its sandbox identity is removed too. Some folder permissions for the removed sandbox identity may remain; they grant no access."
+        } else {
+            ""
+        }
     )
 }
 
@@ -255,7 +260,11 @@ mod tests {
 
     #[test]
     fn delete_damaged_text_says_it_cannot_be_rolled_back() {
-        let text = delete_damaged_text(uuid::Uuid::nil());
+        assert!(!delete_damaged_text(uuid::Uuid::nil(), false).contains("may remain"));
+        assert!(delete_damaged_text(uuid::Uuid::nil(), true).contains(
+            "Some folder permissions for the removed sandbox identity may remain; they grant no access."
+        ));
+        let text = delete_damaged_text(uuid::Uuid::nil(), false);
         for expected in [
             "can't be rolled back",
             "workspace files stay as they are",

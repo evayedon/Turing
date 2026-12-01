@@ -11,6 +11,7 @@ use std::{
     collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
 };
 
 const DIR: &str = "agent-git-warnings";
@@ -38,36 +39,65 @@ pub(crate) fn flagged(app_data: &Path, identity: &str) -> Vec<String> {
     }
 }
 
+/// Serialises every read-modify-write of the records, so a confirmation never clears a path
+/// recorded while its dialog was open.
+static RECORDS: Mutex<()> = Mutex::new(());
+
+fn locked() -> io::Result<MutexGuard<'static, ()>> {
+    RECORDS
+        .lock()
+        .map_err(|_| io::Error::other("git warning lock poisoned"))
+}
+
+fn save(app_data: &Path, identity: &str, paths: &BTreeSet<String>) -> io::Result<()> {
+    let (dir, name) = file(app_data, identity);
+    if paths.is_empty() {
+        return match fs::remove_file(dir.join(name)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+    }
+    fs::create_dir_all(&dir)?;
+    atomic_write(&dir, &name, &serde_json::to_vec(paths)?)
+}
+
 /// Adds `paths` to the workspace's record, durably.
 pub(crate) fn record(app_data: &Path, identity: &str, paths: &[String]) -> io::Result<()> {
-    let (dir, name) = file(app_data, identity);
-    fs::create_dir_all(&dir)?;
+    let _lock = locked()?;
     let mut all: BTreeSet<String> = flagged(app_data, identity)
         .into_iter()
         .filter(|path| path != UNREADABLE)
         .collect();
     all.extend(paths.iter().cloned());
-    atomic_write(&dir, &name, &serde_json::to_vec(&all)?)
+    save(app_data, identity, &all)
 }
 
 /// Lets a hook-running Git operation proceed: at once when nothing is flagged, otherwise only
-/// after `confirm` (the native dialog) approves the flagged paths, which clears the record.
+/// after `confirm` (the native dialog) approves the flagged paths. Only the paths shown are
+/// cleared; any recorded while the dialog was open are shown in another dialog first.
 pub(crate) fn gate(
     app_data: &Path,
     identity: &str,
-    confirm: impl FnOnce(&[String]) -> bool,
+    mut confirm: impl FnMut(&[String]) -> bool,
 ) -> io::Result<bool> {
-    let paths = flagged(app_data, identity);
-    if paths.is_empty() {
-        return Ok(true);
-    }
-    if !confirm(&paths) {
-        return Ok(false);
-    }
-    let (dir, name) = file(app_data, identity);
-    match fs::remove_file(dir.join(name)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(true),
+    loop {
+        let shown = {
+            let _lock = locked()?;
+            flagged(app_data, identity)
+        };
+        if shown.is_empty() {
+            return Ok(true);
+        }
+        // The lock is not held while the developer reads the dialog.
+        if !confirm(&shown) {
+            return Ok(false);
+        }
+        let _lock = locked()?;
+        let remaining: BTreeSet<String> = flagged(app_data, identity)
+            .into_iter()
+            .filter(|path| !shown.contains(path))
+            .collect();
+        save(app_data, identity, &remaining)?;
     }
 }
 
@@ -94,6 +124,32 @@ mod tests {
         assert!(gate(data.path(), "A", |_| true).unwrap());
         assert!(flagged(data.path(), "A").is_empty());
         assert!(gate(data.path(), "A", |_| panic!("cleared")).unwrap());
+    }
+
+    #[test]
+    fn a_path_recorded_while_the_dialog_is_open_is_shown_before_git_runs() {
+        let data = tempfile::tempdir().unwrap();
+        record(data.path(), "A", &[".git".into()]).unwrap();
+        let mut dialogs = Vec::new();
+        assert!(!gate(data.path(), "A", |paths| {
+            dialogs.push(paths.to_vec());
+            if dialogs.len() == 1 {
+                // An agent test finishes while the developer reads the first dialog.
+                record(data.path(), "A", &[".husky".into()]).unwrap();
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap());
+        assert_eq!(
+            dialogs,
+            [vec![".git".to_owned()], vec![".husky".to_owned()]]
+        );
+        // Only the confirmed path was cleared.
+        assert_eq!(flagged(data.path(), "A"), [".husky"]);
+        assert!(gate(data.path(), "A", |paths| paths == [".husky"]).unwrap());
+        assert!(flagged(data.path(), "A").is_empty());
     }
 
     #[test]

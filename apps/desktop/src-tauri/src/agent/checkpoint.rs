@@ -20,6 +20,8 @@ use uuid::Uuid;
 
 const DIR: &str = "agent-checkpoints";
 const MANIFEST: &str = "manifest.json";
+/// Task ids whose sandbox identity was deleted without a readable grant log; never reused.
+const RETIRED: &str = "agent-retired-tasks";
 const VERSION: u32 = 1;
 const MAX_MANIFEST: u64 = 16 * 1024 * 1024;
 
@@ -209,6 +211,9 @@ impl Checkpoint {
         workspace_identity: String,
         display_root: String,
     ) -> io::Result<Self> {
+        if retired(app_data, task_id) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
         fs::create_dir_all(app_data)?;
         let root = app_data.join(DIR);
         private_dir(&root)?;
@@ -593,33 +598,50 @@ pub(crate) fn discard_unreadable(app_data: &Path, task_id: Uuid) -> io::Result<(
     discard_unreadable_with(app_data, task_id, crate::execution::sandbox::revoke_grants)
 }
 
+/// The sandbox grant log in a checkpoint's raw manifest; `None` when it exists but cannot be
+/// read.
+pub(crate) fn raw_grant_log(app_data: &Path, task_id: Uuid) -> Option<Vec<String>> {
+    match read_limited(&task_dir(app_data, task_id).join(MANIFEST), MAX_MANIFEST) {
+        // Grants are only logged through the manifest, so without one none were logged.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Vec::new()),
+        manifest => {
+            let manifest: serde_json::Value = serde_json::from_slice(&manifest.ok()?).ok()?;
+            match manifest.get("aclGrants") {
+                None => Some(Vec::new()),
+                Some(grants) => serde_json::from_value::<Vec<String>>(grants.clone()).ok(),
+            }
+        }
+    }
+}
+
+fn retired_path(app_data: &Path, task_id: Uuid) -> PathBuf {
+    app_data.join(RETIRED).join(task_id.to_string())
+}
+
+/// Whether `task_id` was retired: its checkpoint was deleted without a readable grant log.
+pub(crate) fn retired(app_data: &Path, task_id: Uuid) -> bool {
+    fs::symlink_metadata(retired_path(app_data, task_id)).is_ok()
+}
+
 fn discard_unreadable_with(
     app_data: &Path,
     task_id: Uuid,
     revoke: impl FnOnce(Uuid, &[String]) -> io::Result<()>,
 ) -> io::Result<()> {
-    let dir = task_dir(app_data, task_id);
-    let grants = match read_limited(&dir.join(MANIFEST), MAX_MANIFEST) {
-        // Grants are only logged through the manifest, so without one none were logged.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
-        manifest => {
-            let grants = manifest.ok().and_then(|bytes| {
-                let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-                match manifest.get("aclGrants") {
-                    None => Some(Vec::new()),
-                    Some(grants) => serde_json::from_value::<Vec<String>>(grants.clone()).ok(),
-                }
-            });
-            // Only Windows logs grants, so elsewhere an unreadable log holds nothing to revoke.
-            match grants {
-                Some(grants) => grants,
-                None if cfg!(windows) => return Err(invalid("unreadable sandbox grant log")),
-                None => Vec::new(),
-            }
+    let grants = match raw_grant_log(app_data, task_id) {
+        Some(grants) => grants,
+        None => {
+            // The logged grants cannot be revoked one by one. Revoking with none still deletes
+            // the task's sandbox profile (Windows); retiring the id first means that identity is
+            // never created again, so any ACE left behind grants nothing.
+            let dir = app_data.join(RETIRED);
+            private_dir(&dir)?;
+            atomic_write(&dir, &task_id.to_string(), b"")?;
+            Vec::new()
         }
     };
     revoke(task_id, &grants)?;
-    fs::remove_dir_all(dir)
+    fs::remove_dir_all(task_dir(app_data, task_id))
 }
 
 /// The `Corrupt` entry [`unfinished`] lists for `identity`, if `task_id` is one. Listing and
@@ -1288,16 +1310,35 @@ mod tests {
         assert_eq!(revoked, grants());
         assert!(!dir.exists());
 
-        // A log that exists but cannot be read is never deleted where grants are logged.
+        // A log that exists but cannot be read: the task id is retired first, so the sandbox
+        // identity whose profile the revocation deletes can never be created again, then the
+        // checkpoint is deleted.
         let task = logged("A").task_id();
         let dir = task_dir(f.app_data.path(), task);
         fs::write(dir.join("manifest.json"), "{not json").unwrap();
-        let result = discard_unreadable_with(f.app_data.path(), task, |_, list| {
+        assert_eq!(raw_grant_log(f.app_data.path(), task), None);
+        assert!(discard_unreadable_with(f.app_data.path(), task, |_, _| {
+            Err(io::Error::other("revoke failed"))
+        })
+        .is_err());
+        assert!(dir.exists());
+        discard_unreadable_with(f.app_data.path(), task, |id, list| {
+            assert!(retired(f.app_data.path(), id));
             assert!(list.is_empty());
             Ok(())
-        });
-        assert_eq!(result.is_err(), cfg!(windows));
-        assert_eq!(dir.exists(), cfg!(windows));
+        })
+        .unwrap();
+        assert!(!dir.exists());
+        assert_eq!(
+            Checkpoint::create(f.app_data.path(), task, "A".into(), "A".into())
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        // Retired ids never show up as recovery entries.
+        assert!(unfinished(f.app_data.path(), "A").iter().all(
+            |recovery| !matches!(recovery, Recovery::Corrupt { task_id, .. } if *task_id == task)
+        ));
 
         // A lost manifest logged nothing; the platform revocation still runs.
         let task = f.checkpoint("A").task_id();

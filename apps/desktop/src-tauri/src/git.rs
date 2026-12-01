@@ -279,7 +279,7 @@ where
     .map_err(|_| GitError::IoError)?
 }
 
-fn hook_gate(data: &Path, identity: &str, confirm: impl FnOnce(&[String]) -> bool) -> Result<()> {
+fn hook_gate(data: &Path, identity: &str, confirm: impl FnMut(&[String]) -> bool) -> Result<()> {
     match crate::agent::git_warning::gate(data, identity, confirm) {
         Ok(true) => Ok(()),
         Ok(false) => Err(GitError::AgentGitWarning),

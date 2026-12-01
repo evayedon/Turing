@@ -534,6 +534,10 @@ fn layout_refusal(workspace: &Path, temp: &Path) -> Option<&'static str> {
     }
 }
 
+#[cfg(target_os = "linux")]
+const LINUX_EITHER: &str =
+    "bubblewrap, or Landlock if bubblewrap fails its self-check; checked at run time";
+
 /// What [`detect_for_program`] will decide, worked out before plan approval without running
 /// anything: `Ok(mechanism)` or `Err(reason)`. Only the self-check run after approval (and, on
 /// Windows, setting up the AppContainer) can still turn `Ok` into unavailable.
@@ -569,10 +573,19 @@ pub(crate) fn preview_for_program(
             "macOS sandbox-exec is unavailable for this workspace",
         );
         #[cfg(target_os = "linux")]
-        let (label, unavailable) = (
-            |policy: linux::Policy| Some(policy.label()),
-            platform::UNAVAILABLE,
-        );
+        {
+            let labels: Vec<_> = platform::policies(workspace, temp, home, program, network)
+                .map(|policy| policy.label())
+                .collect();
+            // Detection takes the first candidate whose self-check passes, so with two the
+            // preview cannot know which one runs.
+            match labels.as_slice() {
+                [] => Err(platform::UNAVAILABLE),
+                [only] => Ok(*only),
+                _ => Ok(LINUX_EITHER),
+            }
+        }
+        #[cfg(target_os = "macos")]
         platform::policies(workspace, temp, home, program, network)
             .find_map(label)
             .ok_or(unavailable)
@@ -1858,6 +1871,13 @@ mod conformance {
                 continue;
             }
             match fixture.detect_with_requirement(&fixture.node, &fixture.home, network, false) {
+                // Linux names both candidates when a run-time self-check picks between them.
+                #[cfg(target_os = "linux")]
+                Some(sandbox) if preview(&fixture, network) == Ok(LINUX_EITHER) => {
+                    assert!(
+                        ["bubblewrap", "Landlock (network: TCP only)"].contains(&sandbox.label())
+                    );
+                }
                 Some(sandbox) => assert_eq!(preview(&fixture, network), Ok(sandbox.label())),
                 None => assert!(preview(&fixture, network).is_err()),
             }
