@@ -18,7 +18,7 @@ use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
 
-use std::{io, path::Path, process::Command};
+use std::{collections::BTreeSet, io, path::Path, process::Command};
 use uuid::Uuid;
 
 pub(crate) struct TaskGrants<'a> {
@@ -376,28 +376,59 @@ pub(crate) fn isolated_tempdir() -> tempfile::TempDir {
 /// after each sandboxed run and warns about anything new.
 pub(crate) const DENIES_HOOK_CREATION: bool = cfg!(target_os = "macos");
 
+/// Dependency and build output directories, skipped by [`hook_entries`] unless they hold `.git`.
+const SKIPPED_DIRS: &[&str] = &["node_modules", "target", ".venv", "dist", "build"];
+
 /// Every workspace entry with a [`protected_name`] (not descending into them), without
-/// following links.
-pub(crate) fn hook_entries(workspace: &Path) -> io::Result<std::collections::BTreeSet<PathBuf>> {
-    let mut found = std::collections::BTreeSet::new();
+/// following links, plus the subdirectories that could not be read (the caller treats them as
+/// possibly hiding one). Fails only when the workspace root cannot be read.
+pub(crate) fn hook_entries(workspace: &Path) -> io::Result<(BTreeSet<PathBuf>, BTreeSet<PathBuf>)> {
+    let (mut found, mut unreadable) = (BTreeSet::new(), BTreeSet::new());
     let mut directories = vec![workspace.to_path_buf()];
     while let Some(directory) = directories.pop() {
-        for entry in std::fs::read_dir(directory)? {
-            let entry = entry?;
-            if protected_name(&entry.file_name()) {
+        let entries = match std::fs::read_dir(&directory)
+            .and_then(|entries| entries.collect::<io::Result<Vec<_>>>())
+        {
+            Ok(entries) => entries,
+            Err(error) if directory == workspace => return Err(error),
+            Err(_) => {
+                unreadable.insert(directory);
+                continue;
+            }
+        };
+        for entry in entries {
+            let name = entry.file_name();
+            if protected_name(&name) {
                 found.insert(entry.path());
-            } else if entry.file_type()?.is_dir() {
-                directories.push(entry.path());
+            } else {
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => {
+                        let skipped = name.to_str().is_some_and(|name| {
+                            SKIPPED_DIRS
+                                .iter()
+                                .any(|dir| name.eq_ignore_ascii_case(dir))
+                        });
+                        let repository =
+                            std::fs::symlink_metadata(entry.path().join(".git")).is_ok();
+                        if !skipped || repository {
+                            directories.push(entry.path());
+                        }
+                    }
+                    Ok(_) => (),
+                    Err(_) => {
+                        unreadable.insert(entry.path());
+                    }
+                }
             }
         }
     }
-    Ok(found)
+    Ok((found, unreadable))
 }
 
 /// Workspace-relative paths in `after` but not in `before`.
 pub(crate) fn created_hook_entries(
-    before: &std::collections::BTreeSet<PathBuf>,
-    after: &std::collections::BTreeSet<PathBuf>,
+    before: &BTreeSet<PathBuf>,
+    after: &BTreeSet<PathBuf>,
     workspace: &Path,
 ) -> Vec<String> {
     after
@@ -918,17 +949,65 @@ mod tests {
     }
 
     #[test]
+    fn hook_scan_skips_dependency_and_build_dirs_unless_they_are_repositories() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path();
+        for dir in [
+            "node_modules/a",
+            "target",
+            ".venv",
+            "dist",
+            "Build",
+            "src/node_modules",
+        ] {
+            fs::create_dir_all(workspace.join(dir).join(".husky")).unwrap();
+        }
+        fs::create_dir_all(workspace.join("dist/.git")).unwrap();
+        fs::create_dir_all(workspace.join("dist/sub/.husky")).unwrap();
+        let (found, _) = hook_entries(workspace).unwrap();
+        assert_eq!(
+            found,
+            ["dist/.git", "dist/.husky", "dist/sub/.husky"]
+                .map(|path| workspace.join(path))
+                .into()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_subdirectory_is_named_not_fatal() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path();
+        let locked = workspace.join("src/locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::create_dir(workspace.join(".husky")).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it anyway, so there is nothing to check.
+        let root_user = fs::read_dir(&locked).is_ok();
+        let scanned = hook_entries(workspace);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        if root_user {
+            return;
+        }
+        let (found, unreadable) = scanned.unwrap();
+        assert_eq!(found, [workspace.join(".husky")].into());
+        assert_eq!(unreadable, [locked].into());
+    }
+
+    #[test]
     fn reports_only_newly_created_hook_entries() {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path();
         fs::create_dir_all(workspace.join("src")).unwrap();
         fs::write(workspace.join("lefthook.yml"), "").unwrap();
-        let before = hook_entries(workspace).unwrap();
+        let (before, _) = hook_entries(workspace).unwrap();
         assert_eq!(before.len(), 1);
         fs::create_dir_all(workspace.join(".git/hooks")).unwrap();
         fs::create_dir_all(workspace.join("src/nested/.husky")).unwrap();
         fs::write(workspace.join("src/plain.txt"), "").unwrap();
-        let after = hook_entries(workspace).unwrap();
+        let (after, unreadable) = hook_entries(workspace).unwrap();
+        assert!(unreadable.is_empty());
         assert_eq!(
             created_hook_entries(&before, &after, workspace),
             [".git", "src/nested/.husky"].map(String::from)

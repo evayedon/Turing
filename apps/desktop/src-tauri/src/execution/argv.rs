@@ -74,16 +74,22 @@ pub(crate) fn resolve_program(name: &str, path: Option<&OsStr>) -> Result<PathBu
     if name.is_empty() || name.contains(['/', '\\']) || (cfg!(windows) && name.contains(':')) {
         return Err(ExecutionError::ProcessUnavailable);
     }
-    // shortcut: Windows only tries .exe and .cmd (npm, pnpm, yarn shims), not all of PATHEXT.
-    let names: Vec<String> = if cfg!(windows) {
-        vec![format!("{name}.exe"), format!("{name}.cmd")]
-    } else {
-        vec![name.to_owned()]
-    };
+    let names = candidate_names(name, cfg!(windows));
     toolchain::directories(path)
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .find(|candidate| is_executable(candidate))
         .ok_or(ExecutionError::ProcessUnavailable)
+}
+
+/// File names tried for `name`: on Windows `.exe` then `.cmd` unless it already ends in one.
+/// shortcut: Windows only tries .exe and .cmd (npm, pnpm, yarn shims), not all of PATHEXT.
+fn candidate_names(name: &str, windows: bool) -> Vec<String> {
+    let lower = name.to_ascii_lowercase();
+    if !windows || lower.ends_with(".exe") || lower.ends_with(".cmd") {
+        vec![name.to_owned()]
+    } else {
+        vec![format!("{name}.exe"), format!("{name}.cmd")]
+    }
 }
 
 /// Keeps the variables named in `allow`, minus any secret-looking name.
@@ -275,6 +281,14 @@ mod tests {
             COMMAND_TIMEOUT,
         );
         serde_json::from_str(&outcome.stdout).unwrap()
+    }
+
+    #[test]
+    fn windows_names_with_an_extension_are_not_extended_again() {
+        assert_eq!(candidate_names("node.exe", true), ["node.exe"]);
+        assert_eq!(candidate_names("PNPM.CMD", true), ["PNPM.CMD"]);
+        assert_eq!(candidate_names("node", true), ["node.exe", "node.cmd"]);
+        assert_eq!(candidate_names("node.exe", false), ["node.exe"]);
     }
 
     #[test]

@@ -864,7 +864,17 @@ impl Task<'_> {
         .map_err(|_| ToolRefusal::WorkspaceError)?;
         if let Some((before, root)) = watched {
             let created = match (before, sandbox::hook_entries(&root)) {
-                (Some(before), Ok(after)) => sandbox::created_hook_entries(&before, &after, &root),
+                (Some((before, _)), Ok((after, unreadable))) => {
+                    let mut created = sandbox::created_hook_entries(&before, &after, &root);
+                    // A directory the scan cannot read may hide one: fail closed, naming it.
+                    // The warning makes later runs unsandboxed, so it is not repeated in a task.
+                    created.extend(sandbox::created_hook_entries(
+                        &Default::default(),
+                        &unreadable,
+                        &root,
+                    ));
+                    created
+                }
                 // Unknown counts as created: fail closed.
                 _ => vec![".".into()],
             };
