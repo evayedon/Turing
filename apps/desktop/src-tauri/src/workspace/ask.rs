@@ -146,13 +146,31 @@ pub(crate) fn secret_name(name: &str) -> bool {
     ["secret", "credential", "password", "private"]
         .iter()
         .any(|part| name.contains(part))
-        || matches!(name.as_str(), ".env" | ".npmrc" | ".pypirc" | ".netrc")
+        || matches!(
+            name.as_str(),
+            ".env" | ".envrc" | ".npmrc" | ".pypirc" | ".netrc" | ".htpasswd"
+        )
         || name.starts_with(".env.")
         || name.starts_with("id_rsa")
         || name.starts_with("id_ed25519")
-        || [".pem", ".key", ".p12", ".pfx"]
-            .iter()
-            .any(|extension| name.ends_with(extension))
+        || [
+            ".pem",
+            ".key",
+            ".p12",
+            ".pfx",
+            ".tfstate",
+            ".tfstate.backup",
+        ]
+        .iter()
+        .any(|extension| name.ends_with(extension))
+}
+
+/// Credential files known by their directory and name (`.kube/config`, `.docker/config.json`).
+/// Shared with the agent policy gate.
+pub(crate) fn secret_config(directory: &str, name: &str) -> bool {
+    [(".kube", "config"), (".docker", "config.json")]
+        .iter()
+        .any(|(dir, file)| directory.eq_ignore_ascii_case(dir) && name.eq_ignore_ascii_case(file))
 }
 
 /// Directories that may hold credentials. Shared with the agent policy gate.
@@ -241,7 +259,10 @@ impl Walk for Scan<'_> {
     }
 
     fn file(&mut self, root: &Dir, directory: &Dir, parents: &[String], name: &str) -> Result<()> {
-        if name.starts_with('.') || !eligible(name) {
+        let in_secret_config = parents
+            .last()
+            .is_some_and(|parent| secret_config(parent, name));
+        if name.starts_with('.') || !eligible(name) || in_secret_config {
             return Ok(());
         }
         let Ok(snapshot) =
