@@ -623,29 +623,6 @@ fn retired_path(app_data: &Path, task_id: Uuid) -> PathBuf {
     app_data.join(RETIRED).join(task_id.to_string())
 }
 
-/// How long a retired id is kept. Run at startup by [`prune_retired`].
-const RETIRED_DAYS: u64 = 90;
-
-/// Deletes retired-id records older than [`RETIRED_DAYS`]. Best effort: a record that cannot be
-/// read or removed is kept.
-pub(crate) fn prune_retired(app_data: &Path) {
-    let limit = std::time::Duration::from_secs(RETIRED_DAYS * 24 * 3600);
-    let Ok(entries) = fs::read_dir(app_data.join(RETIRED)) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let expired = entry
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age > limit);
-        if expired {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-}
-
 /// Whether `task_id` was retired: its checkpoint was deleted without a readable grant log.
 pub(crate) fn retired(app_data: &Path, task_id: Uuid) -> bool {
     fs::symlink_metadata(retired_path(app_data, task_id)).is_ok()
@@ -1420,26 +1397,20 @@ mod tests {
     }
 
     #[test]
-    fn retired_ids_older_than_the_limit_are_pruned() {
+    fn a_retired_id_stays_refused_however_old_its_record_is() {
         let f = fixture();
-        let dir = f.app_data.path().join(RETIRED);
-        fs::create_dir_all(&dir).unwrap();
-        let (old, recent) = (Uuid::new_v4(), Uuid::new_v4());
-        for id in [old, recent] {
-            fs::write(retired_path(f.app_data.path(), id), b"").unwrap();
-        }
+        fs::create_dir_all(f.app_data.path().join(RETIRED)).unwrap();
+        let id = Uuid::new_v4();
+        let record = retired_path(f.app_data.path(), id);
+        fs::write(&record, b"").unwrap();
         fs::File::options()
             .write(true)
-            .open(retired_path(f.app_data.path(), old))
+            .open(&record)
             .unwrap()
-            .set_modified(
-                std::time::SystemTime::now() - std::time::Duration::from_secs(91 * 24 * 3600),
-            )
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
             .unwrap();
-        prune_retired(f.app_data.path());
-        assert!(!retired(f.app_data.path(), old));
-        assert!(retired(f.app_data.path(), recent));
-        // No record directory is fine.
-        prune_retired(tempfile::tempdir().unwrap().path());
+        let created = Checkpoint::create(f.app_data.path(), id, "A".into(), "/d".into());
+        assert!(matches!(created, Err(error) if error.kind() == io::ErrorKind::AlreadyExists));
+        assert!(retired(f.app_data.path(), id));
     }
 }

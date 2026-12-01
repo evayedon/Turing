@@ -113,11 +113,6 @@ fn main() {
         .run(|app, event| {
             let resources = app.state::<windows::Windows>();
             match event {
-                RunEvent::Ready => {
-                    if let Ok(data) = app.path().app_local_data_dir() {
-                        std::thread::spawn(move || agent::checkpoint::prune_retired(&data));
-                    }
-                }
                 RunEvent::Exit => resources.shutdown(),
                 RunEvent::WindowEvent {
                     label,
