@@ -5,7 +5,7 @@ use super::{baseline_env, is_executable, process, toolchain, ExecutionError, Pro
 use cap_std::fs::Dir;
 use serde::Serialize;
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     io::Read,
     path::{Path, PathBuf},
     process::Command,
@@ -86,6 +86,22 @@ pub(crate) fn resolve_program(name: &str, path: Option<&OsStr>) -> Result<PathBu
         .ok_or(ExecutionError::ProcessUnavailable)
 }
 
+/// Keeps the variables named in `allow`, minus any secret-looking name.
+fn allowed_env<'a>(
+    allow: &'a [&str],
+    vars: impl IntoIterator<Item = (OsString, OsString)> + 'a,
+) -> impl Iterator<Item = (OsString, OsString)> + 'a {
+    vars.into_iter().filter(move |(key, _)| {
+        key.to_str().is_some_and(|key| {
+            !secret_env_name(key)
+                && allow.iter().any(|name| {
+                    // Windows environment names are case-insensitive.
+                    *name == key || (cfg!(windows) && name.eq_ignore_ascii_case(key))
+                })
+        })
+    })
+}
+
 pub(crate) fn run_argv(run: ArgvRun<'_>) -> Result<ArgvOutcome, ExecutionError> {
     let (program, args) = run
         .argv
@@ -117,11 +133,7 @@ pub(crate) fn run_argv(run: ArgvRun<'_>) -> Result<ArgvOutcome, ExecutionError> 
         command
     });
     baseline_env(&mut command, &path, run.temp);
-    for key in EXTRA_ENV {
-        if let Some(value) = std::env::var_os(key).filter(|_| !secret_env_name(key)) {
-            command.env(key, value);
-        }
-    }
+    command.envs(allowed_env(&EXTRA_ENV, std::env::vars_os()));
     if !run.network {
         command.envs(OFFLINE_ENV);
     }
@@ -290,16 +302,33 @@ mod tests {
     }
 
     #[test]
-    fn strips_secret_looking_environment() {
-        let cargo_home = std::env::var_os("CARGO_HOME").unwrap_or_else(|| "/cargo-home".into());
-        for (key, value) in [
-            ("OPENROUTER_API_KEY", "sk-test".into()),
-            ("GITHUB_TOKEN", "ghp-test".into()),
-            ("AWS_SECRET_ACCESS_KEY", "aws-test".into()),
-            ("CARGO_HOME", cargo_home.clone()),
-        ] {
-            std::env::set_var(key, value);
-        }
+    fn allowed_env_keeps_only_listed_non_secret_names() {
+        let vars = [
+            ("OPENROUTER_API_KEY", "sk-test"),
+            ("GITHUB_TOKEN", "ghp-test"),
+            ("AWS_SECRET_ACCESS_KEY", "aws-test"),
+            ("CARGO_HOME", "/cargo"),
+            ("UNLISTED", "x"),
+        ]
+        .map(|(key, value)| (OsString::from(key), OsString::from(value)));
+        let kept = |allow: &[&str]| -> Vec<String> {
+            allowed_env(allow, vars.clone())
+                .map(|(key, _)| key.into_string().unwrap())
+                .collect()
+        };
+        assert_eq!(kept(&EXTRA_ENV), ["CARGO_HOME"]);
+        // Secret-looking names are dropped even when allowlisted.
+        let allow = [
+            "OPENROUTER_API_KEY",
+            "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "CARGO_HOME",
+        ];
+        assert_eq!(kept(&allow), ["CARGO_HOME"]);
+    }
+
+    #[test]
+    fn child_environment_has_no_secret_looking_names() {
         let (root, dir, temp) = workspace();
         let stopped = AtomicBool::new(false);
         let outcome = run_argv(ArgvRun {
@@ -321,14 +350,14 @@ mod tests {
                 .find(|(key, _)| key.eq_ignore_ascii_case(name))
                 .and_then(|(_, value)| value.as_str())
         };
-        for secret in [
-            "OPENROUTER_API_KEY",
-            "GITHUB_TOKEN",
-            "AWS_SECRET_ACCESS_KEY",
-        ] {
-            assert_eq!(get(secret), None, "{secret} leaked");
+        for key in env.keys() {
+            assert!(!secret_env_name(key), "{key} leaked");
         }
-        assert_eq!(get("CARGO_HOME"), cargo_home.to_str());
+        let cargo_home = std::env::var_os("CARGO_HOME");
+        assert_eq!(
+            get("CARGO_HOME"),
+            cargo_home.as_deref().and_then(OsStr::to_str)
+        );
         let temp_var = if cfg!(windows) { "TEMP" } else { "TMPDIR" };
         assert_eq!(get(temp_var), temp.path().to_str());
     }
@@ -352,12 +381,16 @@ mod tests {
                       ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); \
                       process.stdout.write(String(c.pid)); setInterval(() => {}, 1000);";
         let start = Instant::now();
-        let (outcome, _) = run(&node(script), true, Duration::from_secs(1));
+        let (outcome, _) = run(&node(script), true, Duration::from_secs(5));
         assert!(outcome.timed_out);
         assert_eq!(outcome.exit_code, None);
         assert!(start.elapsed() < Duration::from_secs(20));
         #[cfg(unix)]
         {
+            assert!(
+                !outcome.stdout.trim().is_empty(),
+                "the child did not print its pid before the timeout"
+            );
             let pid: libc::pid_t = outcome.stdout.trim().parse().unwrap();
             // The orphaned grandchild is reaped by init shortly after the kill.
             let deadline = Instant::now() + Duration::from_secs(5);
