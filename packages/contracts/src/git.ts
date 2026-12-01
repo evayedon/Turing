@@ -11,7 +11,8 @@ export type GitError =
   | "IDENTITY_MISSING"
   | "UNCOMMITTED_CHANGES"
   | "OPERATION_FAILED"
-  | "IO_ERROR";
+  | "IO_ERROR"
+  | "AGENT_GIT_WARNING";
 
 export type FileState =
   | "untracked"

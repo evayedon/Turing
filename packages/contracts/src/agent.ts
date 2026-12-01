@@ -150,11 +150,21 @@ export type AgentEvent =
 
 export type AgentRecovery =
   | { kind: "unfinished"; taskId: string; files: AgentChangePath[] }
-  | { kind: "corrupt"; taskId: string; reason: string };
+  | {
+      kind: "corrupt";
+      taskId: string;
+      reason: string;
+      /** False when the damaged manifest cannot say which workspace the task ran in. */
+      workspaceKnown: boolean;
+      /** Milliseconds since the Unix epoch. */
+      modifiedAt: number | null;
+    };
 
 export type AgentRecoveryRequest =
   | { action: "list" }
-  | { action: "resolve"; taskId: string; decision: AgentReviewDecision };
+  | { action: "resolve"; taskId: string; decision: AgentReviewDecision }
+  /** Rust asks for native confirmation before deleting. */
+  | { action: "deleteDamaged"; taskId: string };
 
 export type AgentRecoveryReply =
   | { kind: "list"; tasks: AgentRecovery[] }

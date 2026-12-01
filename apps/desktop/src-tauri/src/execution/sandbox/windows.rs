@@ -196,8 +196,11 @@ fn final_path(handle: HANDLE) -> io::Result<PathBuf> {
     )))
 }
 
-/// Returns every entry with a protected Git or hook name below `root`.
-fn check_inheritance_scope(root: &Path) -> io::Result<Vec<PathBuf>> {
+pub(super) const GIT_UNPROTECTED: &str =
+    "AppContainer cannot protect Git or hook metadata inside this workspace";
+
+/// Returns every entry with a protected Git or hook name below `root`. Reads only.
+pub(super) fn check_inheritance_scope(root: &Path) -> io::Result<Vec<PathBuf>> {
     // Inheritable DACL changes can affect existing children. Reject links
     // rather than granting access to an object with a name outside the scope.
     let mut git = Vec::new();
@@ -456,10 +459,7 @@ impl Policy {
             if path == self.workspace && !git.is_empty() {
                 // Windows could still write through a descendant of the
                 // inherited allow, so refuse this workspace before granting.
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "AppContainer cannot protect Git or hook metadata inside this workspace",
-                ));
+                return Err(io::Error::new(io::ErrorKind::Unsupported, GIT_UNPROTECTED));
             }
         }
         record(path)?;

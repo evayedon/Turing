@@ -62,7 +62,8 @@
         "IDENTITY_MISSING",
         "UNCOMMITTED_CHANGES",
         "OPERATION_FAILED",
-        "IO_ERROR"
+        "IO_ERROR",
+        "AGENT_GIT_WARNING"
       ],
       "clientOnly": []
     },
@@ -753,7 +754,9 @@
           {
             "kind": "corrupt",
             "taskId": "00000000-0000-0000-0000-000000000001",
-            "reason": "invalid manifest"
+            "reason": "invalid manifest",
+            "workspaceKnown": false,
+            "modifiedAt": 1700000000000
           }
         ]
       },

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import type {
   AgentRecovery,
+  AgentRecoveryRequest,
   AgentReviewDecision,
   AgentRollbackReport,
 } from "@turing/contracts";
@@ -28,16 +29,13 @@ export function AgentRecoveryPrompt({ workspaceId }: { workspaceId: string }) {
     };
   }, [workspaceId]);
 
-  async function resolve(taskId: string, decision: AgentReviewDecision) {
+  async function resolve(request: AgentRecoveryRequest & { taskId: string }) {
+    const { taskId } = request;
     setBusy(taskId);
     setError(false);
     setReport(null);
     try {
-      const reply = await agentRecovery(workspaceId, {
-        action: "resolve",
-        taskId,
-        decision,
-      });
+      const reply = await agentRecovery(workspaceId, request);
       if (reply.kind !== "resolved")
         throw new Error("Unexpected recovery reply");
       setReport(reply.report);
@@ -45,12 +43,15 @@ export function AgentRecoveryPrompt({ workspaceId }: { workspaceId: string }) {
         setEntries((entries) =>
           entries.filter((entry) => entry.taskId !== taskId),
         );
-    } catch {
-      setError(true);
+    } catch (failure) {
+      // CANCELLED: the developer declined the native confirmation; nothing changed.
+      if (failure !== "CANCELLED") setError(true);
     } finally {
       setBusy(undefined);
     }
   }
+  const decide = (taskId: string, decision: AgentReviewDecision) =>
+    void resolve({ action: "resolve", taskId, decision });
 
   if (!entries.length && !error && report?.complete !== false) return null;
   return (
@@ -61,31 +62,65 @@ export function AgentRecoveryPrompt({ workspaceId }: { workspaceId: string }) {
       {entries.map((entry) => (
         <section key={entry.taskId}>
           {entry.kind === "unfinished" ? (
-            <p>
-              An agent task was interrupted. {entry.files.length}{" "}
-              {entry.files.length === 1 ? "file changed." : "files changed."}
-            </p>
+            <>
+              <p>
+                An agent task was interrupted. {entry.files.length}{" "}
+                {entry.files.length === 1 ? "file changed." : "files changed."}
+              </p>
+              <div className="agent-controls">
+                <button
+                  type="button"
+                  disabled={!!busy}
+                  onClick={() => decide(entry.taskId, "rollBack")}
+                >
+                  Roll back
+                </button>
+                <button
+                  type="button"
+                  disabled={!!busy}
+                  onClick={() => decide(entry.taskId, "keep")}
+                >
+                  Keep
+                </button>
+              </div>
+            </>
           ) : (
-            <p>The interrupted agent task has an unreadable checkpoint.</p>
+            <>
+              <p>
+                An interrupted agent task left a damaged checkpoint, so its
+                changes can't be rolled back.
+              </p>
+              <p>
+                Task {entry.taskId}
+                {entry.modifiedAt !== null &&
+                  `, last changed ${new Date(entry.modifiedAt).toLocaleString()}`}
+                . Reason: {entry.reason}
+              </p>
+              {!entry.workspaceKnown && (
+                <p>
+                  Its workspace is unknown: it may belong to a different folder.
+                </p>
+              )}
+              <p>
+                Deleting the checkpoint leaves all files as they are. This can't
+                be undone.
+              </p>
+              <div className="agent-controls">
+                <button
+                  type="button"
+                  disabled={!!busy}
+                  onClick={() =>
+                    void resolve({
+                      action: "deleteDamaged",
+                      taskId: entry.taskId,
+                    })
+                  }
+                >
+                  Delete damaged checkpoint
+                </button>
+              </div>
+            </>
           )}
-          <div className="agent-controls">
-            {entry.kind === "unfinished" && (
-              <button
-                type="button"
-                disabled={!!busy}
-                onClick={() => void resolve(entry.taskId, "rollBack")}
-              >
-                Roll back
-              </button>
-            )}
-            <button
-              type="button"
-              disabled={!!busy}
-              onClick={() => void resolve(entry.taskId, "keep")}
-            >
-              Keep
-            </button>
-          </div>
         </section>
       ))}
       <RollbackIssues report={report} />

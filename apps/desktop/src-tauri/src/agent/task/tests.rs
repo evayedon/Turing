@@ -8,8 +8,8 @@ use std::{
 
 const OWNER: &str = "test-workbench";
 
-/// What `Approver::plan` saw: verification argv, sandboxed, network.
-type Planned = (Option<Vec<String>>, bool, bool);
+/// What `Approver::plan` saw: verification argv, sandbox statement, network.
+type Planned = (Option<Vec<String>>, String, bool);
 
 struct Stub {
     events: Mutex<Vec<Value>>,
@@ -105,8 +105,11 @@ impl Approver for Stub {
         _: &Limits,
         _: Option<&CloudScope>,
     ) -> bool {
-        *self.planned.lock().unwrap() =
-            Some((verification.map(<[_]>::to_vec), sandbox.sandboxed, network));
+        *self.planned.lock().unwrap() = Some((
+            verification.map(<[_]>::to_vec),
+            sandbox.label.clone(),
+            network,
+        ));
         self.approve_plan
     }
     fn action(&self, reason: AskReason, summary: &str) -> bool {
@@ -166,6 +169,13 @@ fn outcome(exit_code: Option<i32>, cancelled: bool, sandboxed: bool) -> ArgvOutc
 }
 
 impl Verifier for FakeVerifier {
+    fn preview(&self, argv: Option<&[String]>, network: bool) -> SandboxView {
+        assert!(self.prepared.is_none(), "previewed after prepare");
+        SandboxView {
+            sandboxed: self.sandboxed,
+            label: format!("preview {argv:?} network={network}"),
+        }
+    }
     fn prepare(
         &mut self,
         argv: Option<&[String]>,
@@ -427,9 +437,14 @@ fn sandbox_is_prepared_with_the_final_adjustments() {
         Ok(())
     );
     assert_eq!(verifier.prepared, Some((Some(final_argv.clone()), true)));
+    // The plan dialog states the sandbox for the final argv and network, before prepare runs.
     assert_eq!(
         *stub.planned.lock().unwrap(),
-        Some((Some(final_argv), false, true))
+        Some((
+            Some(final_argv.clone()),
+            format!("preview {:?} network=true", Some(&final_argv[..])),
+            true
+        ))
     );
     // The Plan event shows what the model proposed, before adjustments.
     assert_eq!(
@@ -1112,6 +1127,32 @@ fn a_test_that_creates_git_metadata_is_reported_and_later_runs_need_approval() {
     assert_eq!(warnings.len(), 1);
     assert_eq!(warnings[0]["relativePath"], ".git");
     assert_eq!(review(&events)["gitWarnings"], json!([".git"]));
+    // The Git panel stays locked for this workspace until the developer confirms.
+    let (identity, _) =
+        crate::drafts::approved(&fixture.service.registry().unwrap(), OWNER, &fixture.id).unwrap();
+    assert_eq!(
+        git_warning::flagged(fixture.app_data.path(), &identity),
+        [".git"]
+    );
     assert_eq!(stub.prompts(), [AskReason::UnsandboxedTests]);
     assert_eq!(verifier.runs().len(), 2);
+}
+
+#[test]
+fn plan_sandbox_statement_says_whether_tests_run_sandboxed() {
+    let sandboxed = sandbox_statement(Ok("bubblewrap"));
+    assert!(sandboxed.sandboxed);
+    assert!(sandboxed
+        .label
+        .starts_with("Tests run sandboxed (bubblewrap)"));
+    assert!(sandboxed.label.contains("will ask for approval first"));
+    if cfg!(windows) {
+        assert!(sandboxed.label.contains("only be confirmed at run time"));
+    }
+    let unsandboxed = sandbox_statement(Err("Node cannot run in the Windows sandbox"));
+    assert!(!unsandboxed.sandboxed);
+    assert_eq!(
+        unsandboxed.label,
+        "Tests run unsandboxed — each run will ask for approval (Node cannot run in the Windows sandbox)."
+    );
 }

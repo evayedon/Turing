@@ -9,7 +9,7 @@ use super::{
 use crate::windows::{workbench, Resources};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     path::PathBuf,
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
@@ -322,6 +322,10 @@ pub(crate) enum RecoveryRequest {
         task_id: Uuid,
         decision: ReviewDecision,
     },
+    /// Delete a checkpoint that cannot be opened, after a native confirmation.
+    DeleteDamaged {
+        task_id: Uuid,
+    },
 }
 
 #[derive(Serialize)]
@@ -496,19 +500,33 @@ pub(crate) fn agent_dirty_files(
     active(&window, task_id)?.1.dirty(paths)
 }
 
+/// Async and off the main thread: opening the checkpoint verifies every blob.
 #[tauri::command]
-pub(crate) fn agent_review_file(
+pub(crate) async fn agent_review_file(
     window: WebviewWindow,
     task_id: Uuid,
     relative_path: String,
 ) -> Result<ReviewFile, AgentError> {
-    let (resources, session) = active(&window, task_id)?;
-    let state = session.lock()?;
-    if state.detached || !matches!(state.phase, Phase::Review { input: None }) {
-        return Err(AgentError::TaskNotFound);
+    tauri::async_runtime::spawn_blocking(move || review_file(&window, task_id, &relative_path))
+        .await
+        .map_err(|_| AgentError::CheckpointIo)?
+}
+
+fn review_file(
+    window: &WebviewWindow,
+    task_id: Uuid,
+    relative_path: &str,
+) -> Result<ReviewFile, AgentError> {
+    let (resources, session) = active(window, task_id)?;
+    {
+        // Checked, then released: the I/O below never holds the session lock.
+        let state = session.lock()?;
+        if state.detached || !matches!(state.phase, Phase::Review { input: None }) {
+            return Err(AgentError::TaskNotFound);
+        }
     }
     let parts =
-        crate::workspace::relative_parts(&relative_path).map_err(|_| AgentError::InvalidRequest)?;
+        crate::workspace::relative_parts(relative_path).map_err(|_| AgentError::InvalidRequest)?;
     if parts.is_empty() || relative_path.len() > 4096 || parts.join("/") != relative_path {
         return Err(AgentError::InvalidRequest);
     }
@@ -519,7 +537,7 @@ pub(crate) fn agent_review_file(
             sandboxed: false,
         },
         &policy::Action::Read {
-            path: &relative_path,
+            path: relative_path,
         },
         &HashSet::new(),
     ) != policy::Decision::Allow;
@@ -530,11 +548,11 @@ pub(crate) fn agent_review_file(
         });
     }
     let snapshot =
-        Checkpoint::open(&app_data(&window)?, task_id).map_err(|_| AgentError::CheckpointIo)?;
+        Checkpoint::open(&app_data(window)?, task_id).map_err(|_| AgentError::CheckpointIo)?;
     let identity = workspace_identity(&resources, window.label(), &session.workspace)?;
     check_checkpoint(&snapshot, &identity)?;
     let original = snapshot
-        .original(&relative_path)
+        .original(relative_path)
         .map_err(|_| AgentError::TaskNotFound)?
         .map(String::from_utf8)
         .transpose()
@@ -547,7 +565,7 @@ pub(crate) fn agent_review_file(
         registry
             .language_root(window.label(), &session.workspace)
             .map_err(|_| AgentError::WorkspaceDenied)?;
-        match registry.read(window.label(), &session.workspace, &relative_path) {
+        match registry.read(window.label(), &session.workspace, relative_path) {
             Ok(file) => Some(file.content),
             Err(crate::workspace::WorkspaceError::NotFound) => None,
             Err(_) => return Err(AgentError::WorkspaceDenied),
@@ -589,21 +607,24 @@ pub(crate) async fn agent_recovery(
         let _lease = leases.claim(identity.clone())?;
         match request {
             RecoveryRequest::List => Ok(RecoveryReply::List {
-                tasks: checkpoint::unfinished(&data, &identity),
+                tasks: once_unattributed(
+                    checkpoint::unfinished(&data, &identity),
+                    &SHOWN_UNATTRIBUTED,
+                ),
             }),
-            RecoveryRequest::Resolve { task_id, decision } => {
-                let mut snapshot = match Checkpoint::open(&data, task_id) {
-                    Ok(snapshot) => snapshot,
-                    Err(_)
-                        if decision == ReviewDecision::Keep
-                            && checkpoint::manifest_belongs_to(&data, task_id, &identity) =>
-                    {
-                        checkpoint::discard_unreadable(&data, task_id)
-                            .map_err(|_| AgentError::CheckpointIo)?;
-                        return Ok(RecoveryReply::Resolved { report: None });
-                    }
-                    Err(_) => return Err(AgentError::TaskNotFound),
+            RecoveryRequest::DeleteDamaged { task_id } => {
+                let native = NativeApprover {
+                    window: window.clone(),
+                    working_directory: None,
                 };
+                delete_damaged(&data, task_id, &identity, |task_id| {
+                    native.delete_damaged_checkpoint(task_id)
+                })?;
+                Ok(RecoveryReply::Resolved { report: None })
+            }
+            RecoveryRequest::Resolve { task_id, decision } => {
+                let mut snapshot =
+                    Checkpoint::open(&data, task_id).map_err(|_| AgentError::TaskNotFound)?;
                 check_checkpoint(&snapshot, &identity)?;
                 let report = if decision == ReviewDecision::RollBack {
                     crate::execution::sandbox::revoke_grants(task_id, snapshot.acl_grants())
@@ -634,9 +655,129 @@ pub(crate) async fn agent_recovery(
     .map_err(|_| AgentError::CheckpointIo)?
 }
 
+/// Damaged checkpoints whose workspace is unknown that a recovery list already showed.
+static SHOWN_UNATTRIBUTED: Mutex<BTreeSet<Uuid>> = Mutex::new(BTreeSet::new());
+
+/// A damaged checkpoint that cannot name its workspace matches every folder, so it is listed
+/// once per launch rather than in every folder opened.
+fn once_unattributed(tasks: Vec<Recovery>, shown: &Mutex<BTreeSet<Uuid>>) -> Vec<Recovery> {
+    let Ok(mut shown) = shown.lock() else {
+        return tasks;
+    };
+    tasks
+        .into_iter()
+        .filter(|task| match task {
+            Recovery::Corrupt {
+                task_id,
+                workspace_known: false,
+                ..
+            } => shown.insert(*task_id),
+            _ => true,
+        })
+        .collect()
+}
+
+/// Deletes a damaged checkpoint the recovery list offers for `identity`, once the developer
+/// confirms. Logged sandbox grants are revoked first; workspace files are never touched.
+fn delete_damaged(
+    data: &std::path::Path,
+    task_id: Uuid,
+    identity: &str,
+    confirm: impl FnOnce(Uuid) -> bool,
+) -> Result<(), AgentError> {
+    if checkpoint::damaged(data, task_id, identity).is_none() {
+        return Err(AgentError::TaskNotFound);
+    }
+    if !confirm(task_id) {
+        return Err(AgentError::Cancelled);
+    }
+    checkpoint::discard_unreadable(data, task_id).map_err(|_| AgentError::CheckpointIo)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn damaged_fixture() -> (tempfile::TempDir, tempfile::TempDir, Uuid) {
+        let data = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("a.txt"), "agent").unwrap();
+        let task = Uuid::new_v4();
+        let mut checkpoint = Checkpoint::create(data.path(), task, "A".into(), "A".into()).unwrap();
+        checkpoint.record("a.txt", Some((b"a", "v"))).unwrap();
+        let dir = data.path().join("agent-checkpoints").join(task.to_string());
+        std::fs::write(dir.join("manifest.json"), "{not json").unwrap();
+        (data, folder, task)
+    }
+
+    #[test]
+    fn a_damaged_checkpoint_with_an_unknown_workspace_is_listed_once_and_deletable() {
+        let (data, folder, task) = damaged_fixture();
+        let dir = data.path().join("agent-checkpoints").join(task.to_string());
+        let shown = Mutex::default();
+        let listed = once_unattributed(checkpoint::unfinished(data.path(), "B"), &shown);
+        assert!(matches!(
+            listed.as_slice(),
+            [Recovery::Corrupt { task_id, workspace_known: false, .. }] if *task_id == task
+        ));
+        // Another folder opened later does not list it again.
+        assert!(once_unattributed(checkpoint::unfinished(data.path(), "C"), &shown).is_empty());
+
+        // Declining the native confirmation keeps it.
+        assert_eq!(
+            delete_damaged(data.path(), task, "B", |_| false),
+            Err(AgentError::Cancelled)
+        );
+        assert!(dir.exists());
+        let mut asked = None;
+        delete_damaged(data.path(), task, "B", |id| {
+            asked = Some(id);
+            true
+        })
+        .unwrap();
+        assert_eq!(asked, Some(task));
+        assert!(!dir.exists());
+        // Workspace files are left as they are.
+        assert_eq!(
+            std::fs::read_to_string(folder.path().join("a.txt")).unwrap(),
+            "agent"
+        );
+        assert_eq!(
+            delete_damaged(data.path(), task, "B", |_| true),
+            Err(AgentError::TaskNotFound)
+        );
+    }
+
+    #[test]
+    fn only_damaged_checkpoints_of_this_workspace_can_be_deleted() {
+        let data = tempfile::tempdir().unwrap();
+        let task = Uuid::new_v4();
+        let mut checkpoint = Checkpoint::create(data.path(), task, "A".into(), "A".into()).unwrap();
+        checkpoint.record("a.txt", Some((b"a", "v"))).unwrap();
+        // A readable checkpoint is resolved with Keep or Roll back, never deleted as damaged.
+        assert_eq!(
+            delete_damaged(data.path(), task, "A", |_| panic!("asked")),
+            Err(AgentError::TaskNotFound)
+        );
+        let blob = std::fs::read_dir(
+            data.path()
+                .join("agent-checkpoints")
+                .join(task.to_string())
+                .join("blobs"),
+        )
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+        std::fs::write(blob, "tampered").unwrap();
+        // The manifest names workspace A, so B cannot delete it.
+        assert_eq!(
+            delete_damaged(data.path(), task, "B", |_| panic!("asked")),
+            Err(AgentError::TaskNotFound)
+        );
+        delete_damaged(data.path(), task, "A", |_| true).unwrap();
+    }
 
     #[test]
     fn commands_are_bound_to_the_calling_window_and_task() {

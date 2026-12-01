@@ -520,6 +520,85 @@ fn install_roots(invocation: &Path, home: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// A hook or Git layout the sandbox cannot protect, named instead of the generic reason.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn layout_refusal(workspace: &Path, temp: &Path) -> Option<&'static str> {
+    let (Ok(root), Ok(scratch)) = (workspace.canonicalize(), temp.canonicalize()) else {
+        return None;
+    };
+    match scan(&root, &scratch) {
+        Err(error) => refusal_reason(&error),
+        #[cfg(target_os = "linux")]
+        Ok(found) if !found.absent_configs.is_empty() => Some(HOOK_CONFIG_CREATABLE),
+        Ok(_) => None,
+    }
+}
+
+/// What [`detect_for_program`] will decide, worked out before plan approval without running
+/// anything: `Ok(mechanism)` or `Err(reason)`. Only the self-check run after approval (and, on
+/// Windows, setting up the AppContainer) can still turn `Ok` into unavailable.
+pub(crate) fn preview_for_program(
+    workspace: &Path,
+    temp: &Path,
+    home: Option<&Path>,
+    program: &Path,
+    network: bool,
+) -> Result<&'static str, &'static str> {
+    if cfg!(windows) && node_family(program) {
+        return Err(WINDOWS_NODE_UNSANDBOXED);
+    }
+    if let Some(reason) = workspace
+        .canonicalize()
+        .ok()
+        .and_then(|root| repository_outside(&root))
+    {
+        return Err(reason);
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        if let Some(reason) = layout_refusal(workspace, temp) {
+            return Err(reason);
+        }
+        #[cfg(target_os = "macos")]
+        let (label, unavailable) = (
+            |_: macos::Policy| {
+                Path::new("/usr/bin/sandbox-exec")
+                    .is_file()
+                    .then_some("macOS sandbox-exec")
+            },
+            "macOS sandbox-exec is unavailable for this workspace",
+        );
+        #[cfg(target_os = "linux")]
+        let (label, unavailable) = (
+            |policy: linux::Policy| Some(policy.label()),
+            platform::UNAVAILABLE,
+        );
+        platform::policies(workspace, temp, home, program, network)
+            .find_map(label)
+            .ok_or(unavailable)
+    }
+    #[cfg(windows)]
+    {
+        let _ = (temp, home, network);
+        // The same read-only walk the AppContainer policy makes before granting anything.
+        match workspace
+            .canonicalize()
+            .and_then(|root| windows::check_inheritance_scope(&root))
+        {
+            Ok(git) if git.is_empty() => Ok("Windows AppContainer"),
+            Ok(_) => Err(windows::GIT_UNPROTECTED),
+            Err(_) => {
+                Err("AppContainer cannot isolate this workspace (links or unreadable entries)")
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = (temp, home, program, network);
+        Err("Agent test isolation is unavailable on this platform")
+    }
+}
+
 pub(crate) enum Availability {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     Available(Sandbox),
@@ -585,20 +664,8 @@ impl Sandbox {
                 .ok()??;
                 status.success().then_some(Self { policy })
             };
-            // Name a hook setup the sandbox cannot protect instead of the generic reason.
-            if let (Ok(root), Ok(scratch)) = (workspace.canonicalize(), temp.canonicalize()) {
-                match scan(&root, &scratch) {
-                    Err(error) => {
-                        if let Some(reason) = refusal_reason(&error) {
-                            return Availability::Unavailable(reason);
-                        }
-                    }
-                    #[cfg(target_os = "linux")]
-                    Ok(found) if !found.absent_configs.is_empty() => {
-                        return Availability::Unavailable(HOOK_CONFIG_CREATABLE);
-                    }
-                    Ok(_) => {}
-                }
+            if let Some(reason) = layout_refusal(workspace, temp) {
+                return Availability::Unavailable(reason);
             }
             match platform::policies(workspace, temp, home, program, network).find_map(probe) {
                 Some(sandbox) => Availability::Available(sandbox),
@@ -1769,6 +1836,44 @@ mod conformance {
         let reason = detect_reason(&fixture).expect("sandbox offered for a .git file");
         // Windows refuses every Git entry with its own reason.
         assert!(cfg!(windows) || reason == GIT_POINTER, "{reason}");
+    }
+
+    fn preview(fixture: &Fixture, network: bool) -> Result<&'static str, &'static str> {
+        preview_for_program(
+            &fixture.workspace,
+            &fixture.temp,
+            Some(&fixture.home),
+            &fixture.node,
+            network,
+        )
+    }
+
+    /// The plan dialog's pre-approval answer agrees with what detection decides after it.
+    #[test]
+    fn preview_matches_detection_without_running_anything() {
+        let fixture = Fixture::new();
+        for network in [false, true] {
+            if cfg!(windows) {
+                assert_eq!(preview(&fixture, network), Err(WINDOWS_NODE_UNSANDBOXED));
+                continue;
+            }
+            match fixture.detect_with_requirement(&fixture.node, &fixture.home, network, false) {
+                Some(sandbox) => assert_eq!(preview(&fixture, network), Ok(sandbox.label())),
+                None => assert!(preview(&fixture, network).is_err()),
+            }
+        }
+        fs::create_dir(fixture.root.path().join(".git")).unwrap();
+        let expected = if cfg!(windows) {
+            WINDOWS_NODE_UNSANDBOXED
+        } else {
+            GIT_ANCESTOR
+        };
+        assert_eq!(preview(&fixture, false), Err(expected));
+
+        let fixture = Fixture::new();
+        fs::write(fixture.workspace.join(".git"), "gitdir: ../elsewhere\n").unwrap();
+        #[cfg(not(windows))]
+        assert_eq!(preview(&fixture, false), Err(GIT_POINTER));
     }
 
     /// husky v4 keeps its hooks in package.json or rc files: macOS keeps them read-only and

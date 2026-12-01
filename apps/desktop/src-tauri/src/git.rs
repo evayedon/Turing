@@ -49,6 +49,8 @@ pub enum GitError {
     OperationFailed,
     /// Subprocess or I/O failure.
     IoError,
+    /// An agent test created Git or hook files here and the developer has not confirmed them.
+    AgentGitWarning,
 }
 
 type Result<T> = std::result::Result<T, GitError>;
@@ -217,23 +219,72 @@ where
     T: Send + 'static,
     F: FnOnce(&Path) -> Result<T> + Send + 'static,
 {
+    run_in_repository(window, workspace_id, false, operation).await
+}
+
+/// Like [`in_repository`] for operations that can run repository hooks or filters (commit,
+/// switch, add): refused in a workspace an agent task flagged until the developer confirms
+/// the flagged paths in a native dialog.
+async fn with_hooks<T, F>(window: WebviewWindow, workspace_id: String, operation: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&Path) -> Result<T> + Send + 'static,
+{
+    run_in_repository(window, workspace_id, true, operation).await
+}
+
+async fn run_in_repository<T, F>(
+    window: WebviewWindow,
+    workspace_id: String,
+    hooks: bool,
+    operation: F,
+) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&Path) -> Result<T> + Send + 'static,
+{
     if window.label() != "main" {
         return Err(GitError::WorkspaceNotOpen);
     }
-    let root: PathBuf = {
+    let (root, identity): (PathBuf, String) = {
         let service = window.state::<WorkspaceService>();
         let registry = service.registry().map_err(|_| GitError::IoError)?;
-        registry
+        let root = registry
             .workspace_path(window.label(), &workspace_id)
             .map_err(|_| GitError::WorkspaceNotOpen)?
-            .to_path_buf()
+            .to_path_buf();
+        let identity = if hooks {
+            crate::drafts::approved(&registry, window.label(), &workspace_id)
+                .map_err(|_| GitError::WorkspaceNotOpen)?
+                .0
+        } else {
+            String::new()
+        };
+        (root, identity)
     };
     tauri::async_runtime::spawn_blocking(move || {
         ensure_repo(&root)?;
+        if hooks {
+            let data = window
+                .path()
+                .app_local_data_dir()
+                .map_err(|_| GitError::IoError)?;
+            hook_gate(&data, &identity, |paths| {
+                crate::agent::confirm_git_warning(&window, paths)
+            })?;
+        }
         operation(&root)
     })
     .await
     .map_err(|_| GitError::IoError)?
+}
+
+fn hook_gate(data: &Path, identity: &str, confirm: impl FnOnce(&[String]) -> bool) -> Result<()> {
+    match crate::agent::git_warning::gate(data, identity, confirm) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(GitError::AgentGitWarning),
+        Err(_) => Err(GitError::IoError),
+    }
 }
 
 // ── Parsing ──────────────────────────────────────────────────────────────────
@@ -538,7 +589,7 @@ pub async fn git_stage(
     workspace_id: String,
     relative_path: String,
 ) -> Result<()> {
-    in_repository(window, workspace_id, move |root| {
+    with_hooks(window, workspace_id, move |root| {
         stage_at(root, &relative_path)
     })
     .await
@@ -562,7 +613,7 @@ pub async fn git_commit(
     workspace_id: String,
     message: String,
 ) -> Result<String> {
-    in_repository(window, workspace_id, move |root| commit_at(root, &message)).await
+    with_hooks(window, workspace_id, move |root| commit_at(root, &message)).await
 }
 
 #[tauri::command]
@@ -577,7 +628,7 @@ pub async fn git_checkout(
     branch_name: String,
     create: bool,
 ) -> Result<()> {
-    in_repository(window, workspace_id, move |root| {
+    with_hooks(window, workspace_id, move |root| {
         checkout_at(root, &branch_name, create)
     })
     .await
@@ -656,6 +707,33 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         assert!(marker("fsmonitor").exists(), "fixture fsmonitor never runs");
+    }
+
+    /// After an agent test planted Git files, a commit is refused until the developer confirms
+    /// the named paths; the flag is per workspace and cleared only by confirming.
+    #[test]
+    fn hook_running_operations_wait_for_confirmation_of_agent_git_warnings() {
+        let data = TempDir::new().unwrap();
+        crate::agent::git_warning::record(data.path(), "A", &[".git/hooks".into()]).unwrap();
+        assert_eq!(
+            hook_gate(data.path(), "B", |_| panic!("not flagged")),
+            Ok(())
+        );
+        let mut named = Vec::new();
+        assert_eq!(
+            hook_gate(data.path(), "A", |paths| {
+                named = paths.to_vec();
+                false
+            }),
+            Err(GitError::AgentGitWarning)
+        );
+        assert_eq!(named, [".git/hooks"]);
+        assert_eq!(
+            hook_gate(data.path(), "A", |_| false),
+            Err(GitError::AgentGitWarning)
+        );
+        assert_eq!(hook_gate(data.path(), "A", |_| true), Ok(()));
+        assert_eq!(hook_gate(data.path(), "A", |_| panic!("cleared")), Ok(()));
     }
 
     #[test]
@@ -865,12 +943,13 @@ mod contract_tests {
             UncommittedChanges,
             OperationFailed,
             IoError,
+            AgentGitWarning,
         ];
         for error in &all {
             match error {
                 NoGit | NotARepository | WorkspaceNotOpen | InvalidRef | InvalidPath
                 | InvalidMessage | NothingToCommit | IdentityMissing | UncommittedChanges
-                | OperationFailed | IoError => {}
+                | OperationFailed | IoError | AgentGitWarning => {}
             }
         }
         fixture::assert_error_codes("git", &all);

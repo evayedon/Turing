@@ -120,10 +120,14 @@ pub(crate) struct RecoverySummary {
 )]
 pub(crate) enum Recovery {
     Unfinished(RecoverySummary),
-    /// Cannot be opened (damaged manifest or blob); kept on disk so the developer is told.
+    /// Cannot be opened (damaged manifest or blob); kept on disk until the developer deletes it.
     Corrupt {
         task_id: Uuid,
         reason: String,
+        /// False when the manifest cannot say which workspace the task ran in.
+        workspace_known: bool,
+        /// When the checkpoint last changed, in milliseconds since the Unix epoch.
+        modified_at: Option<u64>,
     },
 }
 
@@ -162,7 +166,7 @@ fn task_dir(app_data: &Path, task_id: Uuid) -> PathBuf {
 }
 
 /// Reads a regular, non-symlinked file of at most `limit` bytes.
-fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+pub(super) fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file() || metadata.len() > limit {
         return Err(invalid("invalid checkpoint file"));
@@ -187,7 +191,7 @@ fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 }
 
 /// Writes `bytes` to `dir/name` atomically and durably.
-fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let mut temp = tempfile::Builder::new()
         .prefix(".pending-")
         .tempfile_in(dir)?;
@@ -618,17 +622,13 @@ fn discard_unreadable_with(
     fs::remove_dir_all(dir)
 }
 
-pub(crate) fn manifest_belongs_to(app_data: &Path, task_id: Uuid, identity: &str) -> bool {
-    let path = task_dir(app_data, task_id).join(MANIFEST);
-    read_limited(&path, MAX_MANIFEST)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .is_some_and(|value| {
-            value
-                .get("workspaceIdentity")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|owner| owner == identity)
-        })
+/// The `Corrupt` entry [`unfinished`] lists for `identity`, if `task_id` is one. Listing and
+/// deleting a damaged checkpoint use this one ownership rule.
+pub(crate) fn damaged(app_data: &Path, task_id: Uuid, identity: &str) -> Option<Recovery> {
+    match Checkpoint::open(app_data, task_id) {
+        Ok(_) => None,
+        Err(error) => corrupt(app_data, task_id, identity, error),
+    }
 }
 
 fn corrupt(
@@ -657,9 +657,16 @@ fn corrupt(
     if owner.is_some_and(|owner| owner != workspace_identity) {
         return None;
     }
+    let modified_at = fs::metadata(&dir)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok());
     Some(Recovery::Corrupt {
         task_id,
         reason: error.to_string(),
+        workspace_known: owner.is_some(),
+        modified_at,
     })
 }
 
@@ -1037,8 +1044,16 @@ mod tests {
                     assert_eq!(summary.files, vec![changed("a.txt", ChangeKind::Modified)]);
                     unfinished_ids.push(summary.task_id);
                 }
-                Recovery::Corrupt { task_id, reason } => {
+                Recovery::Corrupt {
+                    task_id,
+                    reason,
+                    workspace_known,
+                    modified_at,
+                } => {
                     assert!(!reason.is_empty());
+                    assert!(modified_at.is_some());
+                    // A garbage or lost manifest cannot name its workspace.
+                    assert_eq!(*workspace_known, *task_id == corrupt.task_id());
                     corrupt_ids.push(*task_id);
                 }
             }

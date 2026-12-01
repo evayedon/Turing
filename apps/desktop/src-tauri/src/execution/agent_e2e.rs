@@ -57,11 +57,12 @@ impl Approver for Panel {
         &self,
         _: &PlanView,
         verification: Option<&[String]>,
-        _: &SandboxView,
+        sandbox: &SandboxView,
         network: bool,
         _: &Limits,
         _: Option<&CloudScope>,
     ) -> bool {
+        assert!(sandbox.label.starts_with("Tests run "), "{}", sandbox.label);
         assert_eq!(verification.unwrap(), ["node", "check.js"]);
         assert!(!network);
         !self.deny_plan

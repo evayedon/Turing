@@ -1,6 +1,7 @@
 //! Rust-owned supervised agent.
 
 pub(crate) mod checkpoint;
+pub(crate) mod git_warning;
 pub(crate) mod model;
 pub(crate) mod policy;
 pub(crate) mod tools;
@@ -50,6 +51,7 @@ impl From<crate::ask::Error> for AgentError {
 }
 
 mod approval;
+pub(crate) use approval::confirm_git_warning;
 pub(crate) mod service;
 pub(crate) mod task;
 
@@ -431,6 +433,8 @@ mod contract_tests {
                     Recovery::Corrupt {
                         task_id: Uuid::from_u128(1),
                         reason: "invalid manifest".into(),
+                        workspace_known: false,
+                        modified_at: Some(1_700_000_000_000),
                     },
                 ],
             },

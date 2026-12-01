@@ -2,6 +2,7 @@
 
 use super::{
     checkpoint::{Checkpoint, CheckpointState},
+    git_warning,
     model::{self, Endpoint, ToolCall},
     policy::{self, Action, AskReason, Decision, Phase, Scope},
     tools::{self, ToolArgs, ToolRefusal},
@@ -63,6 +64,8 @@ pub(crate) trait Host: Send + Sync {
 }
 
 pub(crate) trait Verifier: Send {
+    /// The plan dialog's sandbox statement, decided without running anything.
+    fn preview(&self, argv: Option<&[String]>, network: bool) -> SandboxView;
     fn prepare(
         &mut self,
         argv: Option<&[String]>,
@@ -111,6 +114,29 @@ impl ArgvVerifier {
 }
 
 impl Verifier for ArgvVerifier {
+    fn preview(&self, argv: Option<&[String]>, network: bool) -> SandboxView {
+        let Some(program) = argv.and_then(|argv| argv.first()) else {
+            return SandboxView {
+                sandboxed: false,
+                label: "No verification command".into(),
+            };
+        };
+        let path = std::env::var_os("PATH");
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+        let preview = argv::resolve_program(program, path.as_deref())
+            .map_err(|_| "Verification program unavailable")
+            .and_then(|program| {
+                sandbox::preview_for_program(
+                    &self.root,
+                    self.temp.path(),
+                    home.as_deref().map(Path::new),
+                    &program,
+                    network,
+                )
+            });
+        sandbox_statement(preview)
+    }
+
     fn prepare(
         &mut self,
         argv: Option<&[String]>,
@@ -524,15 +550,10 @@ impl Task<'_> {
         let mut checkpoint =
             Checkpoint::create(self.ctx.app_data, self.ctx.task_id, identity, display)
                 .map_err(|_| AgentError::CheckpointIo)?;
-        let sandbox_preview = SandboxView {
-            sandboxed: false,
-            label: if self.verification.is_some() {
-                "Isolation is checked after approval. Each unsandboxed test run requires approval."
-            } else {
-                "No verification command"
-            }
-            .into(),
-        };
+        let sandbox_preview = self
+            .ctx
+            .verifier
+            .preview(self.verification.as_deref(), self.network);
         if !self.ctx.approver.plan(
             &plan,
             self.verification.as_deref(),
@@ -847,15 +868,27 @@ impl Task<'_> {
                 // Unknown counts as created: fail closed.
                 _ => vec![".".into()],
             };
+            let mut recorded = Ok(());
             if !created.is_empty() {
-                // Git could run something the test planted, so later runs need approval.
+                // Git could run something the test planted, so later runs need approval, and
+                // the Git panel refuses hook-running operations until the developer confirms.
                 self.sandboxed = false;
+                recorded = self
+                    .registry()
+                    .ok()
+                    .and_then(|registry| crate::drafts::approved(&registry, owner, id).ok())
+                    .ok_or(ToolRefusal::WorkspaceError)
+                    .and_then(|(identity, _)| {
+                        git_warning::record(self.ctx.app_data, &identity, &created)
+                            .map_err(|_| ToolRefusal::WorkspaceError)
+                    });
             }
             for relative_path in created {
                 self.git_warnings.push(relative_path.clone());
                 self.emit(AgentEvent::GitWarning { relative_path })
                     .map_err(|_| ToolRefusal::WorkspaceError)?;
             }
+            recorded?;
         }
         let mut result = serde_json::to_value(outcome).map_err(|_| ToolRefusal::WorkspaceError)?;
         // The two streams together send at most the last 16 KiB of output.
@@ -868,6 +901,24 @@ impl Task<'_> {
             };
         }
         Ok(result)
+    }
+}
+
+/// The plan dialog's wording for a [`sandbox::preview_for_program`] result.
+fn sandbox_statement(preview: Result<&str, &str>) -> SandboxView {
+    match preview {
+        Ok(mechanism) if cfg!(windows) => SandboxView {
+            sandboxed: true,
+            label: format!("Tests run sandboxed ({mechanism}) if the container can be set up; this can only be confirmed at run time. Any unsandboxed run will ask for approval first."),
+        },
+        Ok(mechanism) => SandboxView {
+            sandboxed: true,
+            label: format!("Tests run sandboxed ({mechanism}). A self-check confirms this before the first run; if it fails, each run will ask for approval first."),
+        },
+        Err(reason) => SandboxView {
+            sandboxed: false,
+            label: format!("Tests run unsandboxed — each run will ask for approval ({reason})."),
+        },
     }
 }
 

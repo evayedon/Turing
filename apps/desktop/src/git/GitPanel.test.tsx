@@ -156,6 +156,25 @@ describe("source control panel", () => {
     );
   });
 
+  it("explains a commit refused until agent Git warnings are confirmed", async () => {
+    const user = userEvent.setup();
+    route({
+      git_status: () => dirty,
+      git_commit: () => {
+        throw "AGENT_GIT_WARNING";
+      },
+    });
+    render(<Harness />);
+    await user.type(
+      await screen.findByRole("textbox", { name: "Commit message" }),
+      "x",
+    );
+    await user.click(screen.getByRole("button", { name: /^Commit 1 file/ }));
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "An agent test created Git or hook files",
+    );
+  });
+
   it("switches to an existing branch from the branch list", async () => {
     const user = userEvent.setup();
     const checkout = vi.fn(() => null);

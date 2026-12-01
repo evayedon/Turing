@@ -47,3 +47,53 @@ it("offers Roll back and Keep for an interrupted task", async () => {
     ).toBeNull(),
   );
 });
+
+it("deletes a damaged checkpoint only through the explicit delete action", async () => {
+  vi.mocked(agentRecovery)
+    .mockResolvedValueOnce({
+      kind: "list",
+      tasks: [
+        {
+          kind: "corrupt",
+          taskId: "damaged",
+          reason: "invalid manifest",
+          workspaceKnown: false,
+          modifiedAt: 0,
+        },
+      ],
+    })
+    // The developer declines the native confirmation first.
+    .mockRejectedValueOnce("CANCELLED")
+    .mockResolvedValueOnce({ kind: "resolved", report: null });
+  render(<AgentRecoveryPrompt workspaceId="ws" />);
+  expect(
+    await screen.findByText(
+      /damaged checkpoint, so its changes can't be rolled back/,
+    ),
+  ).toBeTruthy();
+  expect(
+    screen.getByText(/Task damaged.*Reason: invalid manifest/),
+  ).toBeTruthy();
+  expect(screen.getByText(/Its workspace is unknown/)).toBeTruthy();
+  expect(screen.getByText(/leaves all files as they are/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Keep" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Roll back" })).toBeNull();
+  const remove = screen.getByRole("button", {
+    name: "Delete damaged checkpoint",
+  });
+  await userEvent.click(remove);
+  expect(agentRecovery).toHaveBeenLastCalledWith("ws", {
+    action: "deleteDamaged",
+    taskId: "damaged",
+  });
+  // Declining keeps the entry and shows no error.
+  expect(screen.queryByRole("alert")).toBeNull();
+  await userEvent.click(
+    screen.getByRole("button", { name: "Delete damaged checkpoint" }),
+  );
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("complementary", { name: "Agent recovery" }),
+    ).toBeNull(),
+  );
+});

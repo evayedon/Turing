@@ -24,6 +24,52 @@ impl NativeApprover {
     }
 }
 
+impl NativeApprover {
+    /// Destructive and not undoable, so Rust asks natively whatever the webview sent.
+    pub(super) fn delete_damaged_checkpoint(&self, task_id: uuid::Uuid) -> bool {
+        self.dialog(
+            "Delete damaged checkpoint?",
+            delete_damaged_text(task_id),
+            "Delete checkpoint",
+            "Cancel",
+        )
+    }
+}
+
+/// The Git panel's confirmation before a hook-running operation in a flagged workspace.
+pub(crate) fn confirm_git_warning(window: &WebviewWindow, paths: &[String]) -> bool {
+    NativeApprover {
+        window: window.clone(),
+        working_directory: None,
+    }
+    .dialog(
+        "Run Git in a repository an agent test changed?",
+        git_warning_text(paths),
+        "I reviewed these files",
+        "Cancel",
+    )
+}
+
+fn git_warning_text(paths: &[String]) -> String {
+    let listed = paths
+        .iter()
+        .take(20)
+        .map(|path| field(path))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let more = paths.len().saturating_sub(20);
+    format!(
+        "An agent test created Git or hook files that the sandbox could not stop. Git commits and branch switches can run programs these files name.\n\nReview them before continuing:\n{listed}{}",
+        if more > 0 { format!("\n…and {more} more") } else { String::new() }
+    )
+}
+
+fn delete_damaged_text(task_id: uuid::Uuid) -> String {
+    format!(
+        "This interrupted agent task's checkpoint is damaged, so its changes can't be rolled back. Deleting it removes only the checkpoint: workspace files stay as they are. This can't be undone.\n\nTask: {task_id}"
+    )
+}
+
 impl Approver for NativeApprover {
     fn cloud_scope(&self, scope: &CloudScope) -> bool {
         self.dialog(
@@ -169,9 +215,7 @@ mod tests {
     fn plan_text_discloses_agent_code_and_sandbox_state() {
         let sandbox = SandboxView {
             sandboxed: false,
-            label:
-                "Isolation is checked after approval. Each unsandboxed test run requires approval."
-                    .into(),
+            label: "Tests run unsandboxed — each run will ask for approval (reason).".into(),
         };
         let plan = PlanView {
             summary: "Add tests".into(),
@@ -188,7 +232,7 @@ mod tests {
         );
         for expected in [
             "Running tests runs code the agent wrote.",
-            "Each unsandboxed test run requires approval.",
+            "Tests run unsandboxed — each run will ask for approval (reason).",
             "Network: off",
             "[0] \"cargo\"",
             "30",
@@ -196,6 +240,27 @@ mod tests {
             "60",
             "1200",
             "300",
+        ] {
+            assert!(text.contains(expected), "{expected}");
+        }
+    }
+
+    #[test]
+    fn git_warning_text_names_each_flagged_path_escaped() {
+        let text = git_warning_text(&[".git/hooks".into(), "a\nb".into()]);
+        assert!(text.contains("\n.git/hooks\n"));
+        assert!(text.contains(r"a\nb"));
+        assert!(text.contains("could not stop"));
+    }
+
+    #[test]
+    fn delete_damaged_text_says_it_cannot_be_rolled_back() {
+        let text = delete_damaged_text(uuid::Uuid::nil());
+        for expected in [
+            "can't be rolled back",
+            "workspace files stay as they are",
+            "can't be undone",
+            "00000000-0000-0000-0000-000000000000",
         ] {
             assert!(text.contains(expected), "{expected}");
         }

@@ -171,6 +171,7 @@ const errors = {
     "UNCOMMITTED_CHANGES",
     "OPERATION_FAILED",
     "IO_ERROR",
+    "AGENT_GIT_WARNING",
   ]),
   execution: every<ExecutionError>()([
     "PERMISSION_DENIED",
