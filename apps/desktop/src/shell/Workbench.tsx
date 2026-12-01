@@ -10,6 +10,8 @@ import {
   Folder,
   GitBranch,
   Orbit,
+  Maximize2,
+  Minimize2,
   Search,
 } from "lucide-react";
 import {
@@ -90,6 +92,7 @@ import { SettingsDialog } from "./SettingsDialog";
 import { Splitter } from "./Splitter";
 import { useQuickFiles } from "./use-quick-files";
 import { usePaneLayout } from "./use-pane-layout";
+import { minimumSizes } from "./pane-layout";
 
 function Panel({
   title,
@@ -97,12 +100,16 @@ function Panel({
   children,
   className = "",
   hidden,
+  expanded,
+  toggleExpanded,
 }: {
   title: string;
   id?: string;
   children: ReactNode;
   className?: string;
   hidden?: boolean;
+  expanded?: boolean;
+  toggleExpanded?: () => void;
 }) {
   return (
     <section
@@ -115,6 +122,21 @@ function Panel({
     >
       <div className="panel-heading">
         <h2>{title}</h2>
+        {toggleExpanded && (
+          <button
+            type="button"
+            className="dock-action pane-expand"
+            title={expanded ? `Restore ${title} width` : `Expand ${title}`}
+            aria-label={expanded ? `Restore ${title} width` : `Expand ${title}`}
+            onClick={toggleExpanded}
+          >
+            {expanded ? (
+              <Minimize2 size={14} aria-hidden="true" />
+            ) : (
+              <Maximize2 size={14} aria-hidden="true" />
+            )}
+          </button>
+        )}
       </div>
       {children}
     </section>
@@ -243,12 +265,20 @@ export function Workbench() {
   const toggleSidebar = useLayout((state) => state.toggleSidebar);
   const toggleTerminal = useLayout((state) => state.toggleTerminal);
   const toggleAssistant = useLayout((state) => state.toggleAssistant);
-  const layout = usePaneLayout(!!sidebar, assistant);
+  const layout = usePaneLayout(!!sidebar, assistant, terminal);
+  const expandedSide = layout.side;
+  const dockMaximized = terminal && layout.dock;
+  const centerCollapsed = !!expandedSide && !terminal;
+  const column = (pane: "sidebar" | "assistant") =>
+    layout.collapsing === pane
+      ? "0px"
+      : expandedSide === pane
+        ? "minmax(0, 1fr)"
+        : `${expandedSide ? minimumSizes[pane] : layout.visible[pane]}px`;
   const dockView = useLayout((state) => state.dockView);
   const setDockView = useLayout((state) => state.selectDockView);
   const [terminalActivation, setTerminalActivation] = useState(0);
   const [settings, setSettings] = useState(false);
-  const [dockMaximized, setDockMaximized] = useState(false);
   const [problemSeverity, setProblemSeverity] = useState("all");
   const [popup, setPopup] = useState<PopupKind>();
   const [lineInput, setLineInput] = useState("");
@@ -317,8 +347,9 @@ export function Workbench() {
   }
 
   function toggleBottomFromControl() {
-    if (terminal) toggleTerminal();
-    else revealDock(dockView);
+    if (terminal) {
+      toggleTerminal();
+    } else revealDock(dockView);
   }
 
   const active = editor.active;
@@ -674,8 +705,10 @@ export function Workbench() {
       </header>
       <div
         className="workspace"
+        data-expanded-side={expandedSide ?? undefined}
+        data-expanded-dock={dockMaximized || undefined}
         style={{
-          gridTemplateColumns: `46px ${sidebar ? `${layout.visible.sidebar}px 6px ` : ""}minmax(0, 1fr)${assistant ? ` 6px ${layout.visible.assistant}px` : ""}`,
+          gridTemplateColumns: `46px ${sidebar ? `${column("sidebar")} 6px` : "0px 0px"} ${expandedSide ? (terminal ? "240px" : "0px") : "minmax(0, 1fr)"} ${assistant ? `6px ${column("assistant")}` : "0px 0px"}`,
         }}
       >
         <ActivityBar
@@ -694,6 +727,9 @@ export function Workbench() {
                 id="workbench-sidebar"
                 title="Explorer"
                 className="sidebar"
+                hidden={layout.collapsing === "sidebar"}
+                expanded={expandedSide === "sidebar"}
+                toggleExpanded={() => layout.toggleExpanded("sidebar")}
               >
                 <Explorer
                   key={explorer.workspace?.id}
@@ -732,7 +768,14 @@ export function Workbench() {
                 />
               </Panel>
             ) : sidebar === "search" ? (
-              <Panel id="workbench-sidebar" title="Search" className="sidebar">
+              <Panel
+                id="workbench-sidebar"
+                title="Search"
+                className="sidebar"
+                hidden={layout.collapsing === "sidebar"}
+                expanded={expandedSide === "sidebar"}
+                toggleExpanded={() => layout.toggleExpanded("sidebar")}
+              >
                 <SearchPanel
                   native={explorer.native}
                   workspaceId={explorer.workspace?.id}
@@ -745,6 +788,9 @@ export function Workbench() {
                 id="workbench-sidebar"
                 title="Source Control"
                 className="sidebar"
+                hidden={layout.collapsing === "sidebar"}
+                expanded={expandedSide === "sidebar"}
+                toggleExpanded={() => layout.toggleExpanded("sidebar")}
               >
                 <GitPanel
                   git={git}
@@ -753,22 +799,35 @@ export function Workbench() {
                 />
               </Panel>
             )}
-            <Splitter {...layout.splitter("sidebar")} />
+            <Splitter
+              {...layout.splitter("sidebar", () => {
+                document
+                  .querySelector<HTMLElement>(
+                    '.activity [aria-controls="workbench-sidebar"]',
+                  )
+                  ?.focus();
+                toggleSidebar(sidebar);
+              })}
+            />
           </>
         )}
         <main
           className="editing-area"
+          inert={centerCollapsed}
+          aria-hidden={centerCollapsed || undefined}
           style={
-            terminal && !dockMaximized
-              ? {
-                  gridTemplateRows: `minmax(0, 1fr) 6px ${layout.visible.terminal}px`,
-                }
-              : undefined
+            dockMaximized
+              ? { gridTemplateRows: "6px minmax(0, 1fr)" }
+              : terminal
+                ? {
+                    gridTemplateRows: `minmax(0, 1fr) 6px ${layout.collapsing === "terminal" ? 0 : layout.visible.terminal}px`,
+                  }
+                : undefined
           }
         >
           <Panel
             title="Editor"
-            hidden={terminal && dockMaximized}
+            hidden={dockMaximized}
             className={active ? "editor has-document" : "editor"}
           >
             {windowError && (
@@ -897,8 +956,13 @@ export function Workbench() {
               }}
             />
           </Panel>
-          {terminal && !dockMaximized && (
-            <Splitter {...layout.splitter("terminal")} />
+          {terminal && (
+            <Splitter
+              {...layout.splitter("terminal", () => {
+                toggleBottomFromControl();
+                document.getElementById("toggle-bottom-panel")?.focus();
+              })}
+            />
           )}
           <BottomDock
             execution={execution}
@@ -924,6 +988,7 @@ export function Workbench() {
               />
             }
             visible={terminal}
+            collapsing={layout.collapsing === "terminal"}
             active={dockView}
             native={explorer.native}
             workspaceId={explorer.workspace?.id}
@@ -932,20 +997,32 @@ export function Workbench() {
             onTerminalRunning={setTerminalRunning}
             select={selectDock}
             maximized={dockMaximized}
-            toggleMaximized={() => setDockMaximized((value) => !value)}
+            toggleMaximized={() => layout.toggleExpanded("terminal")}
             close={() => {
-              setDockMaximized(false);
               toggleTerminal();
               document.getElementById("toggle-bottom-panel")?.focus();
             }}
           />
         </main>
-        {assistant && <Splitter {...layout.splitter("assistant")} />}
+        {assistant && (
+          <Splitter
+            {...layout.splitter("assistant", () => {
+              document
+                .querySelector<HTMLElement>(
+                  '.activity [aria-controls="turing-ai-panel"]',
+                )
+                ?.focus();
+              toggleAssistant();
+            })}
+          />
+        )}
         <Panel
           id="turing-ai-panel"
           title="Turing AI"
           className="assistant"
-          hidden={!assistant}
+          hidden={!assistant || layout.collapsing === "assistant"}
+          expanded={expandedSide === "assistant"}
+          toggleExpanded={() => layout.toggleExpanded("assistant")}
         >
           {explorer.native && explorer.workspace ? (
             <AskPanel

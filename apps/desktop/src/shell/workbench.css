@@ -125,9 +125,29 @@ svg {
   padding-inline: 4px;
 }
 .workspace {
+  position: relative;
   display: grid;
+  grid-template-rows: minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
+}
+.workspace > .sidebar {
+  grid-column: 2;
+}
+.workspace > .splitter-sidebar {
+  grid-column: 3;
+}
+.workspace > .editing-area {
+  grid-column: 4;
+}
+.workspace > .splitter-assistant {
+  grid-column: 5;
+}
+.workspace > .assistant {
+  grid-column: 6;
+}
+.editing-area[inert] {
+  visibility: hidden;
 }
 .activity {
   display: flex;
@@ -958,8 +978,7 @@ svg {
     position: sticky;
     top: 0;
   }
-  .workspace > .panel,
-  .editing-area {
+  .workspace > :is(.sidebar, .editing-area, .assistant) {
     grid-column: 2;
   }
   .workspace > .sidebar {
@@ -977,6 +996,9 @@ svg {
   .editing-area {
     grid-row: 2;
     min-height: 365px;
+  }
+  .panel-heading .pane-expand {
+    display: none;
   }
   .status-main {
     gap: var(--nebula-s1);

@@ -87,6 +87,10 @@ describe("Nebula workbench", () => {
     );
     await user.tab();
     expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Expand Explorer" }),
+    );
+    await user.tab();
+    expect(document.activeElement).toBe(
       screen.getByRole("separator", { name: "Resize sidebar" }),
     );
     await user.keyboard("{F6}");
@@ -155,25 +159,35 @@ describe("Nebula workbench", () => {
     ).toContain("unavailable");
   });
 
-  it("maximizes the existing dock and restores the editor and splitter", async () => {
+  it("maximizes the existing dock between both sidebars and restores the editor", async () => {
     const user = userEvent.setup();
-    useLayout.setState({ terminal: true });
+    useLayout.setState({ terminal: true, assistant: true });
     render(<Workbench />);
     const editor = screen.getByRole("region", { name: "Editor" });
     const dock = screen.getByRole("region", { name: "Terminal" });
+    const explorer = screen.getByRole("region", { name: "Explorer" });
+    const assistant = screen.getByRole("region", { name: "Turing AI" });
+    const divider = screen.getByRole("separator", {
+      name: "Resize bottom panel",
+    });
     await user.click(screen.getByRole("button", { name: "Maximize panel" }));
     expect(screen.queryByRole("region", { name: "Editor" })).toBeNull();
-    expect(
-      screen.queryByRole("separator", { name: "Resize bottom panel" }),
-    ).toBeNull();
+    expect(divider.getAttribute("aria-valuetext")).toBe("Expanded");
     expect(screen.getByRole("region", { name: "Terminal" })).toBe(dock);
+    expect(screen.getByRole("region", { name: "Explorer" })).toBe(explorer);
+    expect(screen.getByRole("region", { name: "Turing AI" })).toBe(assistant);
+    await user.click(screen.getByRole("button", { name: "Expand Turing AI" }));
+    expect(screen.getByRole("region", { name: "Terminal" })).toBe(dock);
+    await user.click(
+      screen.getByRole("button", { name: "Restore Turing AI width" }),
+    );
     await user.click(
       screen.getByRole("button", { name: "Restore panel size" }),
     );
     expect(screen.getByRole("region", { name: "Editor" })).toBe(editor);
-    expect(
-      screen.getByRole("separator", { name: "Resize bottom panel" }),
-    ).toBeTruthy();
+    expect(divider.getAttribute("aria-valuenow")).toBe(
+      String(initialSizes.terminal),
+    );
   });
 
   it("changes shared pane sizes from the keyboard and restores them after remount", async () => {
@@ -261,6 +275,73 @@ describe("Nebula workbench", () => {
       JSON.parse(window.localStorage.getItem(layoutKey) ?? "{}").sidebar,
     ).toBe(250);
   });
+
+  it.each([
+    ["Resize sidebar", "Explorer", "sidebar", 1],
+    ["Resize AI panel", "Turing AI", "assistant", -1],
+    ["Resize bottom panel", "Toggle Bottom Panel", "terminal", -1],
+  ] as const)(
+    "expands, restores, and closes %s by dragging",
+    (label, toggle, pane, direction) => {
+      useLayout.setState({
+        sidebar: "explorer",
+        assistant: true,
+        terminal: true,
+      });
+      const { container } = render(<Workbench />);
+      const workbench = container.querySelector(".workspace");
+      const expandedAttribute =
+        pane === "terminal" ? "data-expanded-dock" : "data-expanded-side";
+      const expandedValue = pane === "terminal" ? "true" : pane;
+      const divider = screen.getByRole("separator", { name: label });
+      Object.defineProperty(divider, "setPointerCapture", { value: vi.fn() });
+      const initial = divider.getAttribute("aria-valuenow");
+
+      function pointer(type: string, position: number) {
+        const event = new MouseEvent(type, {
+          bubbles: true,
+          button: 0,
+          clientX: position,
+          clientY: position,
+        });
+        Object.defineProperty(event, "pointerId", { value: 1 });
+        fireEvent(divider, event);
+      }
+
+      pointer("pointerdown", 0);
+      pointer("pointermove", 1000 * direction);
+      expect(workbench?.getAttribute(expandedAttribute)).toBe(expandedValue);
+      pointer("pointerup", 1000 * direction);
+      expect(divider.getAttribute("aria-valuetext")).toBe("Expanded");
+
+      pointer("pointerdown", 0);
+      pointer("pointermove", -32 * direction);
+      expect(workbench?.hasAttribute(expandedAttribute)).toBe(false);
+      pointer("pointercancel", -32 * direction);
+      expect(workbench?.getAttribute(expandedAttribute)).toBe(expandedValue);
+
+      pointer("pointerdown", 0);
+      const region = pane === "terminal" ? "Terminal" : toggle;
+      const panel = screen.getByRole("region", { name: region });
+      pointer("pointermove", -1000 * direction);
+      expect(screen.queryByRole("region", { name: region })).toBeNull();
+      expect(screen.getByRole("separator", { name: label })).toBe(divider);
+      pointer("pointermove", 0);
+      expect(screen.getByRole("region", { name: region })).toBe(panel);
+      pointer("pointermove", -1000 * direction);
+      pointer("pointerup", -1000 * direction);
+      expect(screen.queryByRole("separator", { name: label })).toBeNull();
+      const button = screen.getByRole("button", { name: toggle });
+      expect(document.activeElement).toBe(button);
+      fireEvent.click(button);
+      expect(
+        screen
+          .getByRole("separator", { name: label })
+          .getAttribute("aria-valuenow"),
+      ).toBe(initial);
+      expect(workbench?.hasAttribute(expandedAttribute)).toBe(false);
+    },
+  );
 
   it("fits side panels without consuming the editor minimum at narrow desktop sizes", () => {
     const sized = fitColumns(680, initialSizes, true, true);

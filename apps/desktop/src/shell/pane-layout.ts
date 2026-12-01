@@ -1,11 +1,15 @@
 export const layoutKey = "turing:layout:v1";
 export const initialSizes = { sidebar: 228, assistant: 252, terminal: 142 };
 export const minimumSizes = { sidebar: 144, assistant: 148, terminal: 88 };
-export const maximumSizes = { sidebar: 470, assistant: 470, terminal: 480 };
+export const resizeOvershoot = 24;
 export type Pane = keyof typeof initialSizes;
 export type PaneSizes = typeof initialSizes;
 
-export function clampSize(pane: Pane, value: number, max = maximumSizes[pane]) {
+export function clampSize(
+  pane: Pane,
+  value: number,
+  max = Number.POSITIVE_INFINITY,
+) {
   return Math.min(
     Math.max(minimumSizes[pane], max),
     Math.max(minimumSizes[pane], Math.round(value)),

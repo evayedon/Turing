@@ -29,6 +29,7 @@ export function BottomDock({
   maximized,
   toggleMaximized,
   visible,
+  collapsing,
   native,
   workspaceId,
   terminalActivation,
@@ -44,6 +45,7 @@ export function BottomDock({
   maximized: boolean;
   toggleMaximized: () => void;
   visible: boolean;
+  collapsing: boolean;
   native: boolean;
   workspaceId?: string;
   terminalActivation: number;
@@ -59,7 +61,7 @@ export function BottomDock({
       aria-label={active}
       data-focus-region=""
       tabIndex={-1}
-      hidden={!visible}
+      hidden={!visible || collapsing}
     >
       <div className="dock-header">
         <div role="tablist" aria-label="Bottom dock" className="dock-tabs">
