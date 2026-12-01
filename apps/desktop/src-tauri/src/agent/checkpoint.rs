@@ -348,7 +348,8 @@ impl Checkpoint {
         }
         self.update(|manifest| {
             for dir in dirs {
-                // A second spelling names the same directory here; removing one removes it.
+                // On a case-insensitive volume a second spelling is the same directory; elsewhere
+                // the worst case is an empty directory left after rollback.
                 if !manifest
                     .created_dirs
                     .iter()

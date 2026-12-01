@@ -316,11 +316,16 @@ fn hfs_ignorable(c: char) -> bool {
 /// shortcut: no NFC/NFD normalisation (no Unicode-normalisation crate in the lockfile), so a
 /// decomposed `é` keys apart from a composed one; add it if a normalising crate is adopted.
 pub(crate) fn fold_path(path: &str) -> String {
-    path.replace(hfs_ignorable, "").to_lowercase()
+    visible(path).to_lowercase()
+}
+
+/// `path` without HFS+-ignorable code points; every name check runs on this.
+fn visible(path: &str) -> String {
+    path.replace(hfs_ignorable, "")
 }
 
 fn readable(path: &str) -> Check {
-    let path = &path.replace(hfs_ignorable, "");
+    let path = &visible(path);
     if path.split('/').any(short_name) {
         return Err(Decision::Deny(Denial::ShortName));
     }
@@ -465,50 +470,59 @@ fn classify_direct(argv: &[String]) -> Result<CommandClass, Denial> {
     match program.as_str() {
         "git" => classify_git(rest),
         name if NETWORK_PROGRAMS.contains(&name) => Ok(CommandClass::Network),
-        name => {
-            let dependency = DEPENDENCY.iter().any(|(tool, subcommands)| {
-                *tool == name
-                    && (subcommands.is_empty()
-                        || rest
-                            .iter()
-                            .any(|arg| subcommands.contains(&arg.to_ascii_lowercase().as_str())))
-            });
-            Ok(if dependency {
-                CommandClass::Dependency
-            } else {
-                CommandClass::Ordinary
-            })
+        name if dependency(name, |subcommand| {
+            rest.iter().any(|arg| arg.eq_ignore_ascii_case(subcommand))
+        }) =>
+        {
+            Ok(CommandClass::Dependency)
         }
+        _ => Ok(CommandClass::Ordinary),
     }
 }
 
+/// Whether `program` changes dependencies, given whether a later argument is `subcommand`.
+fn dependency(program: &str, later: impl Fn(&str) -> bool) -> bool {
+    DEPENDENCY.iter().any(|(tool, subcommands)| {
+        *tool == program && (subcommands.is_empty() || subcommands.iter().any(|sub| later(sub)))
+    })
+}
+
+/// Inline code with more words than this is not scanned; it gets the strictest label.
+const MAX_INLINE_TOKENS: usize = 4096;
+
 /// The strictest class of any command named inside interpreter arguments (`-c "npm i x"`,
-/// `-m pip install`). Nested interpreters and shells are skipped (their words are scanned here
-/// anyway), so this never recurses; words that do not classify leave the class unchanged.
+/// `-m pip install`), in one right-to-left pass. Nested interpreters and shells are skipped
+/// (their words are scanned here anyway); words that do not classify leave the class unchanged.
 fn inline_class(args: &[String]) -> CommandClass {
-    let tokens = tokens(args);
-    (0..tokens.len())
-        .filter(|&index| {
-            let program = program_name(&tokens[index]);
-            !SHELLS.contains(&program.as_str())
-                && !INTERPRETERS.contains(&program.as_str())
-                && !program.starts_with("python")
-        })
-        .filter_map(|index| classify_direct(&tokens[index..]).ok())
-        .max()
-        .unwrap_or(CommandClass::Ordinary)
+    let words: Vec<String> = tokens(args)
+        .take(MAX_INLINE_TOKENS + 1)
+        .map(str::to_owned)
+        .collect();
+    if words.len() > MAX_INLINE_TOKENS {
+        return CommandClass::GitHistory;
+    }
+    let mut later = HashSet::new();
+    let mut class = CommandClass::Ordinary;
+    for (index, word) in words.iter().enumerate().rev() {
+        let program = program_name(word);
+        let label = match program.as_str() {
+            "git" => classify_git(&words[index + 1..]).ok(),
+            name if NETWORK_PROGRAMS.contains(&name) => Some(CommandClass::Network),
+            name if dependency(name, |sub| later.contains(sub)) => Some(CommandClass::Dependency),
+            _ => None,
+        };
+        class = class.max(label.unwrap_or(CommandClass::Ordinary));
+        later.insert(word.to_ascii_lowercase());
+    }
+    class
 }
 
 /// Words of every argument, split on whitespace and shell/code punctuation.
-fn tokens(argv: &[String]) -> Vec<String> {
-    argv.iter()
-        .flat_map(|arg| {
-            arg.split(|c: char| c.is_whitespace() || "'\"`;&|()<>{}[],$".contains(c))
-                .filter(|token| !token.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .collect()
+fn tokens(argv: &[String]) -> impl Iterator<Item = &str> {
+    argv.iter().flat_map(|arg| {
+        arg.split(|c: char| c.is_whitespace() || "'\"`;&|()<>{}[],$".contains(c))
+            .filter(|token| !token.is_empty())
+    })
 }
 
 /// Denies any argv containing a denied Git operation as a token sequence
@@ -517,7 +531,7 @@ fn tokens(argv: &[String]) -> Vec<String> {
 /// Words are split on whitespace and shell/code punctuation, so quoting and
 /// `;` cannot hide them. A stray mention only makes the result stricter.
 fn denied_git_tokens(argv: &[String]) -> Result<(), Denial> {
-    let tokens = tokens(argv);
+    let tokens: Vec<String> = tokens(argv).map(str::to_owned).collect();
     for (index, token) in tokens.iter().enumerate() {
         let program = program_name(token);
         let dashed = program
@@ -557,9 +571,16 @@ fn env_options(args: &[String]) -> Result<(), Denial> {
     Ok(())
 }
 
+/// More global options than this before the subcommand are denied rather than walked, which
+/// keeps scanning every `git` word of an argv linear.
+const MAX_GIT_OPTIONS: usize = 64;
+
 fn classify_git(args: &[String]) -> Result<CommandClass, Denial> {
     let mut index = 0;
     while let Some(arg) = args.get(index) {
+        if index > MAX_GIT_OPTIONS {
+            return Err(Denial::DeniedGit);
+        }
         match arg.as_str() {
             "-C" | "--git-dir" | "--work-tree" => index += 2,
             "-p" | "--paginate" | "--no-pager" => index += 1,
@@ -590,7 +611,7 @@ fn classify_git(args: &[String]) -> Result<CommandClass, Denial> {
 }
 
 pub(crate) fn build_config(path: &str) -> bool {
-    let path = path.replace('\\', "/").to_ascii_lowercase();
+    let path = fold_path(&path.replace('\\', "/"));
     let name = path.rsplit('/').next().unwrap_or(&path);
     BUILD_CONFIG_NAMES.contains(&name)
         || BUILD_CONFIG_PREFIXES
@@ -1438,6 +1459,61 @@ mod tests {
                 Decision::Ask(AskReason::BuildConfigEdit),
                 "{path}"
             );
+        }
+    }
+
+    #[test]
+    fn maximum_size_argv_classifies_quickly_and_fails_closed() {
+        // The tool limits: 64 arguments of up to 4096 bytes each.
+        let big = |word: &str| word.repeat(4096 / word.len());
+        let fill = |head: &[&str], word: &str| -> Vec<String> {
+            let mut a = argv(head);
+            a.resize(64, big(word));
+            a
+        };
+        let mut nested = argv(&["nohup"]);
+        for _ in 0..31 {
+            nested.push("python".into());
+            nested.push(big("npm "));
+        }
+        let mut cases = vec![
+            // Too much inline code to scan: labelled at the strictest class.
+            (
+                fill(&["python", "-c"], "npm;"),
+                Ok(CommandClass::GitHistory),
+            ),
+            (fill(&["bash", "-c"], "a "), Ok(CommandClass::GitHistory)),
+            (nested, Ok(CommandClass::GitHistory)),
+            // An unbounded run of git options is denied, not walked.
+            (fill(&["sh", "-c"], "git -C "), Err(Denial::DeniedGit)),
+            (fill(&["npm"], "x "), Ok(CommandClass::Ordinary)),
+        ];
+        cases.push((fill(&["npm", "i"], "x "), Ok(CommandClass::Dependency)));
+        for (a, expected) in cases {
+            let started = std::time::Instant::now();
+            assert_eq!(classify_command(&a), expected, "{:?}", &a[..2]);
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "{:?} took {:?}",
+                &a[..2],
+                started.elapsed()
+            );
+        }
+        // Under the cap, inline code is still labelled by what it runs.
+        let mut a = argv(&["python", "-c"]);
+        a.push(format!("{} pip install x", "y ".repeat(4000)));
+        assert_eq!(classify_command(&a), Ok(CommandClass::Dependency));
+    }
+
+    #[test]
+    fn invisible_variants_of_build_config_still_ask() {
+        for p in [
+            ".github/work\u{200c}flows/ci.yml",
+            ".hus\u{200c}ky/pre-commit",
+            "package\u{feff}.json",
+            "Cargo.to\u{206a}ml",
+        ] {
+            assert!(build_config(p), "{p:?}");
         }
     }
 }
