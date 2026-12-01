@@ -62,21 +62,7 @@ impl Registry {
             return Err(WorkspaceError::FileConflict);
         }
         parent_current(workspace, parents, &directory)?;
-
-        // Move the entry aside first so a file swapped in after the check is never deleted.
-        let staging = format!(".turing-save-{}.delete", uuid::Uuid::new_v4());
-        directory.rename(name, &directory, &staging)?;
-        if file::read_snapshot(&directory, &staging, false)
-            .is_ok_and(|snapshot| snapshot.version == expected_version)
-        {
-            let Err(error) = directory.remove_file(&staging) else {
-                return Ok(());
-            };
-            restore(&directory, &staging, name)?;
-            return Err(error.into());
-        }
-        restore(&directory, &staging, name)?;
-        Err(WorkspaceError::SaveRace)
+        remove_checked(&directory, name, expected_version)
     }
 
     /// Removes an empty directory (used by rollback for directories the agent created); never
@@ -141,6 +127,24 @@ fn create_parents(root: &Dir, parents: &[&str], created: &mut Vec<(Dir, usize)>)
         };
     }
     Ok(())
+}
+
+/// Moves `name` aside first so a file swapped in after the caller's check is never deleted, then
+/// removes it only if the moved entry still has `expected_version`; otherwise puts it back.
+fn remove_checked(directory: &Dir, name: &str, expected_version: &str) -> Result<()> {
+    let staging = format!(".turing-save-{}.delete", uuid::Uuid::new_v4());
+    directory.rename(name, directory, &staging)?;
+    if file::read_snapshot(directory, &staging, false)
+        .is_ok_and(|snapshot| snapshot.version == expected_version)
+    {
+        let Err(error) = directory.remove_file(&staging) else {
+            return Ok(());
+        };
+        restore(directory, &staging, name)?;
+        return Err(error.into());
+    }
+    restore(directory, &staging, name)?;
+    Err(WorkspaceError::SaveRace)
 }
 
 /// Puts a staged entry back under `name` only if that name is still free. An exclusive hard link
@@ -386,6 +390,25 @@ mod tests {
             "original"
         );
         assert!(!folder.path().join(".staged").exists());
+    }
+
+    #[test]
+    fn a_file_swapped_in_after_the_version_check_is_put_back_not_deleted() {
+        let folder = tempfile::tempdir().unwrap();
+        let directory =
+            cap_std::fs::Dir::open_ambient_dir(folder.path(), cap_std::ambient_authority())
+                .unwrap();
+        fs::write(folder.path().join("a.txt"), "swapped in").unwrap();
+        // The caller checked another version; the moved entry no longer matches it.
+        assert_eq!(
+            super::remove_checked(&directory, "a.txt", "checked version"),
+            Err(WorkspaceError::SaveRace)
+        );
+        assert_eq!(
+            fs::read_to_string(folder.path().join("a.txt")).unwrap(),
+            "swapped in"
+        );
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
     }
 
     #[test]

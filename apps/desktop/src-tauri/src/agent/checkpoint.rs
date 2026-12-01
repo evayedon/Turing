@@ -150,7 +150,7 @@ fn valid_path(path: &str) -> bool {
 /// detect a second spelling, which is refused: on a case-sensitive volume it is another file.
 fn key(path: &str) -> String {
     if cfg!(any(target_os = "macos", windows)) {
-        path.to_lowercase()
+        crate::agent::policy::fold_path(path)
     } else {
         path.to_owned()
     }
@@ -348,7 +348,12 @@ impl Checkpoint {
         }
         self.update(|manifest| {
             for dir in dirs {
-                if !manifest.created_dirs.contains(dir) {
+                // A second spelling names the same directory here; removing one removes it.
+                if !manifest
+                    .created_dirs
+                    .iter()
+                    .any(|known| key(known) == key(dir))
+                {
                     manifest.created_dirs.push(dir.clone());
                 }
             }
@@ -616,6 +621,29 @@ pub(crate) fn raw_grant_log(app_data: &Path, task_id: Uuid) -> Option<Vec<String
 
 fn retired_path(app_data: &Path, task_id: Uuid) -> PathBuf {
     app_data.join(RETIRED).join(task_id.to_string())
+}
+
+/// How long a retired id is kept. Run at startup by [`prune_retired`].
+const RETIRED_DAYS: u64 = 90;
+
+/// Deletes retired-id records older than [`RETIRED_DAYS`]. Best effort: a record that cannot be
+/// read or removed is kept.
+pub(crate) fn prune_retired(app_data: &Path) {
+    let limit = std::time::Duration::from_secs(RETIRED_DAYS * 24 * 3600);
+    let Ok(entries) = fs::read_dir(app_data.join(RETIRED)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let expired = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > limit);
+        if expired {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Whether `task_id` was retired: its checkpoint was deleted without a readable grant log.
@@ -1357,5 +1385,61 @@ mod tests {
         assert!(dir.is_dir());
         checkpoint.discard().unwrap();
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn rollback_refuses_to_overwrite_a_file_changed_while_the_prompt_is_open() {
+        let f = fixture();
+        fs::write(f.folder.path().join("a.txt"), "original").unwrap();
+        let mut checkpoint = f.checkpoint("A");
+        f.agent_write(&mut checkpoint, "a.txt", "agent");
+        fs::write(f.folder.path().join("a.txt"), "developer").unwrap();
+        let report = f.rollback(&mut checkpoint, &mut |_| {
+            // The developer saves again while reading the overwrite question.
+            fs::write(f.folder.path().join("a.txt"), "developer, while asked").unwrap();
+            true
+        });
+        assert_eq!(outcomes(&report), vec![("a.txt", RestoreOutcome::Failed)]);
+        assert!(!report.complete);
+        assert_eq!(f.text("a.txt"), "developer, while asked");
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn a_second_spelling_of_a_created_dir_is_not_recorded_twice_on_case_insensitive_targets() {
+        let f = fixture();
+        let mut checkpoint = f.checkpoint("A");
+        checkpoint.note_created_dirs(&["New\u{c9}".into()]).unwrap();
+        checkpoint
+            .note_created_dirs(&["new\u{e9}".into(), "NEW\u{c9}/x".into()])
+            .unwrap();
+        assert_eq!(
+            checkpoint.manifest.created_dirs,
+            ["New\u{c9}", "NEW\u{c9}/x"]
+        );
+    }
+
+    #[test]
+    fn retired_ids_older_than_the_limit_are_pruned() {
+        let f = fixture();
+        let dir = f.app_data.path().join(RETIRED);
+        fs::create_dir_all(&dir).unwrap();
+        let (old, recent) = (Uuid::new_v4(), Uuid::new_v4());
+        for id in [old, recent] {
+            fs::write(retired_path(f.app_data.path(), id), b"").unwrap();
+        }
+        fs::File::options()
+            .write(true)
+            .open(retired_path(f.app_data.path(), old))
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(91 * 24 * 3600),
+            )
+            .unwrap();
+        prune_retired(f.app_data.path());
+        assert!(!retired(f.app_data.path(), old));
+        assert!(retired(f.app_data.path(), recent));
+        // No record directory is fine.
+        prune_retired(tempfile::tempdir().unwrap().path());
     }
 }
