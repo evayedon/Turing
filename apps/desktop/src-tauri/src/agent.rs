@@ -6,10 +6,6 @@ pub(crate) mod model;
 pub(crate) mod policy;
 pub(crate) mod tools;
 
-#[allow(
-    dead_code,
-    reason = "The complete error contract is shared by later agent tasks"
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum AgentError {

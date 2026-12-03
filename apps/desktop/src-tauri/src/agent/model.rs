@@ -1,5 +1,4 @@
 //! OpenAI-compatible tool calling for `agent::task`.
-#![allow(dead_code)]
 
 use super::AgentError;
 use crate::ask::{self, Usage};

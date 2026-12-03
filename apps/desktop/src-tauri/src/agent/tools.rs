@@ -1,5 +1,4 @@
 //! Model tool schemas and validation. `agent::task` executes the calls.
-#![allow(dead_code)]
 
 use super::{model::ToolCall, policy::Denial};
 use crate::workspace::WorkspaceError;

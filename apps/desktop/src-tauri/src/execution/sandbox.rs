@@ -1,9 +1,6 @@
 //! OS isolation for agent verification. Unsupported hosts report unavailability
 //! so the caller can require a separate approval for an unsandboxed run.
 
-// Sandbox detection is wired into the production task loop in Task 10.
-#![cfg_attr(not(test), allow(dead_code))]
-
 #[cfg(target_os = "macos")]
 mod macos;
 
@@ -119,11 +116,16 @@ const LEFTHOOK_EXTENSIONS: [&str; 4] = [".yml", ".yaml", ".json", ".toml"];
 
 /// Why a repository's hook setup keeps the sandbox from protecting it. Each one routes the
 /// run to the per-run unsandboxed approval instead of running with a gap.
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 const GIT_INCLUDE: &str = "Git config includes another file, which the sandbox cannot protect";
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 const GIT_FSMONITOR: &str = "Git config sets core.fsmonitor, which the sandbox cannot protect";
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 const GIT_HOOKS_PATH: &str =
     "core.hooksPath is not a plain directory inside the workspace, so the sandbox cannot protect it";
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 const GIT_CONFIG_UNREADABLE: &str = "Git config cannot be read safely for the sandbox";
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 const GIT_POINTER: &str =
     "A .git file points to repository metadata outside the workspace, which Turing does not read";
 const GIT_ANCESTOR: &str =
@@ -144,6 +146,7 @@ const HOOK_CONFIG_CREATABLE: &str =
 /// The `core.hooksPath` value in a Git config. Refuses includes (the included file may be
 /// writable), `core.fsmonitor`, and anything it cannot read safely: escapes other than `\\`
 /// and `\"`, an unclosed quote, a line continuation or text after a section header.
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn git_config_hooks(config: &str) -> Result<Option<String>, &'static str> {
     let mut section = String::new();
     let mut value = None;
@@ -176,6 +179,7 @@ fn git_config_hooks(config: &str) -> Result<Option<String>, &'static str> {
     Ok(value)
 }
 
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn config_value(raw: &str) -> Option<String> {
     let mut value = String::new();
     let mut quoted = false;
