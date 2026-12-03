@@ -1220,6 +1220,17 @@ starts. Each unsandboxed run requires its own native approval.
   config file exists or a hook in `.git/hooks` calls it), its absent config names must not be creatable:
   macOS denies creation, and Linux reports the sandbox unavailable because
   bubblewrap can only protect existing files.
+- Sandboxed tests cannot read secrets in the workspace: the secret names
+  that agent reads and Ask retrieval refuse (a secret directory as a whole)
+  and each repository's `.git/config` and `.git/config.worktree`, at any
+  depth outside `node_modules`, `.venv` and `vendor`. The rest of `.git`
+  stays readable. macOS denies reading their contents and writing them
+  (renaming, hard-linking), and protects their ancestor directories from
+  renaming. bubblewrap mounts an empty device over each file and an empty
+  read-only tmpfs over each directory. Landlock cannot carve them out, so a
+  workspace with any is unavailable under Landlock. AppContainer adds a
+  logged, revoked deny ACE for the container to each one. A Git command run
+  by a sandboxed test cannot read the repository config.
 - Network is off by default. With network enabled, supported toolchain
   download caches can be writable. The allowlist is platform-specific.
 

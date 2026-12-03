@@ -174,10 +174,11 @@ impl Policy {
         }
         profile.push_str(PROTECTED);
         // A literal rule stops matching once an ancestor is renamed, so every directory
-        // between a root and a shared file or hooks directory is protected too; renaming one
-        // is a write to it. The roots stay writable, and their parents already are not.
+        // between a root and a shared file, hooks directory or secret is protected too;
+        // renaming one is a write to it. The roots stay writable, and their parents already
+        // are not.
         let mut literals = std::collections::BTreeSet::new();
-        for path in scan.shared.iter().chain(&scan.hooks) {
+        for path in scan.shared.iter().chain(&scan.hooks).chain(&scan.secrets) {
             let root = [&self.workspace, &self.temp]
                 .into_iter()
                 .find(|root| path.starts_with(root))
@@ -188,7 +189,7 @@ impl Policy {
                     .map(Path::to_path_buf),
             );
         }
-        if literals.len() + scan.hooks.len() > super::MAX_PROTECTED_PATHS {
+        if literals.len() + scan.hooks.len() + scan.secrets.len() > super::MAX_PROTECTED_PATHS {
             return Err(std::io::Error::other("too many paths to protect"));
         }
         if !literals.is_empty() || !scan.hooks.is_empty() {
@@ -200,6 +201,16 @@ impl Policy {
             for (index, path) in scan.hooks.iter().enumerate() {
                 profile.push_str(&format!(" (subpath (param \"HOOKS{index}\"))"));
                 parameters.push((format!("HOOKS{index}"), path.clone()));
+            }
+            profile.push_str(")\n");
+        }
+        // Secret contents stay unreadable; stat still works, so a build that walks the tree
+        // does not fail. Denying writes also stops renaming or hard-linking them elsewhere.
+        if !scan.secrets.is_empty() {
+            profile.push_str("(deny file-read-data file-write*");
+            for (index, path) in scan.secrets.iter().enumerate() {
+                profile.push_str(&format!(" (subpath (param \"SECRET{index}\"))"));
+                parameters.push((format!("SECRET{index}"), path.clone()));
             }
             profile.push_str(")\n");
         }

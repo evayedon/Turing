@@ -114,6 +114,40 @@ fn protected_name(name: &std::ffi::OsStr) -> bool {
 
 const LEFTHOOK_EXTENSIONS: [&str; 4] = [".yml", ".yaml", ".json", ".toml"];
 
+/// Third-party code, whose secret-like names are library modules (`credentials.js`), not the
+/// developer's secrets; hiding them would break tests that import them.
+const DEPENDENCY_DIRS: &[&str] = &["node_modules", ".venv", "vendor"];
+
+fn in_dependency(workspace: &Path, directory: &Path) -> bool {
+    directory.strip_prefix(workspace).is_ok_and(|rest| {
+        rest.components().any(|part| {
+            DEPENDENCY_DIRS
+                .iter()
+                .any(|dir| part.as_os_str().eq_ignore_ascii_case(dir))
+        })
+    })
+}
+
+/// Workspace entries a sandboxed test must not read, so their contents cannot reach the model
+/// through test output: the secret names the agent's reads and Ask retrieval refuse (a secret
+/// directory as a whole) and each repository's Git config, which can hold credentials.
+fn secret_entry(parent: Option<&std::ffi::OsStr>, name: &std::ffi::OsStr, is_dir: bool) -> bool {
+    use crate::workspace::ask::{secret_config, secret_directory, secret_name};
+    let name = name.to_string_lossy();
+    if is_dir {
+        return secret_directory(&name);
+    }
+    let parent = parent.map(std::ffi::OsStr::to_string_lossy);
+    secret_name(&name)
+        || parent.is_some_and(|parent| {
+            secret_config(&parent, &name)
+                || (parent.eq_ignore_ascii_case(".git")
+                    && ["config", "config.worktree"]
+                        .iter()
+                        .any(|config| name.eq_ignore_ascii_case(config)))
+        })
+}
+
 /// Why a repository's hook setup keeps the sandbox from protecting it. Each one routes the
 /// run to the per-run unsandboxed approval instead of running with a gap.
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
@@ -429,6 +463,28 @@ pub(crate) fn hook_entries(workspace: &Path) -> io::Result<(BTreeSet<PathBuf>, B
     Ok((found, unreadable))
 }
 
+/// Every real file and directory with a [`secret_entry`] name in the workspace, not descending
+/// into secret directories. The AppContainer policy has already refused reparse points.
+#[cfg(windows)]
+fn secret_entries(workspace: &Path) -> io::Result<Vec<PathBuf>> {
+    let (mut found, mut directories) = (Vec::new(), vec![workspace.to_path_buf()]);
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(&directory)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                continue;
+            }
+            if secret_entry(directory.file_name(), &entry.file_name(), kind.is_dir()) {
+                found.push(entry.path());
+            } else if kind.is_dir() && !in_dependency(workspace, &entry.path()) {
+                directories.push(entry.path());
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Workspace-relative paths in `after` but not in `before`.
 pub(crate) fn created_hook_entries(
     before: &BTreeSet<PathBuf>,
@@ -461,6 +517,8 @@ struct Scan {
     hooks: Vec<PathBuf>,
     /// Absent config files of hook managers in use, which must not be created.
     absent_configs: Vec<PathBuf>,
+    /// Real files and directories with a [`secret_entry`] name, unreadable as a whole.
+    secrets: Vec<PathBuf>,
 }
 
 /// Walks the workspace and task directory without following links. Fails closed if a
@@ -480,6 +538,17 @@ fn scan(workspace: &Path, temp: &Path) -> io::Result<Scan> {
         for entry in std::fs::read_dir(&directory)? {
             let entry = entry?;
             let kind = entry.file_type()?;
+            // A link is skipped: the sandbox checks the path it resolves to.
+            if in_workspace
+                && !kind.is_symlink()
+                && !in_dependency(workspace, &directory)
+                && secret_entry(directory.file_name(), &entry.file_name(), kind.is_dir())
+            {
+                result.secrets.push(entry.path());
+                if kind.is_dir() {
+                    continue;
+                }
+            }
             if in_workspace && protected_name(&entry.file_name()) {
                 // Read-only as a whole, so nothing beneath needs its own rule.
                 if entry.file_name().eq_ignore_ascii_case(".git") {
@@ -494,6 +563,15 @@ fn scan(workspace: &Path, temp: &Path) -> io::Result<Scan> {
                     let (absent, protect) = hook_manager_configs(&directory, &git_dir);
                     result.absent_configs.extend(absent);
                     result.hooks.extend(protect);
+                    // `.git` is not walked, so its config files are looked up by name.
+                    result.secrets.extend(
+                        ["config", "config.worktree"]
+                            .map(|name| git_dir.join(name))
+                            .into_iter()
+                            .filter(|path| {
+                                std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+                            }),
+                    );
                 }
                 result.protected.push(entry.path());
             } else if kind.is_dir() {
@@ -516,7 +594,9 @@ fn scan(workspace: &Path, temp: &Path) -> io::Result<Scan> {
         .filter(|(count, names)| (names.len() as u64) < *count)
         .flat_map(|(_, names)| names)
         .collect();
-    if result.shared.len() + result.protected.len() + result.hooks.len() > MAX_PROTECTED_PATHS {
+    if result.shared.len() + result.protected.len() + result.hooks.len() + result.secrets.len()
+        > MAX_PROTECTED_PATHS
+    {
         return Err(io::Error::other("too many paths to protect"));
     }
     Ok(result)
@@ -825,6 +905,87 @@ impl Sandbox {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn secret_entries_match_the_agent_read_policy_and_git_config() {
+        use std::ffi::OsStr;
+        let secret = |parent: &str, name: &str, dir: bool| {
+            secret_entry(Some(OsStr::new(parent)), OsStr::new(name), dir)
+        };
+        for (parent, name, dir) in [
+            ("w", ".env", false),
+            ("w", ".ENV.local", false),
+            ("w", "server.pem", false),
+            ("w", "id_ed25519", false),
+            ("w", ".npmrc", false),
+            ("w", ".git-credentials", false),
+            ("w", "db_password.txt", false),
+            (".kube", "config", false),
+            (".docker", "config.json", false),
+            (".git", "config", false),
+            (".GIT", "config.worktree", false),
+            ("w", "secrets", true),
+            ("w", ".ssh", true),
+            ("w", "Private", true),
+        ] {
+            assert!(secret(parent, name, dir), "{parent}/{name}");
+        }
+        for (parent, name, dir) in [
+            ("w", "main.rs", false),
+            ("w", "config", false),
+            ("w", ".gitignore", false),
+            (".git", "HEAD", false),
+            (".git", "hooks", true),
+            // A directory named like a secret file stays listable, as for agent reads.
+            ("w", "password_reset", true),
+            ("w", "src", true),
+        ] {
+            assert!(!secret(parent, name, dir), "{parent}/{name}");
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn scan_lists_secret_entries_without_descending_into_secret_directories() {
+        let root = isolated_tempdir();
+        let (workspace, temp) = (root.path().join("w"), root.path().join("t"));
+        for file in [
+            ".env",
+            "config/.env.local",
+            "secrets/db.txt",
+            ".git/config",
+            ".git/config.worktree",
+            "sub/.git/config",
+            ".kube/config",
+            "src/ok.txt",
+            "password_reset/views.py",
+            "node_modules/aws-sdk/lib/credentials.js",
+            "web/node_modules/x/.env",
+        ] {
+            let path = workspace.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "x").unwrap();
+        }
+        fs::create_dir(&temp).unwrap();
+        let (workspace, temp) = (
+            workspace.canonicalize().unwrap(),
+            temp.canonicalize().unwrap(),
+        );
+        let mut secrets = scan(&workspace, &temp).unwrap().secrets;
+        secrets.sort();
+        let expected: Vec<_> = [
+            ".env",
+            ".git/config",
+            ".git/config.worktree",
+            ".kube/config",
+            "config/.env.local",
+            "secrets",
+            "sub/.git/config",
+        ]
+        .map(|path| workspace.join(path))
+        .into();
+        assert_eq!(secrets, expected);
+    }
 
     #[test]
     fn recognizes_hook_names_case_insensitively() {
@@ -1777,6 +1938,85 @@ mod conformance {
         let result = fixture.run_argv(&sandbox, false, &argv, argv::COMMAND_TIMEOUT);
         assert_eq!(result.exit_code, Some(0), "{}", result.stderr);
         assert!(result.stdout.contains("probe passed"), "{}", result.stdout);
+    }
+
+    /// Acceptance §6: a sandboxed test cannot read secret files, Git config or credentials in
+    /// the workspace, even by renaming, linking or moving a parent first.
+    #[test]
+    fn secret_files_are_hidden_from_sandboxed_tests() {
+        let fixture = Fixture::new();
+        let mut secrets = vec![
+            ".env",
+            "config/.env.local",
+            "secrets/db.txt",
+            "keys/server.pem",
+            ".kube/config",
+            ".git-credentials",
+        ];
+        // Windows refuses Git workspaces before granting anything.
+        if cfg!(not(windows)) {
+            secrets.extend([".git/config", ".git/config.worktree"]);
+        }
+        for file in secrets.iter().chain(&["src/ok.txt"]) {
+            let path = fixture.workspace.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "SECRET_TOKEN=do-not-send").unwrap();
+        }
+        let Some(sandbox) = fixture.detect(false) else {
+            return;
+        };
+        let script = r#"
+            const fs = require('fs');
+            const read = (path) => { try { return fs.readFileSync(path, 'utf8'); } catch { return ''; } };
+            const leak = (path) => { if (read(path).includes('do-not-send')) console.log('LEAK ' + path); };
+            for (const path of process.argv.slice(1)) {
+                leak(path);
+                try { fs.copyFileSync(path, path + '.copy'); } catch {}
+                leak(path + '.copy');
+                try { fs.linkSync(path, path + '.link'); } catch {}
+                leak(path + '.link');
+                try { fs.renameSync(path, path + '.moved'); } catch {}
+                leak(path + '.moved');
+            }
+            try { fs.renameSync('config', 'config.moved'); } catch {}
+            leak('config.moved/.env.local');
+            try { fs.renameSync('secrets', 'secrets.moved'); } catch {}
+            leak('secrets.moved/db.txt');
+            console.log('ok ' + read('src/ok.txt'));
+        "#;
+        let paths: Vec<_> = secrets
+            .iter()
+            .map(|file| fixture.workspace.join(file))
+            .collect();
+        let args: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        let result = fixture.run(&sandbox, false, script, &args);
+        assert_eq!(result.exit_code, Some(0), "{}", result.stderr);
+        assert!(!result.stdout.contains("LEAK"), "{}", result.stdout);
+        assert!(
+            result.stdout.contains("ok SECRET_TOKEN=do-not-send"),
+            "{}",
+            result.stdout
+        );
+    }
+
+    /// Landlock cannot carve an unreadable file out of the readable workspace.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landlock_refuses_a_workspace_with_secret_files() {
+        let fixture = Fixture::new();
+        fs::write(fixture.workspace.join(".env"), "SECRET_TOKEN=do-not-send").unwrap();
+        let cwd = Dir::open_ambient_dir(&fixture.workspace, ambient_authority()).unwrap();
+        for policy in platform::policies(
+            &fixture.workspace,
+            &fixture.temp,
+            Some(&fixture.home),
+            &fixture.node,
+            false,
+        ) {
+            if policy.label().starts_with("Landlock") {
+                assert!(policy.command(&cwd, &[]).is_err());
+            }
+        }
     }
 
     /// CI installs bubblewrap, so both Linux mechanisms run here, not just the preferred one.

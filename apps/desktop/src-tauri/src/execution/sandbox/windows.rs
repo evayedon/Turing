@@ -21,8 +21,8 @@ use windows_sys::Win32::{
     },
     Security::{
         Authorization::{
-            GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo, EXPLICIT_ACCESS_W, GRANT_ACCESS,
-            SE_FILE_OBJECT, TRUSTEE_IS_SID,
+            GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo, DENY_ACCESS, EXPLICIT_ACCESS_W,
+            GRANT_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID,
         },
         CreateWellKnownSid, DeleteAce, EqualSid, FreeSid, GetAce,
         Isolation::{
@@ -35,10 +35,10 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION, DELETE,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_EXECUTE, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        READ_CONTROL, WRITE_DAC,
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, READ_CONTROL, WRITE_DAC,
     },
     System::{
         Pipes::CreatePipe,
@@ -77,10 +77,16 @@ const CACHE_WRITES: &[&str] = &[
     "AppData/Local/pip/Cache",
 ];
 
+/// Denied on secret files and directories: their contents, extended attributes and, for a
+/// directory, listing and traversal. Metadata stays readable so a tree walk does not fail.
+const SECRET_DENY: u32 = FILE_READ_DATA | FILE_READ_EA | FILE_EXECUTE;
+
 #[derive(Clone, Copy)]
 enum Ace {
     /// Inherited by every child of a directory.
     Allow(u32),
+    /// An explicit deny, inherited like `Allow`; it wins over the inherited workspace grant.
+    Deny(u32),
     /// Removes every explicit entry for the SID.
     Revoke,
 }
@@ -286,12 +292,14 @@ fn acl(file: &File, sid: PSID, ace: Ace) -> io::Result<()> {
             ))
         };
     }
-    let Ace::Allow(rights) = ace else {
-        return Err(invalid());
+    let (rights, mode) = match ace {
+        Ace::Allow(rights) => (rights, GRANT_ACCESS),
+        Ace::Deny(rights) => (rights, DENY_ACCESS),
+        Ace::Revoke => return Err(invalid()),
     };
     let mut entry = EXPLICIT_ACCESS_W {
         grfAccessPermissions: rights,
-        grfAccessMode: GRANT_ACCESS,
+        grfAccessMode: mode,
         grfInheritance: if file.metadata()?.is_dir() {
             SUB_CONTAINERS_AND_OBJECTS_INHERIT
         } else {
@@ -424,6 +432,11 @@ impl Policy {
             network,
         };
         policy.grant(&workspace, root, Ace::Allow(WRITE), record)?;
+        // Logged and revoked like a grant. The held handle (no delete sharing) also keeps each
+        // secret from being renamed while the sandbox lives; a hard link shares its ACL.
+        for path in super::secret_entries(&workspace)? {
+            policy.grant(&path, grant_handle(&path)?, Ace::Deny(SECRET_DENY), record)?;
+        }
         policy.grant(&temp, grant_handle(&temp)?, Ace::Allow(WRITE), record)?;
 
         for suffix in TOOLCHAINS {
@@ -1025,6 +1038,47 @@ mod tests {
         // The fixture program sits outside the profile, as Program Files does.
         assert!(!recorded.contains(&fixture.program));
         drop(policy);
+    }
+
+    #[test]
+    fn secret_entries_get_a_logged_deny_ace_that_revocation_removes() {
+        let fixture = Fixture::new();
+        let task = Uuid::new_v4();
+        for file in [".env", "secrets/db.txt", "src/ok.txt"] {
+            let path = fixture.workspace.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "SECRET_TOKEN=do-not-send").unwrap();
+        }
+        let mut recorded = Vec::new();
+        let mut policy = std::mem::ManuallyDrop::new(
+            fixture
+                .policy(task, &mut |path| {
+                    recorded.push(path.to_str().unwrap().to_owned());
+                    Ok(())
+                })
+                .unwrap(),
+        );
+        let sid = policy.sid.0;
+        for hidden in [".env", "secrets", "secrets/db.txt"] {
+            assert!(has_ace(&fixture.workspace.join(hidden), sid, 1), "{hidden}");
+        }
+        assert!(!has_ace(&fixture.workspace.join("src/ok.txt"), sid, 1));
+        for logged in [".env", "secrets"] {
+            let path = fixture.workspace.join(logged);
+            assert!(
+                recorded.contains(&path.to_str().unwrap().to_owned()),
+                "{logged}"
+            );
+        }
+        policy.grants.clear();
+        revoke(task, &recorded).unwrap();
+        for hidden in [".env", "secrets", "secrets/db.txt"] {
+            assert!(
+                !has_ace(&fixture.workspace.join(hidden), sid, 1),
+                "{hidden}"
+            );
+        }
+        unsafe { std::mem::ManuallyDrop::drop(&mut policy) };
     }
 
     #[test]
