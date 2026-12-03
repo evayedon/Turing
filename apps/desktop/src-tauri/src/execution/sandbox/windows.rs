@@ -1046,6 +1046,11 @@ mod tests {
             "config/.env.local",
             "secrets/db.txt",
             ".kube/config",
+            // Submodule and worktree configs are found even though `.git` itself is not a
+            // secret; this must fail on secrets before the Git check refuses the workspace.
+            ".git/modules/lib/config",
+            ".git/modules/lib/modules/inner/config",
+            ".git/worktrees/wt/config.worktree",
         ] {
             let fixture = Fixture::new();
             let path = fixture.workspace.join(entry);

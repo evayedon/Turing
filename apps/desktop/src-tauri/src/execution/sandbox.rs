@@ -148,6 +148,61 @@ fn secret_entry(parent: Option<&std::ffi::OsStr>, name: &std::ffi::OsStr, is_dir
         })
 }
 
+/// The Git config files of the repository metadata at `git_dir`, which can hold credentials:
+/// its own `config` and `config.worktree`, each linked worktree's (`worktrees/*`), and each
+/// submodule's (`modules/<name>`, where the name may contain `/` and a submodule nests its
+/// own `modules`). A directory with `HEAD` is a repository, whose refs and objects are not
+/// walked. Links are skipped; an unreadable directory fails the whole lookup.
+fn git_configs(git_dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let subdirectories = |directory: PathBuf| -> io::Result<Vec<PathBuf>> {
+        let entries = match std::fs::read_dir(&directory) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            entries => entries?,
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                found.push(entry.path());
+            }
+        }
+        Ok(found)
+    };
+    let exists = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    let mut found = Vec::new();
+    let mut configs = |directory: &Path| {
+        found.extend(
+            ["config", "config.worktree"]
+                .map(|name| directory.join(name))
+                .into_iter()
+                .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())),
+        );
+    };
+    // (directory, whether it is known to be repository metadata)
+    let mut pending = vec![(git_dir.to_path_buf(), true)];
+    while let Some((directory, repository)) = pending.pop() {
+        configs(&directory);
+        if repository || exists(&directory.join("HEAD")) {
+            for worktree in subdirectories(directory.join("worktrees"))? {
+                configs(&worktree);
+            }
+            pending.extend(
+                subdirectories(directory.join("modules"))?
+                    .into_iter()
+                    .map(|module| (module, false)),
+            );
+        } else {
+            // Part of a submodule name such as `vendor/` in `vendor/lib`.
+            pending.extend(
+                subdirectories(directory)?
+                    .into_iter()
+                    .map(|module| (module, false)),
+            );
+        }
+    }
+    Ok(found)
+}
+
 /// Why a repository's hook setup keeps the sandbox from protecting it. Each one routes the
 /// run to the per-run unsandboxed approval instead of running with a gap.
 #[cfg(any(test, target_os = "macos", target_os = "linux"))]
@@ -466,7 +521,7 @@ pub(crate) fn hook_entries(workspace: &Path) -> io::Result<(BTreeSet<PathBuf>, B
 /// Every real file and directory with a [`secret_entry`] name in the workspace, not descending
 /// into secret directories or dependency directories. Links are skipped (AppContainer refuses
 /// reparse points separately).
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn secret_entries(workspace: &Path) -> io::Result<Vec<PathBuf>> {
     let (mut found, mut directories) = (Vec::new(), vec![workspace.to_path_buf()]);
     while let Some(directory) = directories.pop() {
@@ -476,6 +531,9 @@ fn secret_entries(workspace: &Path) -> io::Result<Vec<PathBuf>> {
             if kind.is_symlink() {
                 continue;
             }
+            if kind.is_dir() && entry.file_name().eq_ignore_ascii_case(".git") {
+                found.extend(git_configs(&entry.path())?);
+            }
             if secret_entry(directory.file_name(), &entry.file_name(), kind.is_dir()) {
                 found.push(entry.path());
             } else if kind.is_dir() && !in_dependency(workspace, &entry.path()) {
@@ -483,6 +541,9 @@ fn secret_entries(workspace: &Path) -> io::Result<Vec<PathBuf>> {
             }
         }
     }
+    // `.git/config` is both a secret name and one of `git_configs`.
+    found.sort();
+    found.dedup();
     Ok(found)
 }
 
@@ -565,14 +626,7 @@ fn scan(workspace: &Path, temp: &Path) -> io::Result<Scan> {
                     result.absent_configs.extend(absent);
                     result.hooks.extend(protect);
                     // `.git` is not walked, so its config files are looked up by name.
-                    result.secrets.extend(
-                        ["config", "config.worktree"]
-                            .map(|name| git_dir.join(name))
-                            .into_iter()
-                            .filter(|path| {
-                                std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
-                            }),
-                    );
+                    result.secrets.extend(git_configs(&git_dir)?);
                 }
                 result.protected.push(entry.path());
             } else if kind.is_dir() {
@@ -965,6 +1019,17 @@ mod tests {
             ".git/config",
             ".git/config.worktree",
             "sub/.git/config",
+            ".git/modules/lib/HEAD",
+            ".git/modules/lib/config",
+            ".git/modules/lib/refs/heads/config",
+            ".git/modules/lib/modules/inner/HEAD",
+            ".git/modules/lib/modules/inner/config",
+            ".git/modules/vendor/x/HEAD",
+            ".git/modules/vendor/x/config.worktree",
+            ".git/worktrees/wt/config",
+            ".git/worktrees/wt/config.worktree",
+            ".git/worktrees/wt/HEAD",
+            "sub/.git/worktrees/w2/config.worktree",
             ".kube/config",
             "src/ok.txt",
             "password_reset/views.py",
@@ -986,14 +1051,53 @@ mod tests {
             ".env",
             ".git/config",
             ".git/config.worktree",
+            ".git/modules/lib/config",
+            ".git/modules/lib/modules/inner/config",
+            ".git/modules/vendor/x/config.worktree",
+            ".git/worktrees/wt/config",
+            ".git/worktrees/wt/config.worktree",
             ".kube/config",
             "config/.env.local",
             "secrets",
             "sub/.git/config",
+            "sub/.git/worktrees/w2/config.worktree",
         ]
         .map(|path| workspace.join(path))
         .into();
         assert_eq!(secrets, expected);
+    }
+
+    /// Windows' secret walk descends `.git`, where a submodule or worktree config's parent
+    /// name says nothing; it must still find them, once each.
+    #[test]
+    fn secret_entries_find_submodule_and_worktree_git_configs() {
+        let root = isolated_tempdir();
+        for file in [
+            ".git/config",
+            ".git/HEAD",
+            ".git/modules/lib/HEAD",
+            ".git/modules/lib/config",
+            ".git/modules/lib/refs/heads/config",
+            ".git/modules/vendor/x/HEAD",
+            ".git/modules/vendor/x/config",
+            ".git/worktrees/wt/config.worktree",
+            "src/ok.txt",
+        ] {
+            let path = root.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "x").unwrap();
+        }
+        let mut found = secret_entries(root.path()).unwrap();
+        found.sort();
+        let expected: Vec<_> = [
+            ".git/config",
+            ".git/modules/lib/config",
+            ".git/modules/vendor/x/config",
+            ".git/worktrees/wt/config.worktree",
+        ]
+        .map(|path| root.path().join(path))
+        .into();
+        assert_eq!(found, expected);
     }
 
     #[test]
@@ -1965,7 +2069,14 @@ mod conformance {
         ];
         // Windows refuses Git workspaces before granting anything.
         if cfg!(not(windows)) {
-            secrets.extend([".git/config", ".git/config.worktree"]);
+            secrets.extend([
+                ".git/config",
+                ".git/config.worktree",
+                ".git/modules/lib/config",
+                ".git/modules/lib/modules/inner/config",
+                ".git/worktrees/wt/config",
+                ".git/worktrees/wt/config.worktree",
+            ]);
         }
         for file in secrets.iter().chain(&["src/ok.txt"]) {
             let path = fixture.workspace.join(file);
