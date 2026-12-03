@@ -1,5 +1,5 @@
 import { AgentReview, RollbackIssues } from "./AgentReview";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { AgentEvent, AgentRequest } from "@turing/contracts";
 import { budgetUsage } from "../ask/AskPreferences";
 import { loadCloudBudget } from "../ask/ask-history";
@@ -13,15 +13,21 @@ export function AgentPanel({
   dirtyPaths,
   openFile,
   activeChanged,
+  refreshFile,
 }: {
   workspaceId: string;
   dirtyPaths: string[];
   openFile?: (path: string) => void;
+  refreshFile?: (path: string, content: string) => void;
   activeChanged: (busy: boolean) => void;
 }) {
-  const agent = useAgentTask(workspaceId, dirtyPaths);
+  const agent = useAgentTask(workspaceId, dirtyPaths, refreshFile);
   const { state } = agent;
   const [task, setTask] = useState("");
+  const [submitted, setSubmitted] = useState("");
+  const [history, setHistory] = useState<{ prompt: string; status: string }[]>(
+    [],
+  );
   const [model, setModel] = useState<AgentRequest["modelId"]>(
     "openrouter-qwen3-coder",
   );
@@ -34,7 +40,9 @@ export function AgentPanel({
   const finished = state.entries.find((event) => event.kind === "finished");
   const status = finished
     ? finished.outcome === "keep"
-      ? "Changes kept"
+      ? state.review?.files.length === 0
+        ? "Finished without file changes"
+        : "Changes kept"
       : finished.report?.complete === false
         ? "Rollback incomplete"
         : "Changes rolled back"
@@ -56,10 +64,23 @@ export function AgentPanel({
           }[state.phase];
   const field = useId();
   const select = useId();
+  const activity = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const panel = activity.current;
+    if (panel) panel.scrollTop = panel.scrollHeight;
+  }, [submitted, state.phase]);
 
   function start() {
+    const prompt = task.trim();
+    if (!agent.start(prompt, model)) return;
     activeChanged(true);
-    agent.start(task.trim(), model);
+    if (submitted)
+      setHistory((previous) =>
+        [...previous, { prompt: submitted, status }].slice(-10),
+      );
+    setSubmitted(prompt);
+    setTask("");
     setConfirmation(undefined);
   }
   // Keep the mode locked until the task no longer has a live decision.
@@ -69,12 +90,19 @@ export function AgentPanel({
 
   return (
     <section className="agent-panel" aria-label="Supervised agent">
-      <div className="agent-activity">
+      <div className="agent-activity" ref={activity}>
+        {history.map((entry, index) => (
+          <div className="agent-turn" key={index}>
+            <p className="agent-prompt">{entry.prompt}</p>
+            <p className="agent-status">{entry.status}</p>
+          </div>
+        ))}
+        {submitted && <p className="agent-prompt">{submitted}</p>}
         <p role="status" className="agent-status">
           {status}
         </p>
         {agent.actionError && <p role="alert">{agent.actionError}</p>}
-        <Timeline events={state.entries} openFile={openFile} />
+
         {state.phase === "review" && state.review && state.taskId && (
           <AgentReview
             taskId={state.taskId}
@@ -90,6 +118,12 @@ export function AgentPanel({
             submitting={agent.submitting || agent.stopping}
             submit={agent.submitPlan}
           />
+        )}
+        {state.entries.length > 0 && (
+          <details className="agent-activity-log">
+            <summary>Activity details</summary>
+            <Timeline events={state.entries} openFile={openFile} />
+          </details>
         )}
       </div>
       <form
@@ -121,6 +155,9 @@ export function AgentPanel({
         <label htmlFor={field}>Describe a feature</label>
         <textarea
           id={field}
+          placeholder={
+            submitted ? "Describe the next task" : "Describe what to change"
+          }
           rows={3}
           maxLength={4000}
           value={task}
@@ -174,6 +211,14 @@ export function AgentPanel({
   );
 }
 
+function verificationArgs(value: string) {
+  const command = value.trim();
+  if (!command) return null;
+  const test = /^(npm|pnpm|yarn|bun) +test$/.exec(command);
+  if (test) return [test[1], "test"];
+  return value.replace(/\r\n/g, "\n").split("\n");
+}
+
 function PlanCard({
   plan,
   submitting,
@@ -183,8 +228,10 @@ function PlanCard({
   submitting: boolean;
   submit: ReturnType<typeof useAgentTask>["submitPlan"];
 }) {
-  const [verification, setVerification] = useState(
-    plan.verification?.join("\n") ?? "",
+  const [verification, setVerification] = useState(() =>
+    plan.verification?.length === 1
+      ? (verificationArgs(plan.verification[0])?.join("\n") ?? "")
+      : (plan.verification?.join("\n") ?? ""),
   );
   const [network, setNetwork] = useState(false);
   const field = useId();
@@ -194,9 +241,7 @@ function PlanCard({
       onSubmit={(event) => {
         event.preventDefault();
         void submit({
-          verification: verification.trim()
-            ? verification.replace(/\r\n/g, "\n").split("\n")
-            : null,
+          verification: verificationArgs(verification),
           allowNetwork: network,
         });
       }}

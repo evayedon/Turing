@@ -103,6 +103,30 @@ it("changes assistant mode with the keyboard and remembers it for the workspace"
   );
 });
 
+it("moves a submitted prompt out of the composer and keeps it visible for the next task", async () => {
+  vi.mocked(startAgent).mockResolvedValueOnce(undefined);
+  render(<AskPanel {...props} />);
+  const user = await start();
+  const composer = screen.getByRole("textbox", { name: "Describe a feature" });
+  expect(composer).toHaveProperty("value", "");
+  await user.type(composer, "Add another test");
+  await user.click(screen.getByRole("button", { name: "Start agent" }));
+  expect(screen.getByText("Fix the sum")).toBeTruthy();
+  expect(screen.getByText("Add another test")).toBeTruthy();
+  expect(composer).toHaveProperty("value", "");
+});
+
+it("repairs a model's single-entry npm test command before approval", async () => {
+  render(<AskPanel {...props} />);
+  const user = await start();
+  emit({ ...plan, verification: ["npm test"] });
+  await user.click(screen.getByRole("button", { name: "Review and approve…" }));
+  expect(submitAgentPlan).toHaveBeenCalledWith(expect.any(String), {
+    verification: ["npm", "test"],
+    allowNetwork: false,
+  });
+});
+
 it("submits adjusted argv and network to the native plan dialog and updates dirty paths", async () => {
   const ui = render(<AskPanel {...props} dirtyPaths={["src/a.js"]} />);
   const user = await start();

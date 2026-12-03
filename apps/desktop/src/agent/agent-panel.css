@@ -1,14 +1,29 @@
 .assistant-modes {
   display: flex;
-  gap: var(--nebula-s3);
+  gap: var(--nebula-s1);
   padding: var(--nebula-s2) var(--nebula-s3);
   border-bottom: 1px solid var(--nebula-border);
 }
 .assistant-modes label {
-  display: inline-flex;
+  position: relative;
+  display: flex;
   align-items: center;
-  gap: var(--nebula-s1);
+  padding: var(--nebula-s1) var(--nebula-s3);
+  border: 1px solid transparent;
+  border-radius: var(--nebula-radius);
+  color: var(--nebula-muted);
   cursor: pointer;
+}
+.assistant-modes label:has(input:checked) {
+  background: var(--nebula-active);
+  border-color: var(--nebula-border);
+  color: var(--nebula-text);
+}
+.assistant-modes label:has(input:focus-visible) {
+  outline: var(--nebula-focus);
+}
+.assistant-modes label:has(input:disabled) {
+  cursor: default;
 }
 .assistant-view {
   min-height: 0;
@@ -22,8 +37,7 @@
   min-height: 0;
   font-size: var(--nebula-sm);
 }
-.agent-panel :where(button, select, input, textarea, summary):focus-visible,
-.assistant-modes input:focus-visible {
+.agent-panel :where(button, select, input, textarea, summary):focus-visible {
   outline: var(--nebula-focus);
   outline-offset: 2px;
 }
@@ -134,4 +148,21 @@
   background: var(--nebula-panel);
   border: 1px solid var(--nebula-border);
   border-radius: var(--nebula-overlay-radius);
+}
+
+.agent-prompt {
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 0 var(--nebula-s2) auto;
+  padding: var(--nebula-s2) var(--nebula-s3);
+  border-radius: var(--nebula-overlay-radius);
+  background: var(--nebula-active);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.agent-turn {
+  margin-bottom: var(--nebula-s3);
+}
+.agent-activity-log {
+  margin-top: var(--nebula-s3);
 }

@@ -90,6 +90,37 @@ describe("editor watcher reconciliation", () => {
     expect(result.current.active).toBe(flagged);
   });
 
+  it("refreshes a clean tab from an agent edit only when disk matches the edit", async () => {
+    const { result } = await openAll();
+    disk.set("src/a.ts", "agent-version");
+    await act(async () =>
+      result.current.applyDiskChanges("workspace", {
+        paths: ["src/a.ts"],
+        rescan: false,
+      }),
+    );
+    const tab = () => result.current.tabs.find(({ name }) => name === "a.ts");
+    await act(async () =>
+      result.current.refreshAgentFile(
+        "workspace",
+        "src/a.ts",
+        "different content",
+      ),
+    );
+    expect(tab()?.changedOnDisk).toBe(true);
+    await act(async () =>
+      result.current.refreshAgentFile(
+        "workspace",
+        "src/a.ts",
+        "contents of src/a.ts",
+      ),
+    );
+    expect(tab()).toMatchObject({
+      changedOnDisk: false,
+      source: { version: "agent-version" },
+    });
+  });
+
   it("checks only touched tabs and flags external edits and removals", async () => {
     const { result, flags } = await openAll();
     ipc.mockClear();

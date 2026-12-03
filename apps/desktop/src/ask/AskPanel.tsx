@@ -84,6 +84,7 @@ type AskPanelProps = {
   /** Focuses the composer whenever it changes. */
   focusRequest?: number;
   dirtyPaths?: string[];
+  refreshAgentFile?: (path: string, content: string) => void;
   openFile?: (relativePath: string) => void;
 };
 
@@ -95,9 +96,11 @@ export function AskPanel(props: AskPanelProps) {
       loadProjectAsk(props.workspacePath).preferences.assistantMode ?? "ask",
   );
   const [agentBusy, setAgentBusy] = useState(false);
+  const [visitedAgent, setVisitedAgent] = useState(mode === "agent");
   const group = useId();
   function choose(next: "ask" | "agent") {
     setMode(next);
+    if (next === "agent") setVisitedAgent(true);
     if (props.workspacePath) {
       try {
         updateProjectAsk(props.workspacePath, (current) => ({
@@ -116,8 +119,9 @@ export function AskPanel(props: AskPanelProps) {
         role="radiogroup"
         aria-label="Assistant mode"
       >
-        <label>
+        <label title="Ask questions about the workspace">
           <input
+            className="visually-hidden"
             type="radio"
             name={group}
             checked={mode === "ask"}
@@ -126,8 +130,9 @@ export function AskPanel(props: AskPanelProps) {
           />{" "}
           Ask
         </label>
-        <label>
+        <label title="Make and review workspace changes">
           <input
+            className="visually-hidden"
             type="radio"
             name={group}
             checked={mode === "agent"}
@@ -142,13 +147,14 @@ export function AskPanel(props: AskPanelProps) {
           visible={props.visible !== false && mode === "ask"}
         />
       </div>
-      {mode === "agent" && (
-        <div className="assistant-view">
+      {visitedAgent && (
+        <div className="assistant-view" hidden={mode !== "agent"}>
           <AgentPanel
             workspaceId={props.workspaceId}
             dirtyPaths={props.dirtyPaths ?? EMPTY_DIRTY_PATHS}
             openFile={props.openFile}
             activeChanged={setAgentBusy}
+            refreshFile={props.refreshAgentFile}
           />
         </div>
       )}

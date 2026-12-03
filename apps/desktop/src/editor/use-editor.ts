@@ -205,6 +205,7 @@ export function useEditor(
   const currentWorkspace = useRef(workspaceId);
   const revisions = useRef(0);
   const diskChecks = useRef(new Map<string, symbol>());
+  const agentRefreshes = useRef(new Map<string, symbol>());
   const inflight = useRef<Promise<unknown> | null>(null);
   // Groups are views of the documents in `tabs`. Like tabs, every change
   // goes through `commitGroups` so resumed work reads the latest layout.
@@ -1100,6 +1101,48 @@ export function useEditor(
     if (active && !pending.current) await checkDisk(active, true);
   });
 
+  async function refreshAgentFile(id: string, path: string, expected: string) {
+    if (currentWorkspace.current !== id || pending.current) return;
+    const tab = latest.current.find(
+      ({ source }) =>
+        source.kind === "workspace" &&
+        source.workspaceId === id &&
+        source.relativePath === path,
+    );
+    if (!tab || tab.source.kind !== "workspace" || isDirty(tab)) return;
+    const source = tab.source;
+    const refresh = Symbol();
+    agentRefreshes.current.set(tab.key, refresh);
+    try {
+      const file = await readFile(source);
+      const current = find(tab.key);
+      if (
+        agentRefreshes.current.get(tab.key) !== refresh ||
+        currentWorkspace.current !== id ||
+        pending.current ||
+        !current ||
+        current.revision !== tab.revision ||
+        current.editRevision !== tab.editRevision ||
+        isDirty(current) ||
+        file.content !== expected ||
+        (file.version === source.version && !current.changedOnDisk)
+      )
+        return;
+      update(current, {
+        content: file.content,
+        draft: file.content,
+        source: { ...source, version: file.version },
+        changedOnDisk: false,
+        saveError: undefined,
+      });
+    } catch {
+      // The workspace watcher handles removed or unreadable files.
+    } finally {
+      if (agentRefreshes.current.get(tab.key) === refresh)
+        agentRefreshes.current.delete(tab.key);
+    }
+  }
+
   async function applyDiskChanges(id: string, changes: WorkspaceChanges) {
     if (currentWorkspace.current !== id) return;
     await Promise.all(
@@ -1164,6 +1207,7 @@ export function useEditor(
     reload,
     changeWorkspace,
     applyDiskChanges,
+    refreshAgentFile,
     compareDisk,
     keepDraft,
     snapshotWorkspaceDocuments,

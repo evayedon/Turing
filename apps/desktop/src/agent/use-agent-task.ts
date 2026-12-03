@@ -68,7 +68,11 @@ export function agentReducer(
   }
 }
 
-export function useAgentTask(workspaceId: string, dirtyPaths: string[]) {
+export function useAgentTask(
+  workspaceId: string,
+  dirtyPaths: string[],
+  refreshFile?: (path: string, content: string) => void,
+) {
   const [state, setState] = useState(idleAgentTask);
   const [stopping, setStopping] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -96,13 +100,14 @@ export function useAgentTask(workspaceId: string, dirtyPaths: string[]) {
   );
 
   function start(task: string, modelId: AgentRequest["modelId"]) {
-    if (active.current) return;
+    if (active.current) return false;
     const taskId = crypto.randomUUID();
     active.current = taskId;
     setStopping(false);
     setSubmitting(false);
     setActionError(undefined);
     setState({ ...idleAgentTask, taskId, phase: "planning" });
+    const original = new Map<string, string | null>();
     const local = loadLocalServer();
     void startAgent(
       taskId,
@@ -115,6 +120,20 @@ export function useAgentTask(workspaceId: string, dirtyPaths: string[]) {
       },
       (event) => {
         if (active.current !== taskId) return;
+        if (event.kind === "edit") {
+          if (!original.has(event.relativePath))
+            original.set(event.relativePath, event.before);
+          if (event.after !== null)
+            refreshFile?.(event.relativePath, event.after);
+        }
+        if (event.kind === "finished" && event.outcome === "rollBack") {
+          for (const file of event.report?.files ?? []) {
+            const content = original.get(file.relativePath);
+            if (file.outcome === "restored" && typeof content === "string") {
+              refreshFile?.(file.relativePath, content);
+            }
+          }
+        }
         if (event.kind === "planning")
           void reportDirtyFiles(taskId, dirty.current).catch(() => {});
         if (event.kind === "executing" || event.kind === "review") {
@@ -155,6 +174,7 @@ export function useAgentTask(workspaceId: string, dirtyPaths: string[]) {
             : { ...state, phase: "finished" },
         );
       });
+    return true;
   }
 
   async function submitPlan(adjustments: AgentPlanAdjustments) {

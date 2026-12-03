@@ -1038,6 +1038,14 @@ export function Workbench() {
               clearAttachment={() => setAskAttachment(undefined)}
               focusRequest={askFocus}
               dirtyPaths={agentDirtyPaths}
+              refreshAgentFile={(path, content) => {
+                if (explorer.workspace)
+                  void editor.refreshAgentFile(
+                    explorer.workspace.id,
+                    path,
+                    content,
+                  );
+              }}
               openFile={(path) => {
                 void editor.open(path);
               }}
