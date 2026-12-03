@@ -1030,10 +1030,17 @@ impl Sandbox {
             return None;
         }
         let mut command = policy.command(cwd, args).ok()?;
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        baseline_env(&mut command, &path, temp);
         if policy.server {
-            command.envs(server_cache_env(workspace));
+            let profile = ServerProfile {
+                data: workspace,
+                temp,
+                workspace: None,
+            };
+            super::session::server_env(&mut command, &profile, &[], |key| std::env::var_os(key))
+                .ok()?;
+        } else {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            baseline_env(&mut command, &path, temp);
         }
         let status = process::supervise(
             &mut command,

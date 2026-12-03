@@ -366,6 +366,16 @@ enum Outcome {
 
 /// The environment allowlist shared by Run & Build and agent commands.
 pub(crate) fn baseline_env(command: &mut Command, path: &OsStr, temp: &Path) {
+    baseline_env_with(command, path, temp, |key| std::env::var_os(key));
+}
+
+/// [`baseline_env`] over an injected variable lookup, so tests need not change the process env.
+pub(crate) fn baseline_env_with(
+    command: &mut Command,
+    path: &OsStr,
+    temp: &Path,
+    lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) {
     command.env_clear();
     // Keep platform and installed toolchain discovery available without
     // passing application credentials or tool-specific startup options.
@@ -404,7 +414,7 @@ pub(crate) fn baseline_env(command: &mut Command, path: &OsStr, temp: &Path) {
         "WindowsSdkDir",
         "WindowsSDKVersion",
     ] {
-        if let Some(value) = std::env::var_os(key) {
+        if let Some(value) = lookup(key) {
             command.env(key, value);
         }
     }
