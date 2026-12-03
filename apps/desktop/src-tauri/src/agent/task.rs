@@ -1066,15 +1066,32 @@ fn unified_diff(before: &str, after: &str) -> String {
 }
 
 /// Replaces the rest of the line after `NAME=` or `NAME:` with `[redacted]` when the name
-/// mentions a token, secret, key, password or credential, in any case.
+/// mentions a token, secret, key, password or credential, in any case. When that value is
+/// empty, the immediately following line (a YAML or wrapped value) is redacted after its
+/// indentation instead.
 fn redact_output(text: &str) -> String {
+    const KEY: &str = r#"(?i)(\b[A-Z0-9_]*(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*["']?[ \t]*[=:][ \t]*)"#;
     static CREDENTIAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r#"(?i)(\b[A-Z0-9_]*(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*["']?[ \t]*[=:][ \t]*)\S[^\r\n]*"#,
-        )
-        .expect("built-in credential pattern")
+        regex::Regex::new(&format!(r"{KEY}\S[^\r\n]*")).expect("built-in credential pattern")
     });
-    CREDENTIAL.replace_all(text, "${1}[redacted]").into_owned()
+    static EMPTY: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(&format!("{KEY}$")).expect("built-in credential pattern")
+    });
+    let mut redacted = String::with_capacity(text.len());
+    let mut value_follows = false;
+    for line in text.split_inclusive('\n') {
+        let (body, end) = line.split_at(line.trim_end_matches(['\r', '\n']).len());
+        let value = body.trim_start();
+        if value_follows && !value.is_empty() {
+            redacted.push_str(&body[..body.len() - value.len()]);
+            redacted.push_str("[redacted]");
+        } else {
+            redacted.push_str(&CREDENTIAL.replace_all(body, "${1}[redacted]"));
+        }
+        redacted.push_str(end);
+        value_follows = EMPTY.is_match(body);
+    }
+    redacted
 }
 
 fn tail(text: &str, bytes: usize) -> &str {

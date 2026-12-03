@@ -1131,6 +1131,30 @@ fn redaction_replaces_values_of_credential_like_keys() {
 }
 
 #[test]
+fn redaction_covers_a_value_on_the_line_after_an_empty_one() {
+    for (text, expected) in [
+        ("TOKEN=\nhunter2\nnext", "TOKEN=\n[redacted]\nnext"),
+        ("token:\n  hunter2 x\n", "token:\n  [redacted]\n"),
+        (
+            "db:\n  password: \r\n    hunter2\r\nok",
+            "db:\n  password: \r\n    [redacted]\r\nok",
+        ),
+        ("\"api_key\":\n\"x\"", "\"api_key\":\n[redacted]"),
+        // Only the immediately following line: a blank line ends it.
+        ("TOKEN=\n\nhunter2", "TOKEN=\n\nhunter2"),
+        ("TOKEN=\nhunter2\nthird", "TOKEN=\n[redacted]\nthird"),
+        ("TOKEN=\nKEY=\nhunter2", "TOKEN=\n[redacted]\n[redacted]"),
+        // A value on the same line keeps the next line.
+        ("TOKEN=x\nnext", "TOKEN=[redacted]\nnext"),
+        ("plain:\nnext", "plain:\nnext"),
+        // An empty key on the last line has nothing to cover.
+        ("TOKEN=", "TOKEN="),
+    ] {
+        assert_eq!(redact_output(text), expected, "{text:?}");
+    }
+}
+
+#[test]
 fn local_model_that_never_calls_tools_fails_clearly() {
     let fixture = Fixture::new(&[("a.txt", "a\n")]);
     let stub = Stub::default();
