@@ -46,6 +46,11 @@ const NETWORK: &str = r#"
 (allow network-outbound network-inbound (remote ip))
 (allow network-bind (local ip))
 (allow mach-lookup (global-name "com.apple.mDNSResponder"))
+"#;
+
+/// Download caches, writable for test runs with network on; never for MCP servers, whose
+/// writes there could later run unsandboxed in the developer's own builds.
+const CACHE_WRITES: &str = r#"
 (allow file-write*
     (subpath (string-append (param "HOME") "/.cargo/registry"))
     (subpath (string-append (param "HOME") "/.cargo/git"))
@@ -85,6 +90,19 @@ pub(super) fn policies(
     Policy::new(workspace, temp, home, program, network).into_iter()
 }
 
+/// An MCP server's policy: `data` as the writable root, network on, shared caches read-only.
+pub(super) fn server_policies(
+    data: &Path,
+    temp: &Path,
+    home: Option<&Path>,
+    program: &Path,
+) -> impl Iterator<Item = Policy> {
+    policies(data, temp, home, program, true).map(|mut policy| {
+        policy.server = true;
+        policy
+    })
+}
+
 pub(super) struct Policy {
     workspace: PathBuf,
     temp: PathBuf,
@@ -95,6 +113,8 @@ pub(super) struct Policy {
     invocation: PathBuf,
     install: Vec<PathBuf>,
     network: bool,
+    /// Set for an MCP server, which never writes the shared caches.
+    pub(super) server: bool,
 }
 
 impl Policy {
@@ -126,6 +146,7 @@ impl Policy {
             program: program.canonicalize().ok()?,
             invocation: program.to_path_buf(),
             network,
+            server: false,
         })
     }
 
@@ -158,6 +179,9 @@ impl Policy {
         let mut profile = PROFILE.to_owned();
         if self.network {
             profile.push_str(NETWORK);
+            if !self.server {
+                profile.push_str(CACHE_WRITES);
+            }
         }
         // Paths reach the profile only as parameters, never as profile text.
         let mut parameters = vec![

@@ -120,6 +120,21 @@ pub(super) fn policies<'a>(
     .filter_map(move |kind| Policy::new(kind, workspace, temp, home, program, network))
 }
 
+/// An MCP server's policy: `data` as the writable root, network on, and the download caches
+/// read-only (a server's writes there could later run unsandboxed in the developer's builds).
+pub(super) fn server_policies<'a>(
+    data: &'a Path,
+    temp: &'a Path,
+    home: Option<&'a Path>,
+    program: &'a Path,
+) -> impl Iterator<Item = Policy> + 'a {
+    policies(data, temp, home, program, true).map(|mut policy| {
+        policy.writes.clear();
+        policy.server = true;
+        policy
+    })
+}
+
 fn identity(path: &Path) -> io::Result<(u64, u64)> {
     let metadata = fs::metadata(path)?;
     if !metadata.is_dir() {
@@ -143,6 +158,8 @@ pub(super) struct Policy {
     /// Existing download caches, writable because the network is on.
     writes: Vec<PathBuf>,
     network: bool,
+    /// Set for an MCP server, which never writes the shared caches.
+    pub(super) server: bool,
 }
 
 impl Policy {
@@ -198,6 +215,7 @@ impl Policy {
             reads,
             writes,
             network,
+            server: false,
         })
     }
 

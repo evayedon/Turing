@@ -121,6 +121,7 @@ impl ServerProcess {
         let path = std::env::join_paths(toolchain::directories(inherited.as_deref()))
             .map_err(|_| ExecutionError::ProcessUnavailable)?;
         baseline_env(&mut command, &path, profile.temp);
+        command.envs(sandbox::server_cache_env(profile.data));
         command.envs(env.iter().map(|(name, value)| (name, value)));
         process::prepare(&mut command, cwd, cwd_path);
         command
@@ -461,6 +462,11 @@ mod tests {
             .get_envs()
             .map(|(key, _)| key.to_str().unwrap().to_owned())
             .chain(["MCP_KEY".to_owned()])
+            .chain(
+                sandbox::server_cache_env(&fixture.data)
+                    .into_iter()
+                    .map(|(name, _)| name.to_owned()),
+            )
             .collect();
         for key in seen.keys() {
             assert!(allowed.contains(key), "unexpected variable {key}");

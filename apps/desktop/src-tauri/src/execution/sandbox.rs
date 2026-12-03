@@ -90,6 +90,32 @@ pub(crate) struct ServerProfile<'a> {
 #[cfg(windows)]
 const WINDOWS_SERVER_PENDING: &str = "The Windows server sandbox is not available yet";
 
+/// Why a server whose sandbox works here still has no confirmed sandboxed start: it rejected
+/// `--version`, and its own command did not exit cleanly with input closed. Distinct from the
+/// sandbox being unavailable, so the start approval can say so truthfully.
+#[cfg_attr(windows, allow(dead_code))] // Task 4 decides the Windows probe.
+pub(crate) const SERVER_UNCONFIRMED: &str = "Turing could not confirm this server runs in the sandbox: it rejected --version and its server command did not exit cleanly with input closed";
+
+/// Private download caches inside a server's data directory, since the shared ones are
+/// read-only to it. `CARGO_HOME` and `RUSTUP_HOME` stay put: they hold read-only toolchains.
+pub(crate) fn server_cache_env(data: &Path) -> Vec<(&'static str, PathBuf)> {
+    let cache = data.join("cache");
+    let mut env: Vec<_> = [
+        ("npm_config_cache", "npm"),
+        ("npm_config_store_dir", "pnpm-store"),
+        ("PNPM_HOME", "pnpm"),
+        ("PIP_CACHE_DIR", "pip"),
+        ("UV_CACHE_DIR", "uv"),
+        ("GOMODCACHE", "go-mod"),
+        ("GOCACHE", "go-build"),
+    ]
+    .into_iter()
+    .map(|(name, dir)| (name, cache.join(dir)))
+    .collect();
+    env.push(("XDG_CACHE_HOME", cache));
+    env
+}
+
 /// The one decision on whether a server `program` runs sandboxed. The v0.3 `--version`
 /// self-check runs first; a program that rejects `--version` passes if it runs `args` (its
 /// own server command) to a clean exit with stdin closed.
@@ -102,24 +128,33 @@ pub(crate) fn detect_for_server(
 ) -> Availability {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let Ok(cwd) =
-            cap_std::fs::Dir::open_ambient_dir(profile.data, cap_std::ambient_authority())
-        else {
+        let _ = (grants.task_id, grants.record);
+        let (data, temp) = (profile.data, profile.temp);
+        if let Some(reason) = data
+            .canonicalize()
+            .ok()
+            .and_then(|root| repository_outside(&root))
+            .or_else(|| layout_refusal(data, temp))
+        {
+            return Availability::Unavailable(reason);
+        }
+        let Ok(cwd) = cap_std::fs::Dir::open_ambient_dir(data, cap_std::ambient_authority()) else {
             return Availability::Unavailable(platform::UNAVAILABLE);
         };
-        let (data, temp) = (profile.data, profile.temp);
-        match Sandbox::detect(&cwd, data, temp, home, program, true, grants) {
-            Availability::Unavailable(platform::UNAVAILABLE) => {
-                platform::policies(data, temp, home, program, true)
-                    .find_map(|policy| {
-                        Sandbox::self_check(policy, &cwd, data, temp, program, true, args)
-                    })
-                    .map_or(
-                        Availability::Unavailable(platform::UNAVAILABLE),
-                        Availability::Available,
-                    )
-            }
-            other => other,
+        let check = |args: &[String]| {
+            platform::server_policies(data, temp, home, program).find_map(|policy| {
+                Sandbox::self_check(policy, &cwd, data, temp, program, true, args)
+            })
+        };
+        if platform::server_policies(data, temp, home, program)
+            .next()
+            .is_none()
+        {
+            return Availability::Unavailable(platform::UNAVAILABLE);
+        }
+        match check(&["--version".to_owned()]).or_else(|| check(args)) {
+            Some(sandbox) => Availability::Available(sandbox),
+            None => Availability::Unavailable(SERVER_UNCONFIRMED),
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -997,6 +1032,9 @@ impl Sandbox {
         let mut command = policy.command(cwd, args).ok()?;
         let path = std::env::var_os("PATH").unwrap_or_default();
         baseline_env(&mut command, &path, temp);
+        if policy.server {
+            command.envs(server_cache_env(workspace));
+        }
         let status = process::supervise(
             &mut command,
             cwd,
@@ -1019,7 +1057,13 @@ impl Sandbox {
         args: &[String],
     ) -> Result<Command, ExecutionError> {
         #[cfg(not(windows))]
-        return self.command(cwd, profile.data, profile.temp, program, true, args);
+        {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if !self.policy.server {
+                return Err(ExecutionError::ProcessUnavailable);
+            }
+            self.command(cwd, profile.data, profile.temp, program, true, args)
+        }
         // shortcut: Task 4 adds the Windows server container.
         #[cfg(windows)]
         {
@@ -2079,6 +2123,124 @@ mod conformance {
         let result = fixture.run(&online, true, WRITE, &[&entry]);
         assert_eq!(result.exit_code, Some(0), "{}", result.stderr);
         assert!(entry.is_file());
+    }
+
+    /// A server that rejects `--version`, then tries to write the shared npm cache (`$1`) and
+    /// its private one, and exits with `$2`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn server_script(fixture: &Fixture) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let shared = fixture.home.join(".npm/_cacache");
+        fs::create_dir_all(&shared).unwrap();
+        let script = fixture.home.join("server.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\n[ \"$1\" = --version ] && exit 3\n\
+             touch \"$1/planted\" 2>/dev/null\n\
+             mkdir -p \"$npm_config_cache\" && touch \"$npm_config_cache/private\"\n\
+             exit \"$2\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        (script, shared)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn detect_server(fixture: &Fixture, script: &Path, args: &[String]) -> Availability {
+        detect_for_server(
+            &ServerProfile {
+                data: &fixture.workspace,
+                temp: &fixture.temp,
+                workspace: None,
+            },
+            Some(&fixture.home),
+            script,
+            args,
+            TaskGrants {
+                task_id: Uuid::new_v4(),
+                record: &mut |_| Ok(()),
+            },
+        )
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn servers_and_their_probe_write_private_caches_never_shared_ones() {
+        use std::sync::atomic::AtomicBool;
+
+        let fixture = Fixture::new();
+        let (script, shared) = server_script(&fixture);
+        let args = [shared.to_str().unwrap().to_owned(), "0".to_owned()];
+        let private = fixture.workspace.join("cache/npm/private");
+        // `--version` fails, so detection runs the server command itself: the probe.
+        let sandbox = match detect_server(&fixture, &script, &args) {
+            Availability::Available(sandbox) => sandbox,
+            Availability::Unavailable(reason) => {
+                assert!(
+                    std::env::var_os("TURING_CI_REQUIRE_SANDBOX").is_none(),
+                    "{reason}"
+                );
+                return;
+            }
+        };
+        assert!(private.is_file(), "the probe writes its private cache");
+        assert!(
+            !shared.join("planted").exists(),
+            "the probe wrote the shared cache"
+        );
+        fs::remove_file(&private).unwrap();
+
+        let profile = ServerProfile {
+            data: &fixture.workspace,
+            temp: &fixture.temp,
+            workspace: None,
+        };
+        let cwd = Dir::open_ambient_dir(&fixture.workspace, ambient_authority()).unwrap();
+        let mut command = sandbox
+            .server_command(&cwd, &profile, &script, &args)
+            .unwrap();
+        baseline_env(
+            &mut command,
+            &std::env::var_os("PATH").unwrap(),
+            &fixture.temp,
+        );
+        command.envs(server_cache_env(&fixture.workspace));
+        let status = process::supervise(
+            &mut command,
+            &cwd,
+            &fixture.workspace,
+            &Progress::new(None),
+            &AtomicBool::new(false),
+            false,
+            Duration::from_secs(60),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(status.success());
+        assert!(private.is_file(), "the server writes its private cache");
+        assert!(
+            !shared.join("planted").exists(),
+            "the server wrote the shared cache"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn an_unconfirmed_server_is_not_reported_as_an_unavailable_sandbox() {
+        let fixture = Fixture::new();
+        let (script, shared) = server_script(&fixture);
+        let args = [shared.to_str().unwrap().to_owned(), "1".to_owned()];
+        let reason = match detect_server(&fixture, &script, &args) {
+            Availability::Unavailable(reason) => reason,
+            Availability::Available(_) => panic!("a failing server command was confirmed"),
+        };
+        // Where the sandbox itself is missing, that is the honest reason instead.
+        if reason != platform::UNAVAILABLE
+            || std::env::var_os("TURING_CI_REQUIRE_SANDBOX").is_some()
+        {
+            assert_eq!(reason, SERVER_UNCONFIRMED);
+        }
     }
 
     fn real_home() -> std::path::PathBuf {
