@@ -98,24 +98,44 @@ impl Task<'_> {
             }
             ToolArgs::EditFile(args) => {
                 let path = canonical(&args.path, false)?;
-                self.authorize_action(phase, &Action::Edit { path: &path })?;
+                let edit = self.saved_text(&path).and_then(|before| {
+                    let after = replace_once(&before, &args.old, &args.new)?;
+                    Ok((before, after))
+                });
+                let (before, after) = self.unless_denied(phase, &path, edit)?;
+                self.authorize_change(
+                    phase,
+                    &Action::Edit {
+                        path: &path,
+                        content: &after,
+                    },
+                    &before,
+                )?;
                 self.mutate(
                     checkpoint,
                     Mutation::Edit {
                         path,
                         old: args.old,
                         new: args.new,
+                        approved: after,
                     },
                 )?
             }
             ToolArgs::WriteFile(args) => {
                 let path = canonical(&args.path, false)?;
-                self.authorize_action(
+                let before = match self.saved_text(&path) {
+                    Err(ToolRefusal::NotFound) => Ok(String::new()),
+                    result => result,
+                };
+                let before = self.unless_denied(phase, &path, before)?;
+                self.authorize_change(
                     phase,
                     &Action::Write {
                         path: &path,
                         exists: false,
+                        content: &args.text,
                     },
+                    &before,
                 )?;
                 self.mutate(
                     checkpoint,
@@ -153,6 +173,27 @@ impl Task<'_> {
             }
         };
         Ok(ToolResult::Value(value))
+    }
+
+    fn saved_text(&self, path: &str) -> Result<String, ToolRefusal> {
+        let registry = self.registry()?;
+        read_safe(&registry, self.ctx.owner, self.ctx.workspace_id, path).map(|file| file.content)
+    }
+
+    /// A policy denial of changing `path` takes precedence over `result`'s error, so a change
+    /// that cannot apply is never shown for approval and refusals keep their order.
+    fn unless_denied<T>(
+        &self,
+        phase: Phase,
+        path: &str,
+        result: Result<T, ToolRefusal>,
+    ) -> Result<T, ToolRefusal> {
+        result.map_err(
+            |error| match self.decision(phase, &Action::Edit { path, content: "" }) {
+                Decision::Deny(denial) => denial.into(),
+                _ => error,
+            },
+        )
     }
 
     fn read_file(
@@ -212,9 +253,18 @@ impl Task<'_> {
         let id = self.ctx.workspace_id;
         let mut edits = Vec::new();
         match mutation {
-            Mutation::Edit { path, old, new } => {
+            Mutation::Edit {
+                path,
+                old,
+                new,
+                approved,
+            } => {
                 let file = read_safe(&registry, owner, id, &path)?;
                 let modified = replace_once(&file.content, &old, &new)?;
+                // The file changed after the approval: a different result needs a new one.
+                if modified != approved {
+                    return Err(ToolRefusal::FileConflict);
+                }
                 update(
                     checkpoint,
                     &registry,
@@ -295,6 +345,8 @@ enum Mutation {
         path: String,
         old: String,
         new: String,
+        /// The resulting text the policy (and any approval) saw.
+        approved: String,
     },
     Write {
         path: String,

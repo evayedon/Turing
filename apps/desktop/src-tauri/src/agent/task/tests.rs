@@ -615,6 +615,74 @@ fn tool_chain_cannot_widen_scope() {
 }
 
 #[test]
+fn build_config_approval_shows_the_diff_and_binds_the_content() {
+    let original = "{\n  \"name\": \"x\",\n  \"scripts\": {}\n}\n";
+    let fixture = Fixture::new(&[("package.json", original)]);
+    let path = fixture.path("package.json");
+    let stub = Stub::default();
+    let edit = one(
+        "edit_file",
+        json!({"path":"package.json","old":"\"scripts\": {}","new":"\"scripts\": {\"test\": \"node t.js\"}"}),
+    );
+    let (result, _) = fixture.run(
+        vec![plan(None), edit.clone(), finish()],
+        &stub,
+        &mut FakeVerifier::new(true, &[]),
+    );
+    assert_eq!(result, Ok(()));
+    let summary = stub.prompts.lock().unwrap()[0].1.clone();
+    assert!(summary.starts_with("\"package.json\"\n"), "{summary}");
+    for line in [
+        "@@ -1,4 +1,4 @@",
+        "   \"name\": \"x\",",
+        "-  \"scripts\": {}",
+        "+  \"scripts\": {\"test\": \"node t.js\"}",
+    ] {
+        assert!(summary.lines().any(|l| l == line), "{line}\n{summary}");
+    }
+    assert!(fs::read_to_string(&path).unwrap().contains("node t.js"));
+
+    // The file changes while the dialog is open: the approved content no longer results, so
+    // nothing is written and a new approval would be needed.
+    let fixture = Fixture::new(&[("package.json", original)]);
+    let path = fixture.path("package.json");
+    let changed = original.replace("\"x\"", "\"y\"");
+    let stub = Stub {
+        on_action: Some(Box::new({
+            let (path, changed) = (path.clone(), changed.clone());
+            move || fs::write(&path, &changed).unwrap()
+        })),
+        ..Stub::default()
+    };
+    let (result, _) = fixture.run(
+        vec![plan(None), edit, finish()],
+        &stub,
+        &mut FakeVerifier::new(true, &[]),
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(refused(&stub.events()), ["FILE_CONFLICT"]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+}
+
+#[test]
+fn unified_diff_is_one_bounded_hunk() {
+    assert_eq!(unified_diff("", "a\nb\n"), "@@ -0,0 +1,2 @@\n+a\n+b");
+    assert_eq!(unified_diff("a\nb\n", ""), "@@ -1,2 +0,0 @@\n-a\n-b");
+    let before: String = (1..=10).map(|n| format!("{n}\n")).collect();
+    let after = before.replace("5\n", "five\n");
+    assert_eq!(
+        unified_diff(&before, &after),
+        "@@ -2,7 +2,7 @@\n 2\n 3\n 4\n-5\n+five\n 6\n 7\n 8"
+    );
+    let long = unified_diff("", &format!("{}\n", "x".repeat(1000)).repeat(100));
+    assert!(
+        long.ends_with("\n… diff truncated: 40 more lines"),
+        "{long}"
+    );
+    assert!(long.lines().all(|line| line.chars().count() <= 302));
+}
+
+#[test]
 fn approval_binds_the_exact_argv() {
     let fixture = Fixture::new(&[("a.txt", "a\n")]);
     let stub = Stub::default();

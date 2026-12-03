@@ -116,6 +116,21 @@ it("moves a submitted prompt out of the composer and keeps it visible for the ne
   expect(composer).toHaveProperty("value", "");
 });
 
+it("shows an approved build-config diff on its own lines in the timeline", async () => {
+  render(<AskPanel {...props} />);
+  await start();
+  emit({
+    kind: "approval",
+    reason: "buildConfigEdit",
+    summary: '"package.json"\n@@ -1,1 +1,1 @@\n-{}\n+{"scripts":{}}',
+    granted: true,
+  });
+  expect(screen.getByText(/Allowed once · "package.json"/)).toBeTruthy();
+  const diff = screen.getByText(/^@@ -1,1 \+1,1 @@/);
+  expect(diff.tagName).toBe("PRE");
+  expect(diff.textContent).toBe('@@ -1,1 +1,1 @@\n-{}\n+{"scripts":{}}');
+});
+
 it("repairs a model's single-entry npm test command before approval", async () => {
   render(<AskPanel {...props} />);
   const user = await start();

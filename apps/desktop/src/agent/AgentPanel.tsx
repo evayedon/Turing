@@ -400,13 +400,17 @@ function Timeline({
           </li>,
         );
         break;
-      case "approval":
+      case "approval": {
+        // A build-config change carries its diff after the path line.
+        const [action, ...diff] = event.summary.split("\n");
         rows.push(
           <li key={i}>
-            {event.granted ? "Allowed once" : "Denied"} · {event.summary}
+            {event.granted ? "Allowed once" : "Denied"} · {action}
+            {diff.length > 0 && <pre>{diff.join("\n")}</pre>}
           </li>,
         );
         break;
+      }
       case "modelCall":
         rows.push(
           <li key={i}>

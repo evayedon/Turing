@@ -29,16 +29,37 @@ pub(crate) struct Scope<'a> {
 /// by `workspace::relative_parts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action<'a> {
-    List { path: &'a str },
-    Read { path: &'a str },
+    List {
+        path: &'a str,
+    },
+    Read {
+        path: &'a str,
+    },
     Search,
     Symbols,
-    Edit { path: &'a str },
-    Write { path: &'a str, exists: bool },
-    Rename { from: &'a str, to: &'a str },
-    Delete { path: &'a str },
-    RunTests { argv: &'a [String] },
-    RunCommand { argv: &'a [String] },
+    /// `content` is the file's text after the change; an approval binds it.
+    Edit {
+        path: &'a str,
+        content: &'a str,
+    },
+    Write {
+        path: &'a str,
+        exists: bool,
+        content: &'a str,
+    },
+    Rename {
+        from: &'a str,
+        to: &'a str,
+    },
+    Delete {
+        path: &'a str,
+    },
+    RunTests {
+        argv: &'a [String],
+    },
+    RunCommand {
+        argv: &'a [String],
+    },
     SubmitPlan,
     Finish,
 }
@@ -293,7 +314,7 @@ pub(crate) fn decide(
         Search | Symbols => Ok(()),
         SubmitPlan if phase == Phase::Planning => Ok(()),
         Finish if executing => Ok(()),
-        Edit { path } | Write { path, .. } if executing => {
+        Edit { path, .. } | Write { path, .. } if executing => {
             writable(path, dirty).and_then(|()| build_config_ask(path))
         }
         Rename { from, to } if executing => writable(from, dirty)
@@ -409,14 +430,20 @@ pub(crate) fn action_key(action: &Action) -> ActionKey {
         }
         Search => hash.update([2]),
         Symbols => hash.update([3]),
-        Edit { path } => {
+        Edit { path, content } => {
             hash.update([4]);
             field(&mut hash, path.as_bytes());
+            field(&mut hash, content.as_bytes());
         }
-        Write { path, exists } => {
+        Write {
+            path,
+            exists,
+            content,
+        } => {
             hash.update([5]);
             field(&mut hash, path.as_bytes());
             hash.update([u8::from(exists)]);
+            field(&mut hash, content.as_bytes());
         }
         Rename { from, to } => {
             hash.update([6]);
@@ -758,11 +785,27 @@ mod tests {
         let t = tests_argv();
         let s = scope(Some(&t), true);
         assert_eq!(
-            decide(Planning, &s, &Edit { path: "src/a.rs" }, &none()),
+            decide(
+                Planning,
+                &s,
+                &Edit {
+                    path: "src/a.rs",
+                    content: ""
+                },
+                &none()
+            ),
             Decision::Deny(Denial::NotInPhase)
         );
         assert_eq!(
-            decide(Executing, &s, &Edit { path: "src/a.rs" }, &none()),
+            decide(
+                Executing,
+                &s,
+                &Edit {
+                    path: "src/a.rs",
+                    content: ""
+                },
+                &none()
+            ),
             Decision::Allow
         );
         assert_eq!(decide(Planning, &s, &SubmitPlan, &none()), Decision::Allow);
@@ -787,7 +830,8 @@ mod tests {
                 &s,
                 &Write {
                     path: ".git/hooks/pre-commit",
-                    exists: false
+                    exists: false,
+                    content: ""
                 },
                 &none()
             ),
@@ -797,7 +841,10 @@ mod tests {
             decide(
                 Executing,
                 &s,
-                &Edit { path: "src/a.rs" },
+                &Edit {
+                    path: "src/a.rs",
+                    content: ""
+                },
                 &dirty(["src/a.rs"])
             ),
             Decision::Deny(Denial::DirtyInEditor)
@@ -813,7 +860,10 @@ mod tests {
             decide(
                 Executing,
                 &s,
-                &Edit { path: "src/a.rs" },
+                &Edit {
+                    path: "src/a.rs",
+                    content: ""
+                },
                 &dirty(["SRC\\A.rs"])
             ),
             Decision::Deny(Denial::DirtyInEditor)
@@ -869,7 +919,15 @@ mod tests {
         ] {
             assert!(build_config(p), "{p}");
             assert_eq!(
-                decide(Executing, &s, &Edit { path: p }, &none()),
+                decide(
+                    Executing,
+                    &s,
+                    &Edit {
+                        path: p,
+                        content: ""
+                    },
+                    &none()
+                ),
                 Decision::Ask(AskReason::BuildConfigEdit),
                 "{p}"
             );
@@ -887,7 +945,8 @@ mod tests {
                 &s,
                 &Write {
                     path: "conftest.py",
-                    exists: false
+                    exists: false,
+                    content: ""
                 },
                 &none()
             ),
@@ -1075,12 +1134,44 @@ mod tests {
             })
         );
         assert_ne!(
-            action_key(&Edit { path: "a" }),
+            action_key(&Edit {
+                path: "a",
+                content: ""
+            }),
             action_key(&Delete { path: "a" })
         );
         assert_eq!(
-            action_key(&Edit { path: "a" }),
-            action_key(&Edit { path: "a" })
+            action_key(&Edit {
+                path: "a",
+                content: ""
+            }),
+            action_key(&Edit {
+                path: "a",
+                content: ""
+            })
+        );
+        // An approved build-config change binds the resulting text, not just the path.
+        assert_ne!(
+            action_key(&Edit {
+                path: "a",
+                content: "x"
+            }),
+            action_key(&Edit {
+                path: "a",
+                content: "y"
+            })
+        );
+        assert_ne!(
+            action_key(&Write {
+                path: "a",
+                exists: false,
+                content: "x"
+            }),
+            action_key(&Write {
+                path: "a",
+                exists: false,
+                content: "y"
+            })
         );
     }
 
@@ -1117,7 +1208,8 @@ mod tests {
                 Executing,
                 &s,
                 &Edit {
-                    path: "package.json"
+                    path: "package.json",
+                    content: ""
                 },
                 &none()
             ),
@@ -1160,7 +1252,8 @@ mod tests {
                 Executing,
                 &s,
                 &Edit {
-                    path: "sub/.GIT/config"
+                    path: "sub/.GIT/config",
+                    content: ""
                 },
                 &none()
             ),
@@ -1305,10 +1398,12 @@ mod tests {
         for action in [
             Edit {
                 path: "GIT~1/hooks/pre-commit",
+                content: "",
             },
             Write {
                 path: "git~12/config",
                 exists: true,
+                content: "",
             },
             Read { path: "SSH~1/id" },
             List { path: "a/SECRET~1" },
@@ -1327,7 +1422,15 @@ mod tests {
         assert!(crate::workspace::relative_parts("GIT~1/hooks").is_ok());
         assert!(crate::workspace::relative_parts("src/a~b.rs").is_ok());
         assert_eq!(
-            decide(Executing, &s, &Edit { path: "src/a~b.rs" }, &none()),
+            decide(
+                Executing,
+                &s,
+                &Edit {
+                    path: "src/a~b.rs",
+                    content: ""
+                },
+                &none()
+            ),
             Decision::Allow
         );
     }
@@ -1440,7 +1543,7 @@ mod tests {
             ".git\u{206f}/x",
         ] {
             assert_eq!(
-                decide(Executing, &s, &Edit { path }, &none()),
+                decide(Executing, &s, &Edit { path, content: "" }, &none()),
                 Decision::Deny(Denial::GitDirectory),
                 "{path:?}"
             );
@@ -1466,7 +1569,10 @@ mod tests {
             decide(
                 Executing,
                 &s,
-                &Edit { path: "\u{c9}.rs" },
+                &Edit {
+                    path: "\u{c9}.rs",
+                    content: "",
+                },
                 &dirty(["\u{e9}.rs"])
             ),
             Decision::Deny(Denial::DirtyInEditor)
@@ -1512,7 +1618,8 @@ mod tests {
                 &s,
                 &Write {
                     path: "src/a.rs",
-                    exists: true
+                    exists: true,
+                    content: ""
                 },
                 &dirty(["src/a.rs"])
             ),
@@ -1520,7 +1627,7 @@ mod tests {
         );
         for path in ["sub/.github/workflows/ci.yml", ".circleci/config.yml"] {
             assert_eq!(
-                decide(Executing, &s, &Edit { path }, &none()),
+                decide(Executing, &s, &Edit { path, content: "" }, &none()),
                 Decision::Ask(AskReason::BuildConfigEdit),
                 "{path}"
             );

@@ -1146,7 +1146,9 @@ Modules under `apps/desktop/src-tauri/src/`:
   arguments, a stripped environment, bounded output, and a timeout.
 
 Every tool call passes the Rust policy gate. Only native dialogs grant
-approvals. `run_command` denies every Git operation that runs hooks or
+approvals. A build or test configuration edit shows a bounded unified diff,
+and its approval binds the resulting file text: if the file changes before
+the edit applies, the edit is refused and a new one needs a new approval. `run_command` denies every Git operation that runs hooks or
 changes history: `commit`, `merge`, `pull`, `checkout`, `switch`,
 `cherry-pick`, `am`, `revert`, `push`, `reset`, `rebase`, `stash
 apply/pop/branch`, `worktree add` and `submodule update`. The agent therefore

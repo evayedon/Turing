@@ -742,6 +742,41 @@ impl Task<'_> {
     }
 
     fn authorize_action(&self, phase: Phase, action: &Action<'_>) -> Result<(), ToolRefusal> {
+        self.authorize(phase, action, || approval_text(action))
+    }
+
+    /// Authorizes an edit or write whose result is `action`'s content; an approval dialog
+    /// shows the diff from `before`.
+    fn authorize_change(
+        &self,
+        phase: Phase,
+        action: &Action<'_>,
+        before: &str,
+    ) -> Result<(), ToolRefusal> {
+        self.authorize(phase, action, || {
+            let after = match action {
+                Action::Edit { content, .. } | Action::Write { content, .. } => content,
+                _ => "",
+            };
+            format!("{}\n{}", approval_text(action), unified_diff(before, after))
+        })
+    }
+
+    /// The policy decision alone, without asking.
+    fn decision(&self, phase: Phase, action: &Action<'_>) -> Decision {
+        let scope = Scope {
+            tests: self.verification.as_deref(),
+            sandboxed: self.sandboxed,
+        };
+        policy::decide(phase, &scope, action, &self.ctx.host.dirty())
+    }
+
+    fn authorize(
+        &self,
+        phase: Phase,
+        action: &Action<'_>,
+        summary: impl FnOnce() -> String,
+    ) -> Result<(), ToolRefusal> {
         self.check().map_err(|_| ToolRefusal::Interrupted)?;
         let scope = Scope {
             tests: self.verification.as_deref(),
@@ -753,7 +788,7 @@ impl Task<'_> {
             Decision::Deny(denial) => Err(denial.into()),
             Decision::Ask(reason) => {
                 let key = policy::action_key(action);
-                let summary = approval_text(action);
+                let summary = summary();
                 let granted = self.ctx.approver.action(reason, &summary);
                 self.emit(AgentEvent::Approval {
                     reason: approval_reason(reason),
@@ -958,7 +993,9 @@ fn approval_reason(reason: AskReason) -> &'static str {
 
 fn approval_text(action: &Action<'_>) -> String {
     let text = match action {
-        Action::Write { path, .. } | Action::Edit { path } | Action::Delete { path } => json!(path),
+        Action::Write { path, .. } | Action::Edit { path, .. } | Action::Delete { path } => {
+            json!(path)
+        }
         Action::Rename { from, to } => json!({"from":from,"to":to}),
         Action::RunTests { argv } | Action::RunCommand { argv } => json!(argv),
         _ => Value::Null,
@@ -970,6 +1007,59 @@ fn approval_text(action: &Action<'_>) -> String {
         summary.push('…');
     }
     summary
+}
+
+const DIFF_LINES: usize = 60;
+const DIFF_LINE_CHARS: usize = 300;
+const DIFF_CONTEXT: usize = 3;
+
+/// A one-hunk unified diff of `before` → `after`: the common leading and trailing lines are
+/// trimmed to three lines of context. Bounded to [`DIFF_LINES`] lines with a marker.
+fn unified_diff(before: &str, after: &str) -> String {
+    let (old, new): (Vec<_>, Vec<_>) = (before.lines().collect(), after.lines().collect());
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let start = prefix.saturating_sub(DIFF_CONTEXT);
+    let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
+    let trailing = suffix.min(DIFF_CONTEXT);
+    let range = |count: usize| {
+        let first = if count == 0 { start } else { start + 1 };
+        format!("{first},{count}")
+    };
+    let old_count = old_end + trailing - start;
+    let new_count = new_end + trailing - start;
+    let lines: Vec<String> = old[start..prefix]
+        .iter()
+        .map(|line| format!(" {line}"))
+        .chain(old[prefix..old_end].iter().map(|line| format!("-{line}")))
+        .chain(new[prefix..new_end].iter().map(|line| format!("+{line}")))
+        .chain(
+            old[old_end..old_end + trailing]
+                .iter()
+                .map(|line| format!(" {line}")),
+        )
+        .collect();
+    let mut diff = format!("@@ -{} +{} @@", range(old_count), range(new_count));
+    for line in lines.iter().take(DIFF_LINES) {
+        diff.push('\n');
+        let mut chars = line.chars();
+        diff.extend(chars.by_ref().take(DIFF_LINE_CHARS));
+        if chars.next().is_some() {
+            diff.push('…');
+        }
+    }
+    if lines.len() > DIFF_LINES {
+        diff.push_str(&format!(
+            "\n… diff truncated: {} more lines",
+            lines.len() - DIFF_LINES
+        ));
+    }
+    diff
 }
 
 fn tail(text: &str, bytes: usize) -> &str {

@@ -208,7 +208,13 @@ fn action_text(reason: AskReason, summary: &str) -> String {
         AskReason::UnsandboxedTests => "Run these tests without OS isolation? Running tests runs code the agent wrote.",
         AskReason::Command(_) => "Run this command in the open workspace? Changes made by this command are not covered by rollback.",
     };
-    format!("{explanation}\n\n{}", field(summary))
+    // A build-config change carries its diff, one escaped line per line.
+    let summary = if reason == AskReason::BuildConfigEdit {
+        summary.lines().map(field).collect::<Vec<_>>().join("\n")
+    } else {
+        field(summary)
+    };
+    format!("{explanation}\n\n{summary}")
 }
 
 #[cfg(test)]
@@ -225,6 +231,15 @@ mod tests {
         assert_eq!(argument.chars().count(), 600);
         assert!(argument.starts_with(r"\u{25}\u{202e}\n"));
         assert!(!text.contains('\u{202e}'));
+    }
+
+    #[test]
+    fn build_config_approval_shows_each_diff_line_escaped() {
+        let text = action_text(
+            AskReason::BuildConfigEdit,
+            "\"package.json\"\n@@ -1,1 +1,1 @@\n-a\n+b\u{202e}\r",
+        );
+        assert!(text.ends_with("\n\n\"package.json\"\n@@ -1,1 +1,1 @@\n-a\n+b\\u{202e}\\r"));
     }
 
     #[test]
