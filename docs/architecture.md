@@ -1261,7 +1261,9 @@ Modules under `apps/desktop/src-tauri/src/`:
   timeout, list and call). `mcp/tools.rs` holds tool identity, rules and the
   suggested rule. `mcp/import.rs` parses Claude Desktop, Cursor and VS Code
   `mcp.json` into proposals for review. `mcp/approval.rs` owns native dialogs.
-- `execution/session.rs` runs a long-lived sandboxed process with piped stdio.
+- `execution/session.rs` runs a long-lived process with piped stdio, sandboxed
+  where a sandbox is available. Otherwise the user approves each start, the
+  server is marked unsandboxed, and its tools are capped at `Ask`.
   `execution/sandbox.rs` adds a server profile beside the v0.3 test profile.
 - `agent/mcp.rs` and `agent/task/mcp_tools.rs` expose the tool snapshot to the
   agent loop and run MCP calls inside it.

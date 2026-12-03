@@ -12,8 +12,8 @@ Turing is a cross-platform, AI-native IDE with a professional editor and the **T
 - **Package management:** pnpm workspaces. Use the existing lockfile and package scripts.
 - **Layout:** `apps/desktop` (React UI and `src-tauri` native host), `packages/contracts` (typed boundaries), `packages/design-system` (Nebula tokens), `docs` (specifications), `.github/workflows` (CI).
 - **AI (v0.2/v0.3):** Rust owns Ask inference and the v0.3 agent loop (ADR-011) through OpenAI-compatible endpoints: local llama-server on `127.0.0.1:8080` and Qwen3-Coder via OpenRouter. Keys live in the OS credential store. Cloud requests need per-request user consent.
-- **MCP (v0.4):** Rust owns the MCP client (rmcp, ADR-012). Local servers run sandboxed with piped stdio, and MCP secrets live in the OS credential store.
-- Future phases may add Python, extensions, and SQLite persistence. Do not introduce these ahead of their planned work packages.
+- **MCP (v0.4):** Rust owns the MCP client (rmcp, ADR-012). Local servers run sandboxed with piped stdio where a sandbox is available; otherwise they need a native approval at each start, are marked unsandboxed, and every tool call asks (B1). MCP secrets live in the OS credential store.
+- v0.4 adds MCP and declarative extensions only (no extension code execution). Future phases may add Python, extension code or a VS Code extension host, and SQLite persistence. Do not introduce these ahead of their planned work packages.
 
 ## Source of truth and context use
 
