@@ -599,8 +599,15 @@ mod tests {
             .get_envs()
             .map(|(key, _)| key.to_str().unwrap().to_owned())
             .collect();
-        for key in seen.keys() {
-            assert!(allowed.contains(key), "unexpected variable {key}");
+        // bubblewrap's --chdir sets PWD; it may only name the server's own working directory.
+        let data = fixture.data.canonicalize().unwrap();
+        let own_pwd =
+            |key: &str, value: &serde_json::Value| key == "PWD" && value.as_str() == data.to_str();
+        for (key, value) in &seen {
+            assert!(
+                allowed.contains(key) || own_pwd(key, value),
+                "unexpected variable {key}={value}"
+            );
         }
     }
 
