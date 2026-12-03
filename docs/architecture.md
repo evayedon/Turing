@@ -1298,9 +1298,11 @@ later:
 | Windows | Unavailable     | ACLs cannot reliably exclude descendants                     |
 
 Content-based secret detection cannot be enforced by any sandbox, and the grant
-dialog says so. The v0.3 Windows AppContainer limits also apply to servers: it
-is unavailable for Git workspaces, Node-family programs and workspaces with
-secret files, which fall back to per-run approval.
+dialog says so. On Windows a local server runs in its own AppContainer
+(profile named after the session, write access to its data and temp
+directories, read-only toolchains, network on, a job for tree kill). Node-family
+programs cannot run there, so they need the approval at server start and run
+unsandboxed, with their tools capped at Ask.
 
 The one new dependency is `rmcp` (client, async-rw and streamable-HTTP
 transports), because hand-writing the MCP protocol, session and transport

@@ -78,7 +78,6 @@ pub(crate) fn detect_for_program(
 /// in a test run: working directory and, with `temp`, the only writable place. The network is
 /// always on.
 pub(crate) struct ServerProfile<'a> {
-    #[cfg_attr(windows, allow(dead_code))] // Task 4 reads it on Windows.
     pub data: &'a Path,
     pub temp: &'a Path,
     /// shortcut: a grant opens nothing yet (fails closed); Task 8 adds the macOS workspace rules.
@@ -86,14 +85,15 @@ pub(crate) struct ServerProfile<'a> {
     pub workspace: Option<(&'a Path, crate::mcp::store::WorkspaceAccess)>,
 }
 
-/// shortcut: Windows servers always need the unsandboxed start approval until Task 4.
+/// The AppContainer could not be set up for this server (for example, a link inside its data
+/// directory), so it would start unsandboxed only after approval.
 #[cfg(windows)]
-const WINDOWS_SERVER_PENDING: &str = "The Windows server sandbox is not available yet";
+pub(crate) const WINDOWS_SERVER_UNAVAILABLE: &str =
+    "AppContainer could not isolate this server's data directory";
 
 /// Why a server whose sandbox works here still has no confirmed sandboxed start: it rejected
 /// `--version`, and its own command did not exit cleanly with input closed. Distinct from the
 /// sandbox being unavailable, so the start approval can say so truthfully.
-#[cfg_attr(windows, allow(dead_code))] // Task 4 decides the Windows probe.
 pub(crate) const SERVER_UNCONFIRMED: &str = "Turing could not confirm this server runs in the sandbox: it rejected --version and its server command did not exit cleanly with input closed";
 
 /// Private download caches inside a server's data directory, since the shared ones are
@@ -118,7 +118,8 @@ pub(crate) fn server_cache_env(data: &Path) -> Vec<(&'static str, PathBuf)> {
 
 /// The one decision on whether a server `program` runs sandboxed. The v0.3 `--version`
 /// self-check runs first; a program that rejects `--version` passes if it runs `args` (its
-/// own server command) to a clean exit with stdin closed.
+/// own server command) to a clean exit with stdin closed. On Windows, Node-family programs are
+/// refused before any grant, as [`detect_for_program`] does.
 pub(crate) fn detect_for_server(
     profile: &ServerProfile,
     home: Option<&Path>,
@@ -157,28 +158,51 @@ pub(crate) fn detect_for_server(
             None => Availability::Unavailable(SERVER_UNCONFIRMED),
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
     {
-        let _ = (profile, home, args, grants);
-        #[cfg(windows)]
-        return Availability::Unavailable(if node_family(program) {
-            WINDOWS_NODE_UNSANDBOXED
-        } else {
-            WINDOWS_SERVER_PENDING
-        });
-        #[cfg(not(windows))]
-        {
-            let _ = program;
-            Availability::Unavailable("Server isolation is unavailable on this platform")
+        if node_family(program) {
+            return Availability::Unavailable(WINDOWS_NODE_UNSANDBOXED);
         }
+        let Ok(policy) =
+            windows::Policy::for_server(grants.task_id, profile, home, program, grants.record)
+        else {
+            return Availability::Unavailable(WINDOWS_SERVER_UNAVAILABLE);
+        };
+        // Both probes run in the container the start reuses, with the start's environment.
+        let check = |args: &[String]| -> bool {
+            use std::{sync::atomic::AtomicBool, time::Duration};
+            let mut command = Command::new(program);
+            command.args(args);
+            if super::session::server_env(&mut command, profile, &[], |key| std::env::var_os(key))
+                .is_err()
+            {
+                return false;
+            }
+            policy.spawn(&command).is_ok_and(|child| {
+                super::process::supervise_container(
+                    child,
+                    &super::Progress::new(None),
+                    &AtomicBool::new(false),
+                    Duration::from_secs(20),
+                )
+                .is_ok_and(|status| status.is_some_and(|status| status.success()))
+            })
+        };
+        if check(&["--version".to_owned()]) || check(args) {
+            Availability::Available(Sandbox { policy })
+        } else {
+            Availability::Unavailable(SERVER_UNCONFIRMED)
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = (profile, home, program, args, grants);
+        Availability::Unavailable("Server isolation is unavailable on this platform")
     }
 }
 
 /// What [`detect_for_server`] will decide, without running anything.
-#[cfg_attr(
-    not(all(test, any(target_os = "macos", target_os = "linux"))),
-    allow(dead_code)
-)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn preview_for_server(
     profile: &ServerProfile,
     home: Option<&Path>,
@@ -187,11 +211,11 @@ pub(crate) fn preview_for_server(
     #[cfg(windows)]
     {
         let _ = (profile, home);
-        Err(if node_family(program) {
-            WINDOWS_NODE_UNSANDBOXED
+        if node_family(program) {
+            Err(WINDOWS_NODE_UNSANDBOXED)
         } else {
-            WINDOWS_SERVER_PENDING
-        })
+            Ok("Windows AppContainer")
+        }
     }
     #[cfg(not(windows))]
     preview_for_program(profile.data, profile.temp, home, program, true)
@@ -1063,20 +1087,34 @@ impl Sandbox {
         program: &Path,
         args: &[String],
     ) -> Result<Command, ExecutionError> {
-        #[cfg(not(windows))]
-        {
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            if !self.policy.server {
-                return Err(ExecutionError::ProcessUnavailable);
-            }
-            self.command(cwd, profile.data, profile.temp, program, true, args)
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        if !self.policy.server {
+            return Err(ExecutionError::ProcessUnavailable);
         }
-        // shortcut: Task 4 adds the Windows server container.
+        #[cfg(not(windows))]
+        return self.command(cwd, profile.data, profile.temp, program, true, args);
+        // The container spawn ([`Self::spawn_server`]) supplies the isolation.
         #[cfg(windows)]
         {
-            let _ = (cwd, profile, program, args);
-            Err(ExecutionError::ProcessUnavailable)
+            if !self
+                .policy
+                .matches(cwd, profile.data, profile.temp, program, true)
+            {
+                return Err(ExecutionError::ProcessUnavailable);
+            }
+            let mut command = Command::new(program);
+            command.args(args);
+            Ok(command)
         }
+    }
+
+    /// Starts a [`Self::server_command`] in this sandbox's container, stdin kept open.
+    #[cfg(windows)]
+    pub(crate) fn spawn_server(
+        &self,
+        command: &Command,
+    ) -> io::Result<windows::PipedContainerChild> {
+        self.policy.spawn_piped(command)
     }
 
     #[cfg(not(windows))]

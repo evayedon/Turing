@@ -3,7 +3,7 @@
 
 use super::{
     argv, baseline_env_with, is_executable, process,
-    sandbox::{self, Availability, ServerProfile, TaskGrants},
+    sandbox::{self, Availability, Sandbox, ServerProfile, TaskGrants},
     toolchain, ExecutionError,
 };
 use crate::{
@@ -15,7 +15,7 @@ use std::{
     ffi::OsString,
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{mpsc, Arc, Mutex},
     thread,
 };
@@ -71,11 +71,36 @@ pub(crate) enum SessionSandbox {
     Unsandboxed { reason: &'static str },
 }
 
+/// The server's leader process.
+enum Leader {
+    Child(Child),
+    /// Started in a Windows AppContainer.
+    #[cfg(windows)]
+    Container(std::os::windows::io::OwnedHandle),
+}
+
+type Pipes = (Box<dyn Write + Send>, Box<dyn Read + Send>);
+
+/// What the spawn thread hands back; it keeps stderr.
+struct Spawned {
+    leader: Leader,
+    #[cfg(windows)]
+    job: crate::terminal::platform::ProcessGuard,
+    io: Pipes,
+    /// The Windows container's grants live as long as the server.
+    sandbox: Option<Sandbox>,
+}
+
 pub(crate) struct ServerProcess {
     /// `None` once stopped, so the reaped pid is never signalled again.
-    child: Option<Child>,
-    io: Option<(ChildStdin, ChildStdout)>,
+    child: Option<Leader>,
+    /// Killing the job kills the whole Windows process tree.
+    #[cfg(windows)]
+    job: Option<crate::terminal::platform::ProcessGuard>,
+    io: Option<Pipes>,
     sandbox: SessionSandbox,
+    /// Dropped after the tree is killed, which revokes the Windows grants through their handles.
+    held: Option<Sandbox>,
     session_id: Uuid,
     stderr: Arc<Mutex<VecDeque<String>>>,
     secrets: Vec<String>,
@@ -119,13 +144,14 @@ impl ServerProcess {
             task_id: session_id,
             record: record_grant,
         };
-        let (mut command, sandbox) = match detect(&profile, home, program, args, grants) {
+        let (mut command, sandbox, held) = match detect(&profile, home, program, args, grants) {
             #[cfg(any(target_os = "macos", target_os = "linux", windows))]
             Availability::Available(sandbox) => (
                 sandbox.server_command(cwd, &profile, program, args)?,
                 SessionSandbox::Sandboxed {
                     label: sandbox.label(),
                 },
+                Some(sandbox),
             ),
             Availability::Unavailable(reason) => {
                 if !approve_unsandboxed(reason) {
@@ -133,7 +159,7 @@ impl ServerProcess {
                 }
                 let mut command = Command::new(program);
                 command.args(args);
-                (command, SessionSandbox::Unsandboxed { reason })
+                (command, SessionSandbox::Unsandboxed { reason }, None)
             }
         };
         server_env(&mut command, &profile, env, |key| std::env::var_os(key))?;
@@ -152,51 +178,43 @@ impl ServerProcess {
         thread::Builder::new()
             .name("mcp-server".into())
             .spawn(move || {
-                let mut child = match command.spawn() {
-                    Ok(child) => child,
-                    Err(_) => {
-                        let _ = spawned.send(None);
-                        return;
-                    }
+                let Ok((started, stderr)) = launch(&mut command, held) else {
+                    let _ = spawned.send(None);
+                    return;
                 };
-                let stderr = child.stderr.take();
-                if spawned.send(Some(child)).is_err() {
+                if spawned.send(Some(started)).is_err() {
                     return;
                 }
-                if let Some(stderr) = stderr {
-                    capture_stderr(stderr, &logs);
-                }
+                capture_stderr(stderr, &logs);
                 let _ = released.recv();
             })
             .map_err(|_| ExecutionError::ProcessUnavailable)?;
         // The working-directory handle `prepare` uses stays borrowed until spawn has returned.
-        let mut child = child
+        let started = child
             .recv()
             .ok()
             .flatten()
             .ok_or(ExecutionError::ProcessUnavailable)?;
-        let io = child.stdin.take().zip(child.stdout.take());
         let process = Self {
-            child: Some(child),
-            io,
+            child: Some(started.leader),
+            #[cfg(windows)]
+            job: Some(started.job),
+            io: Some(started.io),
             sandbox,
+            held: started.sandbox,
             session_id,
             stderr,
             secrets: env.iter().map(|(_, value)| value.clone()).collect(),
             _owner: owner,
         };
-        if process.io.is_none() {
-            return Err(ExecutionError::Internal);
-        }
         Ok(process)
     }
 
     /// The server's stdin and stdout. A second call gets a closed pair.
     pub(crate) fn take_io(&mut self) -> (Box<dyn Write + Send>, Box<dyn Read + Send>) {
-        match self.io.take() {
-            Some((stdin, stdout)) => (Box::new(stdin), Box::new(stdout)),
-            None => (Box::new(io::sink()), Box::new(io::empty())),
-        }
+        self.io
+            .take()
+            .unwrap_or_else(|| (Box::new(io::sink()), Box::new(io::empty())))
     }
 
     pub(crate) fn sandbox(&self) -> SessionSandbox {
@@ -219,31 +237,90 @@ impl ServerProcess {
 
     /// Leaves the exited leader unreaped, so its process group id cannot be reused before stop.
     pub(crate) fn exited(&mut self) -> bool {
-        self.child.as_mut().is_none_or(has_exited)
+        match self.child.as_mut() {
+            None => true,
+            Some(Leader::Child(child)) => has_exited(child),
+            #[cfg(windows)]
+            Some(Leader::Container(process)) => {
+                !matches!(sandbox::windows::try_wait(process), Ok(None))
+            }
+        }
     }
 
     /// Kills the process tree, then revokes the session's logged sandbox grants.
     pub(crate) fn stop(mut self, grants: &[String]) -> io::Result<()> {
-        if let Some(mut child) = self.child.take() {
-            kill_tree(&mut child);
-        }
+        self.kill_tree();
+        drop(self.held.take());
         sandbox::revoke_grants(self.session_id, grants)
+    }
+
+    fn kill_tree(&mut self) {
+        #[cfg(windows)]
+        drop(self.job.take());
+        match self.child.take() {
+            Some(Leader::Child(mut child)) => {
+                // The group first, while the unreaped leader still reserves its id.
+                kill_group(&child);
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            #[cfg(windows)]
+            Some(Leader::Container(process)) => sandbox::windows::terminate(&process),
+            None => {}
+        }
     }
 }
 
 impl Drop for ServerProcess {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            kill_tree(&mut child);
-        }
+        self.kill_tree();
     }
 }
 
-fn kill_tree(child: &mut Child) {
-    // The group first, while the unreaped leader still reserves its id.
-    kill_group(child);
-    let _ = child.kill();
-    let _ = child.wait();
+/// Spawns the server: in the Windows container when `sandbox` holds one, else from `command`.
+fn launch(
+    command: &mut Command,
+    sandbox: Option<Sandbox>,
+) -> io::Result<(Spawned, Box<dyn Read + Send>)> {
+    #[cfg(windows)]
+    if let Some(sandbox) = sandbox {
+        let child = sandbox.spawn_server(command)?;
+        let spawned = Spawned {
+            leader: Leader::Container(child.process),
+            job: child.job,
+            io: (Box::new(child.stdin), Box::new(child.stdout)),
+            sandbox: Some(sandbox),
+        };
+        return Ok((spawned, Box::new(child.stderr)));
+    }
+    let mut child = command.spawn()?;
+    #[cfg(windows)]
+    let job = {
+        use std::os::windows::io::AsRawHandle;
+        match crate::terminal::platform::guard_handle(child.as_raw_handle()) {
+            Ok(job) => job,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::other("could not attach the server to a job"));
+            }
+        }
+    };
+    let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let (Some(stdin), Some(stdout), Some(stderr)) = pipes else {
+        kill_group(&child);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(io::ErrorKind::BrokenPipe.into());
+    };
+    let spawned = Spawned {
+        leader: Leader::Child(child),
+        #[cfg(windows)]
+        job,
+        io: (Box::new(stdin), Box::new(stdout)),
+        sandbox,
+    };
+    Ok((spawned, Box::new(stderr)))
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -726,5 +803,312 @@ mod tests {
                 "{refused}"
             );
         }
+    }
+}
+
+/// Start approval and the Windows AppContainer session, on every OS.
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+    use crate::execution::sandbox::isolated_tempdir;
+    use cap_std::{ambient_authority, fs::Dir};
+    use std::{cell::RefCell, fs};
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        data: PathBuf,
+        temp: PathBuf,
+        /// Not granted to any server; holds the Windows runner and grant logs.
+        #[cfg_attr(not(windows), allow(dead_code))]
+        outside: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = isolated_tempdir();
+            let [data, temp, outside] = ["data", "temp", "outside"].map(|name| {
+                let path = root.path().join(name);
+                fs::create_dir(&path).unwrap();
+                path.canonicalize().unwrap()
+            });
+            Self {
+                _root: root,
+                data,
+                temp,
+                outside,
+            }
+        }
+
+        fn profile(&self) -> ServerProfile<'_> {
+            ServerProfile {
+                data: &self.data,
+                temp: &self.temp,
+                workspace: None,
+            }
+        }
+
+        fn start(
+            &self,
+            session_id: Uuid,
+            program: &Path,
+            args: &[String],
+            record_grant: &mut dyn FnMut(&Path) -> io::Result<()>,
+            approve: &dyn Fn(&'static str) -> bool,
+        ) -> Result<ServerProcess, ExecutionError> {
+            let cwd = Dir::open_ambient_dir(&self.data, ambient_authority()).unwrap();
+            ServerProcess::start(
+                SessionSpec {
+                    session_id,
+                    program,
+                    args,
+                    cwd: &cwd,
+                    cwd_path: &self.data,
+                    profile: self.profile(),
+                    env: &[],
+                    record_grant,
+                },
+                approve,
+            )
+        }
+    }
+
+    #[test]
+    fn node_family_servers_need_start_approval_on_windows() {
+        let fixture = Fixture::new();
+        let node = resolve_server_program("node").expect("node on PATH");
+        let args = ["-e".to_owned(), "setInterval(() => {}, 1000)".to_owned()];
+        for approve in [false, true] {
+            let asked = RefCell::new(Vec::new());
+            let mut grants = 0;
+            let started = fixture.start(
+                Uuid::new_v4(),
+                &node,
+                &args,
+                &mut |_| {
+                    grants += 1;
+                    Ok(())
+                },
+                &|reason| {
+                    asked.borrow_mut().push(reason);
+                    approve
+                },
+            );
+            let asked = asked.into_inner();
+            if cfg!(windows) {
+                assert_eq!(asked, [sandbox::WINDOWS_NODE_UNSANDBOXED]);
+                // Refused before any grant: nothing is logged, nothing is granted.
+                assert_eq!(grants, 0);
+                match started {
+                    Ok(mut process) => {
+                        assert!(approve);
+                        assert_eq!(
+                            process.sandbox(),
+                            SessionSandbox::Unsandboxed {
+                                reason: sandbox::WINDOWS_NODE_UNSANDBOXED
+                            }
+                        );
+                        assert!(!process.exited());
+                        process.stop(&[]).unwrap();
+                    }
+                    Err(error) => {
+                        assert!(!approve);
+                        assert_eq!(error, ExecutionError::ProcessUnavailable);
+                    }
+                }
+            } else {
+                assert!(!asked.contains(&"Node cannot run in the Windows sandbox"));
+                if std::env::var_os("TURING_CI_REQUIRE_SANDBOX").is_some() {
+                    assert!(asked.is_empty(), "{asked:?}");
+                    started.unwrap().stop(&[]).unwrap();
+                }
+            }
+        }
+        for program in ["npx", "npx.cmd", "pnpm", "node.exe"] {
+            let preview = sandbox::preview_for_server(&fixture.profile(), None, Path::new(program));
+            assert_eq!(
+                preview == Err(sandbox::WINDOWS_NODE_UNSANDBOXED),
+                cfg!(windows),
+                "{program}"
+            );
+        }
+    }
+
+    /// A line server outside the Node family: a renamed copy of node.exe (as in the v0.3
+    /// conformance tests) running an inline script, so Node never resolves a script path.
+    /// It sits under the fixture root, which on CI is inside the profile and so gets the
+    /// program-file read grant. `write <path>` answers `wrote` or the error code.
+    #[cfg(windows)]
+    fn runner(fixture: &Fixture) -> (PathBuf, Vec<String>) {
+        let node = resolve_server_program("node").expect("node on PATH");
+        let program = fixture.outside.join("runner.exe");
+        fs::copy(node, &program).unwrap();
+        let script = "console.log('ready');\
+            require('readline').createInterface({ input: process.stdin }).on('line', (line) => {\
+              if (!line.startsWith('write ')) return console.log('echo:' + line);\
+              try { require('fs').writeFileSync(line.slice(6), 'x'); console.log('wrote'); }\
+              catch (error) { console.log(error.code); }\
+            });";
+        (program, vec!["-e".to_owned(), script.to_owned()])
+    }
+
+    #[cfg(windows)]
+    fn next_line(reader: &mut impl std::io::BufRead, process: &ServerProcess) -> String {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(
+            !line.is_empty(),
+            "server closed stdout; stderr: {:?}",
+            process.stderr_tail()
+        );
+        line.trim_end().to_owned()
+    }
+
+    #[cfg(windows)]
+    fn send(stdin: &mut dyn Write, line: &str) {
+        writeln!(stdin, "{line}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    #[cfg(windows)]
+    fn sandboxed(started: Result<ServerProcess, ExecutionError>) -> ServerProcess {
+        let process = started.expect("the AppContainer server start");
+        assert_eq!(
+            process.sandbox(),
+            SessionSandbox::Sandboxed {
+                label: "Windows AppContainer"
+            }
+        );
+        process
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn appcontainer_server_keeps_stdin_open_and_is_confined() {
+        use std::io::BufReader;
+
+        let fixture = Fixture::new();
+        let (program, args) = runner(&fixture);
+        let mut process = sandboxed(fixture.start(
+            Uuid::new_v4(),
+            &program,
+            &args,
+            &mut |_| Ok(()),
+            &|reason| panic!("asked to run unsandboxed: {reason}"),
+        ));
+        let (mut stdin, stdout) = process.take_io();
+        let mut stdout = BufReader::new(stdout);
+        assert_eq!(next_line(&mut stdout, &process), "ready");
+        for turn in 0..3 {
+            send(&mut stdin, &format!("turn {turn}"));
+            assert_eq!(
+                next_line(&mut stdout, &process),
+                format!("echo:turn {turn}")
+            );
+        }
+        let [inside, outside] = [&fixture.data, &fixture.outside].map(|dir| dir.join("probe"));
+        send(&mut stdin, &format!("write {}", inside.display()));
+        assert_eq!(next_line(&mut stdout, &process), "wrote");
+        send(&mut stdin, &format!("write {}", outside.display()));
+        let code = next_line(&mut stdout, &process);
+        assert!(["EPERM", "EACCES"].contains(&code.as_str()), "{code}");
+        assert!(inside.is_file());
+        assert!(!outside.exists());
+        assert!(!process.exited());
+        process.stop(&[]).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn session_grants_are_logged_before_acl_and_revoked_on_stop() {
+        use crate::execution::sandbox::windows::{profile_exists, session_has_allow_ace};
+        use crate::mcp::grants::GrantLog;
+
+        let fixture = Fixture::new();
+        let logs = fixture.outside.join("grants");
+        let session = Uuid::new_v4();
+        let mut log = GrantLog::create(&logs, session).unwrap();
+        let (program, args) = runner(&fixture);
+        let process = sandboxed(fixture.start(
+            session,
+            &program,
+            &args,
+            &mut |path| {
+                assert!(
+                    !session_has_allow_ace(path, session),
+                    "{path:?} applied first"
+                );
+                log.record(path)
+            },
+            &|reason| panic!("asked to run unsandboxed: {reason}"),
+        ));
+        let logged: Vec<String> = log.paths().to_vec();
+        for dir in [&fixture.data, &fixture.temp] {
+            assert!(
+                logged.contains(&dir.to_str().unwrap().to_owned()),
+                "{logged:?}"
+            );
+        }
+        let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap())
+            .canonicalize()
+            .unwrap();
+        let toolchain = home.join(".cargo").join("bin");
+        if toolchain.canonicalize().is_ok_and(|path| path == toolchain) {
+            assert!(
+                logged.contains(&toolchain.to_str().unwrap().to_owned()),
+                "{logged:?}"
+            );
+        }
+        for path in &logged {
+            assert!(session_has_allow_ace(Path::new(path), session), "{path}");
+        }
+        assert!(profile_exists(session));
+        process.stop(&logged).unwrap();
+        for path in &logged {
+            assert!(!session_has_allow_ace(Path::new(path), session), "{path}");
+        }
+        assert!(!profile_exists(session));
+        log.finish().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn crash_recovery_revokes_session_grants() {
+        use crate::execution::sandbox::windows::{profile_exists, session_has_allow_ace};
+        use crate::mcp::grants::{recover_stale, GrantLog};
+
+        let fixture = Fixture::new();
+        let logs = fixture.outside.join("grants");
+        let session = Uuid::new_v4();
+        let mut log = GrantLog::create(&logs, session).unwrap();
+        let (program, args) = runner(&fixture);
+        let mut process = sandboxed(fixture.start(
+            session,
+            &program,
+            &args,
+            &mut |path| log.record(path),
+            &|reason| panic!("asked to run unsandboxed: {reason}"),
+        ));
+        let logged: Vec<String> = log.paths().to_vec();
+        // A crash: the server ends (its stdin closes), but no stop or drop runs and the log
+        // stays behind.
+        drop(process.take_io());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !process.exited() {
+            assert!(std::time::Instant::now() < deadline, "server did not exit");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::mem::forget(process);
+        std::mem::forget(log);
+        assert!(logged
+            .iter()
+            .all(|path| session_has_allow_ace(Path::new(path), session)));
+        assert!(profile_exists(session));
+
+        assert_eq!(recover_stale(&logs).unwrap(), 1);
+        for path in &logged {
+            assert!(!session_has_allow_ace(Path::new(path), session), "{path}");
+        }
+        assert!(!profile_exists(session));
+        assert!(!logs.join(format!("{session}.json")).exists());
     }
 }

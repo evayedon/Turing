@@ -356,6 +356,25 @@ pub(super) fn revoke(task: Uuid, grants: &[String]) -> io::Result<()> {
     failure.map_or(Ok(()), Err)
 }
 
+/// Canonical `(root, temp, home)`, refusing layouts where one contains another.
+fn layout(
+    root: &Path,
+    temp: &Path,
+    home: Option<&Path>,
+) -> io::Result<(PathBuf, PathBuf, PathBuf)> {
+    let root = root.canonicalize()?;
+    let temp = temp.canonicalize()?;
+    let home = home.ok_or_else(invalid)?.canonicalize()?;
+    if root.starts_with(&temp)
+        || temp.starts_with(&root)
+        || home.starts_with(&root)
+        || home.starts_with(&temp)
+    {
+        return Err(invalid());
+    }
+    Ok((root, temp, home))
+}
+
 pub(super) struct Policy {
     task: Uuid,
     sid: Sid,
@@ -364,6 +383,8 @@ pub(super) struct Policy {
     temp: PathBuf,
     program: PathBuf,
     network: bool,
+    /// An MCP server's policy, which only a server start may use.
+    pub(super) server: bool,
 }
 
 impl Drop for Policy {
@@ -390,16 +411,7 @@ impl Policy {
         program: &Path,
         network: bool,
     ) -> io::Result<Self> {
-        let workspace = workspace.canonicalize()?;
-        let temp = temp.canonicalize()?;
-        let home = home.ok_or_else(invalid)?.canonicalize()?;
-        if workspace.starts_with(&temp)
-            || temp.starts_with(&workspace)
-            || home.starts_with(&workspace)
-            || home.starts_with(&temp)
-        {
-            return Err(invalid());
-        }
+        let (workspace, temp, home) = layout(workspace, temp, home)?;
         let program = program.canonicalize()?;
         if !super::secret_entries(&workspace)?.is_empty() {
             return Err(io::Error::new(
@@ -411,9 +423,42 @@ impl Policy {
         if file_id(root.as_raw_handle())? != file_id(cwd.as_raw_handle())? {
             return Err(invalid());
         }
+        let mut policy = Self::create(task, workspace, temp, program, network, false)?;
+        policy.grant_all(root, &home, record)?;
+        Ok(policy)
+    }
+
+    /// A long-lived MCP server's container, named after `session`. Its data directory takes
+    /// the workspace's place. The data directory is Turing's own (`McpStore::data_dir`) and
+    /// holds no user secrets, so it needs no secret scan. The workspace is never granted:
+    /// Windows cannot keep secrets or `.git` out of an inherited grant, and the store refuses
+    /// such a grant here. Network is always on, and shared caches stay read-only.
+    pub(super) fn for_server(
+        session: Uuid,
+        profile: &super::ServerProfile,
+        home: Option<&Path>,
+        program: &Path,
+        record: &mut dyn FnMut(&Path) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let (data, temp, home) = layout(profile.data, profile.temp, home)?;
+        let program = program.canonicalize()?;
+        let root = grant_handle(&data)?;
+        let mut policy = Self::create(session, data, temp, program, true, true)?;
+        policy.grant_all(root, &home, record)?;
+        Ok(policy)
+    }
+
+    fn create(
+        task: Uuid,
+        workspace: PathBuf,
+        temp: PathBuf,
+        program: PathBuf,
+        network: bool,
+        server: bool,
+    ) -> io::Result<Self> {
         let name = profile_name(task);
         let mut sid = Sid(null_mut());
-        // The caller creates the task checkpoint before calling this method.
+        // The caller logs the task or session before calling this method.
         let created = unsafe {
             CreateAppContainerProfile(
                 name.as_ptr(),
@@ -428,36 +473,52 @@ impl Policy {
             Err(e) if e.raw_os_error() == Some(ERROR_ALREADY_EXISTS as i32) => return Err(e),
             result => result?,
         }
-        let mut policy = Self {
+        Ok(Self {
             task,
             sid,
             grants: Vec::new(),
-            workspace: workspace.clone(),
-            temp: temp.clone(),
-            program: program.clone(),
+            workspace,
+            temp,
+            program,
             network,
-        };
-        policy.grant(&workspace, root, Ace::Allow(WRITE), record)?;
-        policy.grant(&temp, grant_handle(&temp)?, Ace::Allow(WRITE), record)?;
+            server,
+        })
+    }
+
+    /// Grants the root (`root` is its handle), temp, the toolchains and the program file.
+    fn grant_all(
+        &mut self,
+        root: File,
+        home: &Path,
+        record: &mut dyn FnMut(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let (workspace, temp, program) = (
+            self.workspace.clone(),
+            self.temp.clone(),
+            self.program.clone(),
+        );
+        self.grant(&workspace, root, Ace::Allow(WRITE), record)?;
+        self.grant(&temp, grant_handle(&temp)?, Ace::Allow(WRITE), record)?;
 
         for suffix in TOOLCHAINS {
             let path = home.join(suffix);
             if path.starts_with(&workspace) || path.starts_with(&temp) {
                 continue;
             }
-            let rights = if network && CACHE_WRITES.contains(suffix) {
+            // Servers never write shared caches: they could plant code other runs execute.
+            let rights = if self.network && !self.server && CACHE_WRITES.contains(suffix) {
                 WRITE
             } else {
                 READ
             };
             if path.canonicalize().is_ok_and(|canonical| canonical == path) {
-                policy.grant(&path, grant_handle(&path)?, Ace::Allow(rights), record)?;
+                self.grant(&path, grant_handle(&path)?, Ace::Allow(rights), record)?;
             }
         }
-        if grants_program_file(&program, &workspace, &temp, &home) {
-            policy.grant(&program, grant_handle(&program)?, Ace::Allow(READ), record)?;
+        if grants_program_file(&program, &workspace, &temp, home) {
+            self.grant(&program, grant_handle(&program)?, Ace::Allow(READ), record)?;
         }
-        Ok(policy)
+        Ok(())
     }
 
     fn grant(
@@ -504,12 +565,30 @@ impl Policy {
                 })
     }
 
+    /// Runs to completion with stdin closed.
     pub(super) fn spawn(&self, command: &Command) -> io::Result<ContainerChild> {
+        let PipedContainerChild {
+            process,
+            stdin,
+            stdout,
+            stderr,
+            job,
+        } = self.spawn_piped(command)?;
+        drop(stdin);
+        Ok(ContainerChild {
+            process,
+            stdout,
+            stderr,
+            job,
+        })
+    }
+
+    /// Starts `command` in the container and keeps the write end of its stdin.
+    pub(super) fn spawn_piped(&self, command: &Command) -> io::Result<PipedContainerChild> {
         let (program, mut line) = command_line(&self.program, command)?;
         let cwd = wide(self.workspace.as_os_str());
         let environment = environment_block(command)?;
         let (stdin, stdin_writer) = pipe()?;
-        drop(stdin_writer);
         let (stdout, stdout_writer) = pipe()?;
         let (stderr, stderr_writer) = pipe()?;
         let mut handles = [
@@ -600,8 +679,9 @@ impl Policy {
         if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
             return Err(io::Error::last_os_error());
         }
-        Ok(ContainerChild {
+        Ok(PipedContainerChild {
             process,
+            stdin: stdin_writer,
             stdout,
             stderr,
             job,
@@ -662,6 +742,22 @@ pub(crate) struct ContainerChild {
     pub(crate) stdout: File,
     pub(crate) stderr: File,
     pub(crate) job: ProcessGuard,
+}
+
+pub(crate) struct PipedContainerChild {
+    pub(crate) process: OwnedHandle,
+    pub(crate) stdin: File,
+    pub(crate) stdout: File,
+    pub(crate) stderr: File,
+    pub(crate) job: ProcessGuard,
+}
+
+/// Kills `process` (its job should be terminated first, for the tree) and waits for it.
+pub(crate) fn terminate(process: &OwnedHandle) {
+    unsafe {
+        TerminateProcess(process.as_raw_handle(), 1);
+        WaitForSingleObject(process.as_raw_handle(), INFINITE);
+    }
 }
 
 pub(crate) fn try_wait(process: &OwnedHandle) -> io::Result<Option<ExitStatus>> {
@@ -784,6 +880,76 @@ fn command_line(program: &Path, command: &Command) -> io::Result<(Vec<u16>, Vec<
 }
 
 #[cfg(test)]
+fn has_allow_ace(path: &Path, sid: PSID) -> bool {
+    has_ace(path, sid, 0)
+}
+
+#[cfg(test)]
+/// `kind` is the ACE type: 0 allows, 1 denies.
+fn has_ace(path: &Path, sid: PSID, kind: u8) -> bool {
+    let file = grant_handle(path).unwrap();
+    let mut descriptor = LocalBuffer(null_mut());
+    let mut acl = null_mut();
+    unsafe {
+        win32(GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut acl,
+            null_mut(),
+            &mut descriptor.0,
+        ))
+        .unwrap();
+        (0..u32::from((*acl).AceCount)).any(|index| {
+            let mut entry = null_mut();
+            assert_ne!(GetAce(acl, index, &mut entry), 0);
+            let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
+            (*ace).Header.AceType == kind && EqualSid((&raw mut (*ace).SidStart).cast(), sid) != 0
+        })
+    }
+}
+
+/// Whether `path` holds an allow entry for `session`'s AppContainer.
+#[cfg(test)]
+pub(crate) fn session_has_allow_ace(path: &Path, session: Uuid) -> bool {
+    let mut sid = Sid(null_mut());
+    hresult(unsafe {
+        DeriveAppContainerSidFromAppContainerName(profile_name(session).as_ptr(), &mut sid.0)
+    })
+    .unwrap();
+    has_allow_ace(path, sid.0)
+}
+
+/// Whether `session`'s AppContainer profile exists. Leaves no profile behind.
+#[cfg(test)]
+pub(crate) fn profile_exists(session: Uuid) -> bool {
+    let name = profile_name(session);
+    let mut sid = Sid(null_mut());
+    let created = unsafe {
+        CreateAppContainerProfile(
+            name.as_ptr(),
+            name.as_ptr(),
+            name.as_ptr(),
+            null(),
+            0,
+            &mut sid.0,
+        )
+    };
+    match hresult(created) {
+        Ok(()) => {
+            unsafe { DeleteAppContainerProfile(name.as_ptr()) };
+            false
+        }
+        Err(error) => {
+            assert_eq!(error.raw_os_error(), Some(ERROR_ALREADY_EXISTS as i32));
+            true
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use cap_std::ambient_authority;
@@ -816,37 +982,6 @@ mod tests {
             assert!(command_line(program, Command::new(program).arg(argument)).is_err());
         }
         assert!(command_line(program, Command::new(program).arg("a")).is_ok());
-    }
-
-    fn has_allow_ace(path: &Path, sid: PSID) -> bool {
-        has_ace(path, sid, 0)
-    }
-
-    /// `kind` is the ACE type: 0 allows, 1 denies.
-    fn has_ace(path: &Path, sid: PSID, kind: u8) -> bool {
-        let file = grant_handle(path).unwrap();
-        let mut descriptor = LocalBuffer(null_mut());
-        let mut acl = null_mut();
-        unsafe {
-            win32(GetSecurityInfo(
-                file.as_raw_handle(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                &mut acl,
-                null_mut(),
-                &mut descriptor.0,
-            ))
-            .unwrap();
-            (0..u32::from((*acl).AceCount)).any(|index| {
-                let mut entry = null_mut();
-                assert_ne!(GetAce(acl, index, &mut entry), 0);
-                let ace = entry.cast::<ACCESS_ALLOWED_ACE>();
-                (*ace).Header.AceType == kind
-                    && EqualSid((&raw mut (*ace).SidStart).cast(), sid) != 0
-            })
-        }
     }
 
     struct Fixture {
