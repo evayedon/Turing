@@ -1239,6 +1239,73 @@ The [native v0.3 acceptance checklist](testing/v0.3-acceptance.md) is the
 release gate. Three-platform CI covers automated tests and native lifecycle
 smoke checks.
 
+### MCP and extensions (v0.4)
+
+_Implemented progressively by the v0.4 plan; this section describes the target
+design and may run ahead of the code until the plan completes._
+
+The MCP client runs in the Rust host through rmcp (SAD ADR-012). An MCP tool
+call is a policy-gate action. Extensions are declarative data only (themes,
+palette commands, snippets, language associations); there is no extension code
+or VS Code extension host, so ADR-007 stays deferred.
+
+Modules under `apps/desktop/src-tauri/src/`:
+
+- `mcp.rs` holds `McpError`, the limits, and `McpService` (per-window sessions,
+  lifecycle, stop on close). `mcp/store.rs` holds server definitions,
+  per-workspace tool rules, the tool cache and data directories.
+- `mcp/secrets.rs`, `mcp/url.rs`, `mcp/redact.rs` handle named secrets, remote
+  URL validation and output redaction. `mcp/grants.rs` keeps the durable session
+  grant log and recovers stale grants.
+- `mcp/client.rs` is the rmcp connection (stdio bridge, streamable HTTP, init
+  timeout, list and call). `mcp/tools.rs` holds tool identity, rules and the
+  suggested rule. `mcp/import.rs` parses Claude Desktop, Cursor and VS Code
+  `mcp.json` into proposals for review. `mcp/approval.rs` owns native dialogs.
+- `execution/session.rs` runs a long-lived sandboxed process with piped stdio.
+  `execution/sandbox.rs` adds a server profile beside the v0.3 test profile.
+- `agent/mcp.rs` and `agent/task/mcp_tools.rs` expose the tool snapshot to the
+  agent loop and run MCP calls inside it.
+- `extensions.rs` with `extensions/{manifest,theme,install}.rs` validates and
+  installs declarative extensions.
+
+Tool rules are `Off`, `Ask` (default) and `Allow`, stored per workspace and
+server definition. Server annotations only suggest a rule. A local server that
+runs without a sandbox is capped at `Ask`. Every networked server is named in the
+task-start consent. Rust owns every approval dialog (save, Allow, access grant,
+unsandboxed start, remove, extension install).
+
+App data under `<app_local_data_dir>`:
+
+- `mcp/servers.json`, `mcp/workspaces/<workspace-key>.json`,
+  `mcp/cache/<server-id>.json`, `mcp/data/<server-id>/`,
+  `mcp/grants/<session-id>.json`
+- `extensions/`
+
+Every env value and HTTP header value is a named secret in the OS credential
+store, service `dev.turingcore.ide`, account `mcp:<server-id>:<env|header>:<name>`.
+Definitions, caches, logs and the model never contain secret values.
+
+Workspace access is `None` by default. A grant is offered only where the sandbox
+can exclude `.git`, secret paths and hook-manager paths, including files created
+later:
+
+| OS      | Workspace grant | Reason                                                       |
+| ------- | --------------- | ------------------------------------------------------------ |
+| macOS   | Available       | `sandbox-exec` denies those paths by rule                    |
+| Linux   | Unavailable     | Landlock cannot deny a subpath; bubblewrap masks only extant |
+| Windows | Unavailable     | ACLs cannot reliably exclude descendants                     |
+
+Content-based secret detection cannot be enforced by any sandbox, and the grant
+dialog says so. The v0.3 Windows AppContainer limits also apply to servers: it
+is unavailable for Git workspaces, Node-family programs and workspaces with
+secret files, which fall back to per-run approval.
+
+The one new dependency is `rmcp` (client, async-rw and streamable-HTTP
+transports), because hand-writing the MCP protocol, session and transport
+handling is larger and riskier than adopting it. Turing spawns the sandboxed
+process itself and hands rmcp the pipes. `.zip` extension installs are deferred
+(and so is the `zip` crate); v0.4 installs from a folder only.
+
 ### Model availability
 
 The model picker shows whether each Ask model can answer before a request is

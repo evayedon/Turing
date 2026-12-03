@@ -79,13 +79,15 @@ Provider interface concept: listModels(), generate(request) as a stream, cancel(
 
 Native-first, permissioned and versioned extension SDK. MCP adapters activate selectively. VS Code compatibility requires a dedicated host/API implementation and incremental validation; Monaco alone is insufficient.
 
+**ADR-012 (v0.4):** the MCP client runs in the Rust host through rmcp. MCP tool calls are a policy-gate action. Extensions are declarative data only, so ADR-007 (extension runtime) stays deferred.
+
 ## 13. Distribution and diagnostics
 
 Windows: signed installer/package. macOS: signed/notarized application. Linux: packaging format after validation. Build and test per supported architecture; verify release integrity. Package Python service per OS; local model weights are configured separately. Structured diagnostics, redaction and optional telemetry.
 
 ## 14. Architecture decision records
 
-ADR-001 Tauri/React/Rust; ADR-002 AI service lifecycle/IPC; ADR-003 SQLite migrations; ADR-004 permissions; ADR-005 model interface; ADR-006 context/graph; ADR-007 extension runtime; ADR-008 packaging/updates; ADR-009 licensing; ADR-010 LSP/DAP support; ADR-011 Rust agent loop for v0.3 (supersedes the Python agent runtime).
+ADR-001 Tauri/React/Rust; ADR-002 AI service lifecycle/IPC; ADR-003 SQLite migrations; ADR-004 permissions; ADR-005 model interface; ADR-006 context/graph; ADR-007 extension runtime; ADR-008 packaging/updates; ADR-009 licensing; ADR-010 LSP/DAP support; ADR-011 Rust agent loop for v0.3 (supersedes the Python agent runtime); ADR-012 Rust MCP client for v0.4 (rmcp).
 
 ## 15. Implementation stages
 
@@ -94,7 +96,7 @@ ADR-001 Tauri/React/Rust; ADR-002 AI service lifecycle/IPC; ADR-003 SQLite migra
 3. Terminal, Git, initial LSP/debugging.
 4. AI runtime, model adapters, indexing.
 5. Supervised agent and rollback (v0.3: Rust agent loop, ADR-011).
-6. Extensions, MCP, memory and evaluations.
+6. Extensions, MCP, memory and evaluations (v0.4: MCP and declarative extensions).
 7. Production hardening across platforms.
 
 ## 16. Architecture readiness

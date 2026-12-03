@@ -4,7 +4,7 @@
 
 Turing is a cross-platform, AI-native IDE with a professional editor and the **Turing Nebula** dark workbench. Build a dependable, secure IDE foundation before adding AI features.
 
-**Current phase:** Turing **v0.3 Alpha: Supervised Agent** (Agent mode with plan approval, checkpointed edits, sandboxed tests, review with Keep/Roll back). v0.2 is implemented; v0.3 acceptance requires `docs/testing/v0.3-acceptance.md` on native builds. Do not assume a milestone is accepted solely because code was generated.
+**Current phase:** Turing **v0.4 Alpha: Ecosystem (MCP first)** (MCP servers over stdio and HTTP with per-workspace tool rules behind the agent policy gate, a declarative extension foundation, and a VS Code compatibility report). v0.3 is implemented; v0.4 acceptance requires `docs/testing/v0.4-acceptance.md` on native builds. Do not assume a milestone is accepted solely because code was generated.
 
 ## Stack and repository
 
@@ -12,6 +12,7 @@ Turing is a cross-platform, AI-native IDE with a professional editor and the **T
 - **Package management:** pnpm workspaces. Use the existing lockfile and package scripts.
 - **Layout:** `apps/desktop` (React UI and `src-tauri` native host), `packages/contracts` (typed boundaries), `packages/design-system` (Nebula tokens), `docs` (specifications), `.github/workflows` (CI).
 - **AI (v0.2/v0.3):** Rust owns Ask inference and the v0.3 agent loop (ADR-011) through OpenAI-compatible endpoints: local llama-server on `127.0.0.1:8080` and Qwen3-Coder via OpenRouter. Keys live in the OS credential store. Cloud requests need per-request user consent.
+- **MCP (v0.4):** Rust owns the MCP client (rmcp, ADR-012). Local servers run sandboxed with piped stdio, and MCP secrets live in the OS credential store.
 - Future phases may add Python, extensions, and SQLite persistence. Do not introduce these ahead of their planned work packages.
 
 ## Source of truth and context use
@@ -60,6 +61,6 @@ The security, architecture, quality, and Git requirements in this file apply thr
 
 ## Scope and Git discipline
 
-- Implement **only the requested work package**. Do not preemptively implement Edit Mode, Supervised Agent Mode, extensions/MCP, learning beyond local preferences and feedback, debugging, or other features outside the active task.
+- Implement **only the requested work package**. Do not preemptively implement Edit Mode, Supervised Agent Mode, extension code execution or a VS Code extension host, MCP OAuth, learning beyond local preferences and feedback, debugging, or other features outside the active task.
 - Preserve unrelated work. Obtain explicit user approval for destructive changes outside the approved scope. Never commit, push, create releases, or modify remote repositories without **explicit user approval**.
 - Before handoff, show a concise change summary and any decisions requiring review.
