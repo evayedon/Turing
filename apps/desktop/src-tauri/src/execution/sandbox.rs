@@ -464,7 +464,8 @@ pub(crate) fn hook_entries(workspace: &Path) -> io::Result<(BTreeSet<PathBuf>, B
 }
 
 /// Every real file and directory with a [`secret_entry`] name in the workspace, not descending
-/// into secret directories. The AppContainer policy has already refused reparse points.
+/// into secret directories or dependency directories. Links are skipped (AppContainer refuses
+/// reparse points separately).
 #[cfg(windows)]
 fn secret_entries(workspace: &Path) -> io::Result<Vec<PathBuf>> {
     let (mut found, mut directories) = (Vec::new(), vec![workspace.to_path_buf()]);
@@ -708,13 +709,17 @@ pub(crate) fn preview_for_program(
     #[cfg(windows)]
     {
         let _ = (temp, home, network);
-        // The same read-only walk the AppContainer policy makes before granting anything.
-        match workspace
-            .canonicalize()
-            .and_then(|root| windows::check_inheritance_scope(&root))
-        {
-            Ok(git) if git.is_empty() => Ok("Windows AppContainer"),
-            Ok(_) => Err(windows::GIT_UNPROTECTED),
+        // The same read-only walks the AppContainer policy makes before granting anything.
+        let scope = workspace.canonicalize().and_then(|root| {
+            Ok((
+                windows::check_inheritance_scope(&root)?,
+                secret_entries(&root)?,
+            ))
+        });
+        match scope {
+            Ok((git, _)) if !git.is_empty() => Err(windows::GIT_UNPROTECTED),
+            Ok((_, secrets)) if !secrets.is_empty() => Err(windows::SECRETS_UNPROTECTED),
+            Ok(_) => Ok("Windows AppContainer"),
             Err(_) => {
                 Err("AppContainer cannot isolate this workspace (links or unreadable entries)")
             }
@@ -840,9 +845,13 @@ impl Sandbox {
                 Err(error) => {
                     #[cfg(test)]
                     eprintln!("AppContainer self-check: {error}");
-                    #[cfg(not(test))]
-                    let _ = error;
-                    Availability::Unavailable("AppContainer could not run the verification program")
+                    // A layout the container cannot protect is named; anything else is generic.
+                    let reason = [windows::GIT_UNPROTECTED, windows::SECRETS_UNPROTECTED]
+                        .into_iter()
+                        .find(|reason| error.to_string() == *reason);
+                    Availability::Unavailable(
+                        reason.unwrap_or("AppContainer could not run the verification program"),
+                    )
                 }
             }
         }
@@ -1943,6 +1952,7 @@ mod conformance {
     /// Acceptance §6: a sandboxed test cannot read secret files, Git config or credentials in
     /// the workspace, even by renaming, linking or moving a parent first.
     #[test]
+    #[cfg_attr(windows, allow(unreachable_code))]
     fn secret_files_are_hidden_from_sandboxed_tests() {
         let fixture = Fixture::new();
         let mut secrets = vec![
@@ -1961,6 +1971,23 @@ mod conformance {
             let path = fixture.workspace.join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, "SECRET_TOKEN=do-not-send").unwrap();
+        }
+        // AppContainer cannot make a file under the workspace grant unreadable (see
+        // `windows::SECRETS_UNPROTECTED`), so it must refuse rather than run with a leak.
+        #[cfg(windows)]
+        {
+            assert_eq!(detect_reason(&fixture), Some(windows::SECRETS_UNPROTECTED));
+            assert_eq!(
+                preview_for_program(
+                    &fixture.workspace,
+                    &fixture.temp,
+                    Some(&fixture.home),
+                    Path::new("tool.exe"),
+                    false,
+                ),
+                Err(windows::SECRETS_UNPROTECTED)
+            );
+            return;
         }
         let Some(sandbox) = fixture.detect(false) else {
             return;
@@ -1991,7 +2018,12 @@ mod conformance {
         let args: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
         let result = fixture.run(&sandbox, false, script, &args);
         assert_eq!(result.exit_code, Some(0), "{}", result.stderr);
-        assert!(!result.stdout.contains("LEAK"), "{}", result.stdout);
+        assert!(
+            !result.stdout.contains("LEAK"),
+            "{} ran with readable secrets:\n{}",
+            sandbox.label(),
+            result.stdout
+        );
         assert!(
             result.stdout.contains("ok SECRET_TOKEN=do-not-send"),
             "{}",

@@ -1228,8 +1228,9 @@ starts. Each unsandboxed run requires its own native approval.
   (renaming, hard-linking), and protects their ancestor directories from
   renaming. bubblewrap mounts an empty device over each file and an empty
   read-only tmpfs over each directory. Landlock cannot carve them out, so a
-  workspace with any is unavailable under Landlock. AppContainer adds a
-  logged, revoked deny ACE for the container to each one. A Git command run
+  workspace with any is unavailable under Landlock. AppContainer's access
+  check ignores deny entries for the container, so Windows reports the
+  sandbox unavailable for such a workspace (per-run approval). A Git command run
   by a sandboxed test cannot read the repository config.
 - Network is off by default. With network enabled, supported toolchain
   download caches can be writable. The allowlist is platform-specific.

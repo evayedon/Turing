@@ -21,8 +21,8 @@ use windows_sys::Win32::{
     },
     Security::{
         Authorization::{
-            GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo, DENY_ACCESS, EXPLICIT_ACCESS_W,
-            GRANT_ACCESS, SE_FILE_OBJECT, TRUSTEE_IS_SID,
+            GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo, EXPLICIT_ACCESS_W, GRANT_ACCESS,
+            SE_FILE_OBJECT, TRUSTEE_IS_SID,
         },
         CreateWellKnownSid, DeleteAce, EqualSid, FreeSid, GetAce,
         Isolation::{
@@ -35,10 +35,10 @@ use windows_sys::Win32::{
     },
     Storage::FileSystem::{
         GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION, DELETE,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_EXECUTE, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, READ_CONTROL, WRITE_DAC,
+        FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        READ_CONTROL, WRITE_DAC,
     },
     System::{
         Pipes::CreatePipe,
@@ -77,16 +77,10 @@ const CACHE_WRITES: &[&str] = &[
     "AppData/Local/pip/Cache",
 ];
 
-/// Denied on secret files and directories: their contents, extended attributes and, for a
-/// directory, listing and traversal. Metadata stays readable so a tree walk does not fail.
-const SECRET_DENY: u32 = FILE_READ_DATA | FILE_READ_EA | FILE_EXECUTE;
-
 #[derive(Clone, Copy)]
 enum Ace {
     /// Inherited by every child of a directory.
     Allow(u32),
-    /// An explicit deny, inherited like `Allow`; it wins over the inherited workspace grant.
-    Deny(u32),
     /// Removes every explicit entry for the SID.
     Revoke,
 }
@@ -205,6 +199,12 @@ fn final_path(handle: HANDLE) -> io::Result<PathBuf> {
 pub(super) const GIT_UNPROTECTED: &str =
     "AppContainer cannot protect Git or hook metadata inside this workspace";
 
+/// The AppContainer access check ignores deny entries for the container's SID (only the
+/// user pass honors deny ACEs), so a file under the inherited workspace grant cannot be made
+/// unreadable. A workspace with secret files therefore runs only after per-run approval.
+pub(super) const SECRETS_UNPROTECTED: &str =
+    "AppContainer cannot hide secret files in this workspace from tests";
+
 /// Returns every entry with a protected Git or hook name below `root`. Reads only.
 pub(super) fn check_inheritance_scope(root: &Path) -> io::Result<Vec<PathBuf>> {
     // Inheritable DACL changes can affect existing children. Reject links
@@ -292,14 +292,12 @@ fn acl(file: &File, sid: PSID, ace: Ace) -> io::Result<()> {
             ))
         };
     }
-    let (rights, mode) = match ace {
-        Ace::Allow(rights) => (rights, GRANT_ACCESS),
-        Ace::Deny(rights) => (rights, DENY_ACCESS),
-        Ace::Revoke => return Err(invalid()),
+    let Ace::Allow(rights) = ace else {
+        return Err(invalid());
     };
     let mut entry = EXPLICIT_ACCESS_W {
         grfAccessPermissions: rights,
-        grfAccessMode: mode,
+        grfAccessMode: GRANT_ACCESS,
         grfInheritance: if file.metadata()?.is_dir() {
             SUB_CONTAINERS_AND_OBJECTS_INHERIT
         } else {
@@ -401,6 +399,12 @@ impl Policy {
             return Err(invalid());
         }
         let program = program.canonicalize()?;
+        if !super::secret_entries(&workspace)?.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                SECRETS_UNPROTECTED,
+            ));
+        }
         let root = grant_handle(&workspace)?;
         if file_id(root.as_raw_handle())? != file_id(cwd.as_raw_handle())? {
             return Err(invalid());
@@ -432,11 +436,6 @@ impl Policy {
             network,
         };
         policy.grant(&workspace, root, Ace::Allow(WRITE), record)?;
-        // Logged and revoked like a grant. The held handle (no delete sharing) also keeps each
-        // secret from being renamed while the sandbox lives; a hard link shares its ACL.
-        for path in super::secret_entries(&workspace)? {
-            policy.grant(&path, grant_handle(&path)?, Ace::Deny(SECRET_DENY), record)?;
-        }
         policy.grant(&temp, grant_handle(&temp)?, Ace::Allow(WRITE), record)?;
 
         for suffix in TOOLCHAINS {
@@ -1041,44 +1040,29 @@ mod tests {
     }
 
     #[test]
-    fn secret_entries_get_a_logged_deny_ace_that_revocation_removes() {
-        let fixture = Fixture::new();
-        let task = Uuid::new_v4();
-        for file in [".env", "secrets/db.txt", "src/ok.txt"] {
-            let path = fixture.workspace.join(file);
+    fn refuses_a_workspace_with_secret_files_before_granting_access() {
+        for entry in [
+            ".env",
+            "config/.env.local",
+            "secrets/db.txt",
+            ".kube/config",
+        ] {
+            let fixture = Fixture::new();
+            let path = fixture.workspace.join(entry);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, "SECRET_TOKEN=do-not-send").unwrap();
-        }
-        let mut recorded = Vec::new();
-        let mut policy = std::mem::ManuallyDrop::new(
-            fixture
-                .policy(task, &mut |path| {
-                    recorded.push(path.to_str().unwrap().to_owned());
+            fs::write(&path, "SECRET_TOKEN=do-not-send").unwrap();
+            let mut grants = Vec::new();
+            let error = fixture
+                .policy(Uuid::new_v4(), &mut |path| {
+                    grants.push(path.to_path_buf());
                     Ok(())
                 })
-                .unwrap(),
-        );
-        let sid = policy.sid.0;
-        for hidden in [".env", "secrets", "secrets/db.txt"] {
-            assert!(has_ace(&fixture.workspace.join(hidden), sid, 1), "{hidden}");
+                .err()
+                .unwrap_or_else(|| panic!("{entry}: sandbox would run with a readable secret"));
+            assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{entry}");
+            assert_eq!(error.to_string(), SECRETS_UNPROTECTED, "{entry}");
+            assert!(grants.is_empty(), "{entry}");
         }
-        assert!(!has_ace(&fixture.workspace.join("src/ok.txt"), sid, 1));
-        for logged in [".env", "secrets"] {
-            let path = fixture.workspace.join(logged);
-            assert!(
-                recorded.contains(&path.to_str().unwrap().to_owned()),
-                "{logged}"
-            );
-        }
-        policy.grants.clear();
-        revoke(task, &recorded).unwrap();
-        for hidden in [".env", "secrets", "secrets/db.txt"] {
-            assert!(
-                !has_ace(&fixture.workspace.join(hidden), sid, 1),
-                "{hidden}"
-            );
-        }
-        unsafe { std::mem::ManuallyDrop::drop(&mut policy) };
     }
 
     #[test]
