@@ -10,7 +10,7 @@ use std::{
 };
 
 #[cfg(unix)]
-fn prepare(command: &mut Command, cwd: &Dir, _: &Path) {
+pub(super) fn prepare(command: &mut Command, cwd: &Dir, _: &Path) {
     use std::os::{fd::AsRawFd, unix::process::CommandExt};
     let fd = cwd.as_raw_fd();
     command.process_group(0);
@@ -33,7 +33,7 @@ fn prepare(command: &mut Command, cwd: &Dir, _: &Path) {
 }
 
 #[cfg(windows)]
-fn prepare(command: &mut Command, _: &Dir, cwd_path: &Path) {
+pub(super) fn prepare(command: &mut Command, _: &Dir, cwd_path: &Path) {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
     command

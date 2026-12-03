@@ -74,6 +74,94 @@ pub(crate) fn detect_for_program(
     Sandbox::detect(cwd, workspace, temp, home, program, network, grants)
 }
 
+/// What a long-lived MCP server may touch. Its data directory takes the place a workspace has
+/// in a test run: working directory and, with `temp`, the only writable place. The network is
+/// always on.
+pub(crate) struct ServerProfile<'a> {
+    #[cfg_attr(windows, allow(dead_code))] // Task 4 reads it on Windows.
+    pub data: &'a Path,
+    pub temp: &'a Path,
+    /// shortcut: a grant opens nothing yet (fails closed); Task 8 adds the macOS workspace rules.
+    #[allow(dead_code)]
+    pub workspace: Option<(&'a Path, crate::mcp::store::WorkspaceAccess)>,
+}
+
+/// shortcut: Windows servers always need the unsandboxed start approval until Task 4.
+#[cfg(windows)]
+const WINDOWS_SERVER_PENDING: &str = "The Windows server sandbox is not available yet";
+
+/// The one decision on whether a server `program` runs sandboxed. The v0.3 `--version`
+/// self-check runs first; a program that rejects `--version` passes if it runs `args` (its
+/// own server command) to a clean exit with stdin closed.
+pub(crate) fn detect_for_server(
+    profile: &ServerProfile,
+    home: Option<&Path>,
+    program: &Path,
+    args: &[String],
+    grants: TaskGrants<'_>,
+) -> Availability {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let Ok(cwd) =
+            cap_std::fs::Dir::open_ambient_dir(profile.data, cap_std::ambient_authority())
+        else {
+            return Availability::Unavailable(platform::UNAVAILABLE);
+        };
+        let (data, temp) = (profile.data, profile.temp);
+        match Sandbox::detect(&cwd, data, temp, home, program, true, grants) {
+            Availability::Unavailable(platform::UNAVAILABLE) => {
+                platform::policies(data, temp, home, program, true)
+                    .find_map(|policy| {
+                        Sandbox::self_check(policy, &cwd, data, temp, program, true, args)
+                    })
+                    .map_or(
+                        Availability::Unavailable(platform::UNAVAILABLE),
+                        Availability::Available,
+                    )
+            }
+            other => other,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (profile, home, args, grants);
+        #[cfg(windows)]
+        return Availability::Unavailable(if node_family(program) {
+            WINDOWS_NODE_UNSANDBOXED
+        } else {
+            WINDOWS_SERVER_PENDING
+        });
+        #[cfg(not(windows))]
+        {
+            let _ = program;
+            Availability::Unavailable("Server isolation is unavailable on this platform")
+        }
+    }
+}
+
+/// What [`detect_for_server`] will decide, without running anything.
+#[cfg_attr(
+    not(all(test, any(target_os = "macos", target_os = "linux"))),
+    allow(dead_code)
+)]
+pub(crate) fn preview_for_server(
+    profile: &ServerProfile,
+    home: Option<&Path>,
+    program: &Path,
+) -> Result<&'static str, &'static str> {
+    #[cfg(windows)]
+    {
+        let _ = (profile, home);
+        Err(if node_family(program) {
+            WINDOWS_NODE_UNSANDBOXED
+        } else {
+            WINDOWS_SERVER_PENDING
+        })
+    }
+    #[cfg(not(windows))]
+    preview_for_program(profile.data, profile.temp, home, program, true)
+}
+
 use super::ExecutionError;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use super::{baseline_env, process, Progress};
@@ -830,27 +918,9 @@ impl Sandbox {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let _ = (grants.task_id, grants.record);
-            use std::{sync::atomic::AtomicBool, time::Duration};
-
-            let probe = |policy: platform::Policy| {
-                if !policy.matches(cwd, workspace, temp, program, network) {
-                    return None;
-                }
-                let mut command = policy.command(cwd, &["--version".into()]).ok()?;
-                let path = std::env::var_os("PATH").unwrap_or_default();
-                baseline_env(&mut command, &path, temp);
-                let status = process::supervise(
-                    &mut command,
-                    cwd,
-                    workspace,
-                    &Progress::new(None),
-                    &AtomicBool::new(false),
-                    false,
-                    Duration::from_secs(20),
-                )
-                .ok()??;
-                status.success().then_some(Self { policy })
-            };
+            let version = ["--version".to_owned()];
+            let probe =
+                |policy| Self::self_check(policy, cwd, workspace, temp, program, network, &version);
             if let Some(reason) = layout_refusal(workspace, temp) {
                 return Availability::Unavailable(reason);
             }
@@ -905,6 +975,56 @@ impl Sandbox {
         {
             let _ = (cwd, workspace, temp, home, program, network, grants);
             Availability::Unavailable("Agent test isolation is unavailable on this platform")
+        }
+    }
+
+    /// Runs `program args` under `policy` to a successful exit, proving the sandbox works here.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn self_check(
+        policy: platform::Policy,
+        cwd: &cap_std::fs::Dir,
+        workspace: &Path,
+        temp: &Path,
+        program: &Path,
+        network: bool,
+        args: &[String],
+    ) -> Option<Self> {
+        use std::{sync::atomic::AtomicBool, time::Duration};
+
+        if !policy.matches(cwd, workspace, temp, program, network) {
+            return None;
+        }
+        let mut command = policy.command(cwd, args).ok()?;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        baseline_env(&mut command, &path, temp);
+        let status = process::supervise(
+            &mut command,
+            cwd,
+            workspace,
+            &Progress::new(None),
+            &AtomicBool::new(false),
+            false,
+            Duration::from_secs(20),
+        )
+        .ok()??;
+        status.success().then_some(Self { policy })
+    }
+
+    /// The sandboxed command for a server [`detect_for_server`] accepted.
+    pub(crate) fn server_command(
+        &self,
+        cwd: &cap_std::fs::Dir,
+        profile: &ServerProfile,
+        program: &Path,
+        args: &[String],
+    ) -> Result<Command, ExecutionError> {
+        #[cfg(not(windows))]
+        return self.command(cwd, profile.data, profile.temp, program, true, args);
+        // shortcut: Task 4 adds the Windows server container.
+        #[cfg(windows)]
+        {
+            let _ = (cwd, profile, program, args);
+            Err(ExecutionError::ProcessUnavailable)
         }
     }
 

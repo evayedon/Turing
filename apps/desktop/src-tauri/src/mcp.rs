@@ -1,5 +1,6 @@
 //! MCP server definitions, secrets, URL rules and redaction (v0.4).
 
+pub(crate) mod grants;
 pub(crate) mod redact;
 pub(crate) mod secrets;
 pub(crate) mod store;

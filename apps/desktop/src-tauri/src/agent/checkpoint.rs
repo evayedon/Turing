@@ -168,7 +168,7 @@ fn task_dir(app_data: &Path, task_id: Uuid) -> PathBuf {
 }
 
 /// Reads a regular, non-symlinked file of at most `limit` bytes.
-pub(super) fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file() || metadata.len() > limit {
         return Err(invalid("invalid checkpoint file"));

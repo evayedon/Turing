@@ -421,7 +421,7 @@ pub(crate) fn redact(line: &str) -> String {
         .collect()
 }
 
-fn capture_stderr(mut stderr: impl Read, logs: &Mutex<VecDeque<String>>) {
+pub(crate) fn capture_stderr(mut stderr: impl Read, logs: &Mutex<VecDeque<String>>) {
     let mut buffer = [0; 4096];
     let mut line = Vec::new();
     let mut truncated = false;
@@ -459,7 +459,7 @@ fn capture_stderr(mut stderr: impl Read, logs: &Mutex<VecDeque<String>>) {
 }
 
 #[cfg(unix)]
-fn has_exited(child: &mut Child) -> bool {
+pub(crate) fn has_exited(child: &mut Child) -> bool {
     let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
     unsafe {
         libc::waitid(
@@ -473,11 +473,11 @@ fn has_exited(child: &mut Child) -> bool {
 }
 
 #[cfg(windows)]
-fn has_exited(child: &mut Child) -> bool {
+pub(crate) fn has_exited(child: &mut Child) -> bool {
     matches!(child.try_wait(), Ok(Some(_)))
 }
 
-fn kill_group(_child: &Child) {
+pub(crate) fn kill_group(_child: &Child) {
     #[cfg(unix)]
     unsafe {
         libc::kill(-(_child.id() as libc::pid_t), libc::SIGKILL);

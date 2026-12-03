@@ -1,6 +1,12 @@
 pub(crate) mod argv;
 mod process;
 pub(crate) mod sandbox;
+// Task 5 is the first caller; until then only the macOS and Linux tests use it.
+#[cfg_attr(
+    not(all(test, any(target_os = "macos", target_os = "linux"))),
+    allow(dead_code)
+)]
+pub(crate) mod session;
 mod toolchain;
 
 use crate::windows::workbench;
