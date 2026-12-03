@@ -55,6 +55,8 @@ pub async fn workspace_open(
             .map_err(|_| WorkspaceError::OutsideWorkspace)?;
         let workspace = service.registry()?.register(window.label(), &path)?;
         resources.agent.detach_unless_workspace(&workspace.id);
+        // Opening a folder replaces the window's workspace, so its servers stop.
+        resources.mcp.stop_all();
         resources.language.revoke(false);
         // Watching is best effort: without it (for example when the OS watch
         // limit is reached) views keep their manual and periodic checks.
@@ -72,6 +74,7 @@ pub async fn workspace_close(window: WebviewWindow, workspace_id: String) -> Res
         registry.close(window.label(), &workspace_id)?;
         drop(registry);
         resources.agent.detach_workspace(&workspace_id);
+        resources.mcp.stop_workspace(&workspace_id);
         resources.language.revoke(false);
         Ok(())
     })

@@ -269,7 +269,23 @@ impl McpStore {
         if definitions.len() == count {
             return Err(McpError::NotFound);
         }
-        write(&self.root, SERVERS, &definitions)
+        write(&self.root, SERVERS, &definitions)?;
+        // The definition is gone first, so a failure below leaves only unreachable files.
+        let mut all: BTreeMap<String, WorkspaceMcp> = read(&self.root.join(WORKSPACES))?;
+        for workspace in all.values_mut() {
+            workspace.servers.remove(&id);
+        }
+        write(&self.root, WORKSPACES, &all)?;
+        let removed = [
+            fs::remove_file(self.root.join("cache").join(format!("{id}.json"))),
+            // Stop the server first: its process writes here.
+            fs::remove_dir_all(self.root.join("data").join(id.to_string())),
+        ];
+        removed
+            .into_iter()
+            .filter_map(Result::err)
+            .find(|error| error.kind() != io::ErrorKind::NotFound)
+            .map_or(Ok(()), |_| Err(McpError::Io))
     }
 
     pub(crate) fn workspace(&self, key: &str) -> Result<WorkspaceMcp, McpError> {
@@ -609,6 +625,43 @@ mod tests {
             let text = std::fs::read_to_string(&file).unwrap();
             assert!(!text.contains("ghp_secretvalue1") && !text.contains("header-secret-2"));
         }
+    }
+
+    #[test]
+    fn removing_a_server_clears_its_cache_data_and_workspace_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = McpStore::open(dir.path()).unwrap();
+        let (gone, kept) = (stdio("npx", vec![]), stdio("npx", vec![]));
+        let entry = WorkspaceServer {
+            enabled: true,
+            tools: BTreeMap::new(),
+        };
+        let mut workspace = WorkspaceMcp::default();
+        for def in [&gone, &kept] {
+            store.save_definition(def).unwrap();
+            store.save_cache(def.id, &ServerCache::default()).unwrap();
+            fs::write(store.data_dir(def.id).unwrap().join("state"), "x").unwrap();
+            workspace.servers.insert(def.id, entry.clone());
+        }
+        store.save_workspace("a", &workspace).unwrap();
+        store.save_workspace("b", &workspace).unwrap();
+
+        store.remove_definition(gone.id).unwrap();
+        assert_eq!(store.definitions().unwrap(), std::slice::from_ref(&kept));
+        for key in ["a", "b"] {
+            let servers = store.workspace(key).unwrap().servers;
+            assert_eq!(servers.keys().collect::<Vec<_>>(), [&kept.id]);
+        }
+        let root = dir.path().join("mcp");
+        assert!(!root.join(format!("cache/{}.json", gone.id)).exists());
+        assert!(!root.join(format!("data/{}", gone.id)).exists());
+        assert!(root.join(format!("cache/{}.json", kept.id)).exists());
+        assert!(root.join(format!("data/{}/state", kept.id)).exists());
+        // Never started: no cache or data directory to remove.
+        let fresh = stdio("npx", vec![]);
+        store.save_definition(&fresh).unwrap();
+        store.remove_definition(fresh.id).unwrap();
+        assert_eq!(store.remove_definition(fresh.id), Err(McpError::NotFound));
     }
 
     #[test]

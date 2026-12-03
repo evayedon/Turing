@@ -102,10 +102,32 @@ pub(crate) struct ServerProcess {
     /// Dropped after the tree is killed, which revokes the Windows grants through their handles.
     held: Option<Sandbox>,
     session_id: Uuid,
-    stderr: Arc<Mutex<VecDeque<String>>>,
-    secrets: Vec<String>,
+    stderr: StderrTail,
     /// Dropping it lets the thread that spawned the server exit.
     _owner: mpsc::Sender<()>,
+}
+
+/// A handle on a server's stderr tail that outlives the process, so a failure can show it.
+#[derive(Clone, Default)]
+pub(crate) struct StderrTail {
+    lines: Arc<Mutex<VecDeque<String>>>,
+    secrets: Arc<[String]>,
+}
+
+impl StderrTail {
+    /// The last 100 stderr lines, with secret-looking lines and declared secret values redacted.
+    pub(crate) fn lines(&self) -> Vec<String> {
+        let secrets: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
+        self.lines
+            .lock()
+            .map(|lines| {
+                lines
+                    .iter()
+                    .map(|line| redact_text(line, &secrets))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 impl ServerProcess {
@@ -117,7 +139,7 @@ impl ServerProcess {
         Self::start_with(spec, approve_unsandboxed, sandbox::detect_for_server)
     }
 
-    fn start_with(
+    pub(crate) fn start_with(
         spec: SessionSpec<'_>,
         approve_unsandboxed: &dyn Fn(&'static str) -> bool,
         detect: impl FnOnce(
@@ -169,8 +191,11 @@ impl ServerProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let stderr = Arc::default();
-        let logs = Arc::clone(&stderr);
+        let stderr = StderrTail {
+            lines: Arc::default(),
+            secrets: env.iter().map(|(_, value)| value.clone()).collect(),
+        };
+        let logs = Arc::clone(&stderr.lines);
         let (spawned, child) = mpsc::channel();
         let (owner, released) = mpsc::channel::<()>();
         // bubblewrap's --die-with-parent fires when the spawning *thread* exits, so a thread
@@ -204,7 +229,6 @@ impl ServerProcess {
             held: started.sandbox,
             session_id,
             stderr,
-            secrets: env.iter().map(|(_, value)| value.clone()).collect(),
             _owner: owner,
         };
         Ok(process)
@@ -223,16 +247,20 @@ impl ServerProcess {
 
     /// The last 100 stderr lines, with secret-looking lines and declared secret values redacted.
     pub(crate) fn stderr_tail(&self) -> Vec<String> {
-        let secrets: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
-        self.stderr
-            .lock()
-            .map(|lines| {
-                lines
-                    .iter()
-                    .map(|line| redact_text(line, &secrets))
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.stderr.lines()
+    }
+
+    pub(crate) fn stderr(&self) -> StderrTail {
+        self.stderr.clone()
+    }
+
+    /// The leader's host process id, where Turing spawned it directly (not a Windows container).
+    pub(crate) fn pid(&self) -> Option<u32> {
+        match self.child.as_ref()? {
+            Leader::Child(child) => Some(child.id()),
+            #[cfg(windows)]
+            Leader::Container(_) => None,
+        }
     }
 
     /// Leaves the exited leader unreaped, so its process group id cannot be reused before stop.
