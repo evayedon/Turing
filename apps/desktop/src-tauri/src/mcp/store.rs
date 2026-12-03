@@ -22,16 +22,27 @@ const MAX_ARGS: usize = 64;
 const MAX_ARG_BYTES: usize = 4096;
 const MAX_ENV_NAME_BYTES: usize = 128;
 /// Environment names that change how any program loads or runs.
-const DENIED_ENV: [&str; 4] = [
+/// Matched case-insensitively; `LD_` and `DYLD_` are denied as prefixes.
+const DENIED_ENV: [&str; 7] = [
     "PATH",
     "NODE_OPTIONS",
-    "LD_PRELOAD",
-    "DYLD_INSERT_LIBRARIES",
+    "NODE_PATH",
+    "BASH_ENV",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "JAVA_TOOL_OPTIONS",
 ];
+const DENIED_ENV_PREFIXES: [&str; 2] = ["LD_", "DYLD_"];
 /// Headers the MCP transport owns.
-const DENIED_HEADERS: [&str; 4] = [
+const DENIED_HEADERS: [&str; 10] = [
     "host",
     "content-length",
+    "content-type",
+    "accept",
+    "connection",
+    "transfer-encoding",
+    "te",
+    "upgrade",
     "mcp-session-id",
     "mcp-protocol-version",
 ];
@@ -104,6 +115,10 @@ impl SecretName {
                     && name.len() <= MAX_ENV_NAME_BYTES
                     // Case-insensitive because Windows environment names are.
                     && !DENIED_ENV.iter().any(|denied| denied.eq_ignore_ascii_case(name))
+                    && !DENIED_ENV_PREFIXES.iter().any(|prefix| {
+                        name.get(..prefix.len())
+                            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+                    })
             }
             SecretKind::Header => HeaderName::from_bytes(name.as_bytes())
                 .is_ok_and(|header| !DENIED_HEADERS.contains(&header.as_str())),
@@ -135,10 +150,16 @@ impl ServerDefinition {
             }
             Transport::Http { url } => {
                 // Remote servers never get workspace access.
-                if validate_remote_url(url).is_err()
-                    || self.workspace_access != WorkspaceAccess::None
-                {
+                let Ok(canonical) = validate_remote_url(url) else {
                     return Err(McpError::InvalidDefinition);
+                };
+                if self.workspace_access != WorkspaceAccess::None {
+                    return Err(McpError::InvalidDefinition);
+                }
+                // Dialogs show the stored URL, so it must be exactly what gets requested:
+                // parsing drops tabs and newlines, turns `\` into `/` and IDN into punycode.
+                if canonical.as_str() != url {
+                    return Err(McpError::InvalidUrl);
                 }
                 SecretKind::Header
             }
@@ -384,10 +405,24 @@ mod tests {
             "LD_PRELOAD",
             "DYLD_INSERT_LIBRARIES",
             "path",
+            "LD_LIBRARY_PATH",
+            "ld_audit",
+            "DYLD_LIBRARY_PATH",
+            "BASH_ENV",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "NODE_PATH",
+            "JAVA_TOOL_OPTIONS",
         ] {
             bad.push(with_secret(stdio("npx", vec![]), SecretKind::Env, name));
         }
         for name in [
+            "te",
+            "Transfer-Encoding",
+            "connection",
+            "upgrade",
+            "content-type",
+            "accept",
             "host",
             "Content-Length",
             "mcp-session-id",
@@ -450,6 +485,35 @@ mod tests {
             },
         ] {
             assert_eq!(good.validate(), Ok(()), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn remote_definitions_store_only_the_canonical_url() {
+        for raw in [
+            "https://e.com/m\tcp",
+            "https://e.com/m\ncp",
+            "https://e.com\\mcp",
+            "https://b\u{fc}cher.example/mcp",
+            "HTTPS://e.com/mcp",
+            "https://E.COM/mcp",
+            "https://e.com",
+            "http://localhost:8/mcp",
+        ] {
+            assert_eq!(http(raw).validate(), Err(McpError::InvalidUrl), "{raw:?}");
+        }
+        assert_eq!(
+            http("https://user:pw@e.com/mcp").validate(),
+            Err(McpError::InvalidDefinition)
+        );
+        for canonical in [
+            "https://e.com/m%09cp",
+            "https://xn--bcher-kva.example/mcp",
+            "https://e.com/",
+            "http://127.0.0.1:8/mcp",
+        ] {
+            assert_eq!(http(canonical).validate(), Ok(()), "{canonical}");
+            assert_eq!(http(canonical).target(), canonical);
         }
     }
 

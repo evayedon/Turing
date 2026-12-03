@@ -3,7 +3,30 @@
 use super::store::{SecretKind, SecretName, ServerDefinition};
 use super::McpError;
 use crate::ask::cloud::SERVICE;
+use std::fmt;
 use uuid::Uuid;
+
+/// A secret value. Deliberately not `Serialize`; `Debug` and `Display` never print it.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SecretValue(String);
+
+impl SecretValue {
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl fmt::Display for SecretValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
 
 /// Where secret values live. Implementations never log or persist values elsewhere.
 pub(crate) trait SecretBackend {
@@ -78,11 +101,11 @@ pub(crate) fn is_set(
 pub(crate) fn load(
     backend: &dyn SecretBackend,
     def: &ServerDefinition,
-) -> Result<Vec<(SecretName, String)>, McpError> {
+) -> Result<Vec<(SecretName, SecretValue)>, McpError> {
     def.secrets
         .iter()
         .map(|name| match backend.get(&account(def.id, name)?)? {
-            Some(value) => Ok((name.clone(), value)),
+            Some(value) => Ok((name.clone(), SecretValue(value))),
             None => Err(McpError::SecretMissing),
         })
         .collect()
@@ -221,10 +244,17 @@ pub(crate) mod tests {
             ..from.clone()
         };
         let expected = vec![
-            (env("A_TOKEN"), "value-a".into()),
-            (env("B_TOKEN"), "value-b".into()),
+            (env("A_TOKEN"), SecretValue("value-a".into())),
+            (env("B_TOKEN"), SecretValue("value-b".into())),
         ];
         assert_eq!(load(&backend, &copied).unwrap(), expected);
+        let loaded = load(&backend, &copied).unwrap();
+        assert_eq!(loaded[0].1.expose(), "value-a");
+        let shown = format!("{loaded:?} {} {:#?}", loaded[0].1, loaded[1].1);
+        assert!(
+            !shown.contains("value-") && shown.contains("<redacted>"),
+            "{shown}"
+        );
         remove_all(&backend, &from).unwrap();
         assert_eq!(load(&backend, &from), Err(McpError::SecretMissing));
         assert_eq!(load(&backend, &copied).unwrap(), expected);
