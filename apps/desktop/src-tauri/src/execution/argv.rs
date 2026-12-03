@@ -117,27 +117,26 @@ pub(crate) fn run_argv(run: ArgvRun<'_>) -> Result<ArgvOutcome, ExecutionError> 
     let executable = resolve_program(program, inherited.as_deref())?;
     let path = std::env::join_paths(toolchain::directories(inherited.as_deref()))
         .map_err(|_| ExecutionError::ProcessUnavailable)?;
-    #[cfg(not(windows))]
-    let sandbox_command = run
-        .sandbox
-        .map(|sandbox| {
-            sandbox.command(
-                run.cwd,
-                run.cwd_path,
-                run.temp,
-                &executable,
-                run.network,
-                args,
-            )
-        })
-        .transpose()?;
-    #[cfg(windows)]
-    let sandbox_command = None;
-    let mut command = sandbox_command.unwrap_or_else(|| {
-        let mut command = Command::new(executable);
+    let plain = || {
+        let mut command = Command::new(&executable);
         command.args(args);
         command
-    });
+    };
+    #[cfg(not(windows))]
+    let mut command = match run.sandbox {
+        Some(sandbox) => sandbox.command(
+            run.cwd,
+            run.cwd_path,
+            run.temp,
+            &executable,
+            run.network,
+            args,
+        )?,
+        None => plain(),
+    };
+    // The Windows sandbox wraps the plain command when it is spawned.
+    #[cfg(windows)]
+    let mut command = plain();
     baseline_env(&mut command, &path, run.temp);
     command.envs(allowed_env(&EXTRA_ENV, std::env::vars_os()));
     if !run.network {

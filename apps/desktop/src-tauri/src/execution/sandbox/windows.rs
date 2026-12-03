@@ -379,14 +379,16 @@ impl Drop for Policy {
 
 impl Policy {
     pub(super) fn new(
-        task: Uuid,
+        super::TaskGrants {
+            task_id: task,
+            record,
+        }: super::TaskGrants<'_>,
         cwd: &Dir,
         workspace: &Path,
         temp: &Path,
         home: Option<&Path>,
         program: &Path,
         network: bool,
-        record: &mut dyn FnMut(&Path) -> io::Result<()>,
     ) -> io::Result<Self> {
         let workspace = workspace.canonicalize()?;
         let temp = temp.canonicalize()?;
@@ -880,14 +882,16 @@ mod tests {
         ) -> io::Result<Policy> {
             let cwd = Dir::open_ambient_dir(&self.workspace, ambient_authority()).unwrap();
             Policy::new(
-                task,
+                super::super::TaskGrants {
+                    task_id: task,
+                    record,
+                },
                 &cwd,
                 &self.workspace,
                 &self.temp,
                 Some(&self.home),
                 &self.program,
                 false,
-                record,
             )
         }
     }

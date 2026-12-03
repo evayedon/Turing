@@ -863,17 +863,9 @@ impl Sandbox {
         {
             use std::{sync::atomic::AtomicBool, time::Duration};
 
-            let mut probe = || -> io::Result<Self> {
-                let policy = windows::Policy::new(
-                    grants.task_id,
-                    cwd,
-                    workspace,
-                    temp,
-                    home,
-                    program,
-                    network,
-                    grants.record,
-                )?;
+            let probe = || -> io::Result<Self> {
+                let policy =
+                    windows::Policy::new(grants, cwd, workspace, temp, home, program, network)?;
                 let mut command = Command::new(program);
                 command.arg("--version");
                 let path = std::env::var_os("PATH").unwrap_or_default();

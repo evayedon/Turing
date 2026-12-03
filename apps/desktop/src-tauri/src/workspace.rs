@@ -1263,6 +1263,8 @@ mod tests {
         #[cfg(windows)]
         {
             let mut permissions = fs::metadata(&path).unwrap().permissions();
+            // On Windows this only clears the read-only attribute, so the temp dir can be removed.
+            #[allow(clippy::permissions_set_readonly_false)]
             permissions.set_readonly(false);
             fs::set_permissions(&path, permissions).unwrap();
         }

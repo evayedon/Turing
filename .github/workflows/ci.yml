@@ -48,8 +48,8 @@ jobs:
           # namespaces; Ubuntu 24.04 restricts them through AppArmor by default.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      - name: Install Rust and rustfmt
-        run: rustup toolchain install stable --profile minimal --component rustfmt
+      - name: Install Rust, rustfmt and clippy
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm lint
@@ -63,6 +63,12 @@ jobs:
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: pnpm build:desktop --no-bundle -- --locked
+
+      # Windows-only code is not linted by local macOS runs. After the build, so the
+      # frontend assets the Tauri context embeds exist.
+      - name: Lint Windows native code
+        if: runner.os == 'Windows'
+        run: cargo clippy --locked --all-targets --manifest-path apps/desktop/src-tauri/Cargo.toml -- -D warnings
 
       - name: Report installed Windows execution toolchains
         if: runner.os == 'Windows'
