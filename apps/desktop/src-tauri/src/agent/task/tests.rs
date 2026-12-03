@@ -1073,6 +1073,64 @@ fn unsandboxed_runs_ask_each_time() {
 }
 
 #[test]
+fn credentials_in_command_output_are_redacted_for_the_model_and_timeline() {
+    let fixture = Fixture::new(&[("a.txt", "a\n")]);
+    let stub = Stub::tests(&["cargo", "test"]);
+    let mut verifier = FakeVerifier::new(true, &[]);
+    verifier.on_run = Some(Box::new(|_| {
+        Some(ArgvOutcome {
+            stdout: "running 1 test\nSECRET_TOKEN=do-not-send\nok\n".into(),
+            stderr: "  db_Password : hunter2 trailing\n".into(),
+            ..outcome(Some(0), false, true)
+        })
+    }));
+    let (result, requests) = fixture.run(
+        vec![plan(None), one("run_tests", json!({})), finish()],
+        &stub,
+        &mut verifier,
+    );
+    assert_eq!(result, Ok(()));
+    let sent = requests.join("\n");
+    for secret in ["do-not-send", "hunter2"] {
+        assert!(!sent.contains(secret), "{secret}");
+    }
+    assert!(sent.contains("SECRET_TOKEN=[redacted]"));
+    assert!(sent.contains("running 1 test"));
+    let events = stub.events();
+    let outcome = &of_kind(&events, "command")[0]["outcome"];
+    assert_eq!(
+        outcome["stdout"],
+        "running 1 test\nSECRET_TOKEN=[redacted]\nok\n"
+    );
+    assert_eq!(outcome["stderr"], "  db_Password : [redacted]\n");
+}
+
+#[test]
+fn redaction_replaces_values_of_credential_like_keys() {
+    for (line, expected) in [
+        ("SECRET_TOKEN=do-not-send", "SECRET_TOKEN=[redacted]"),
+        ("export API_KEY = abc", "export API_KEY = [redacted]"),
+        (
+            "aws_secret_access_key: x/y",
+            "aws_secret_access_key: [redacted]",
+        ),
+        ("PASSWD=1 OTHER=2", "PASSWD=[redacted]"),
+        ("my_credentials=a", "my_credentials=[redacted]"),
+        ("tokens are fine", "tokens are fine"),
+        // The rule is deliberately broad: a stray match only hides more.
+        ("keyboard = qwerty", "keyboard = [redacted]"),
+        ("{\"api_key\": \"x\"}", "{\"api_key\": [redacted]"),
+        ("key-value store", "key-value store"),
+    ] {
+        assert_eq!(redact_output(line), expected, "{line}");
+    }
+    assert_eq!(
+        redact_output("a\r\nTOKEN=x\r\nb"),
+        "a\r\nTOKEN=[redacted]\r\nb"
+    );
+}
+
+#[test]
 fn local_model_that_never_calls_tools_fails_clearly() {
     let fixture = Fixture::new(&[("a.txt", "a\n")]);
     let stub = Stub::default();

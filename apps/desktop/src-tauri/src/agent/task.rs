@@ -869,7 +869,7 @@ impl Task<'_> {
             watcher.thread().unpark();
             result
         });
-        let outcome = match outcome {
+        let mut outcome = match outcome {
             Ok(outcome) => outcome,
             Err(_) => ArgvOutcome {
                 exit_code: None,
@@ -881,6 +881,9 @@ impl Task<'_> {
                 sandboxed: tests && self.sandboxed,
             },
         };
+        // Output reaches the model and the timeline only with credential values hidden.
+        outcome.stdout = redact_output(&outcome.stdout);
+        outcome.stderr = redact_output(&outcome.stderr);
         if tests {
             self.latest_test = Some(outcome.clone());
             self.verify_pending = false;
@@ -1060,6 +1063,18 @@ fn unified_diff(before: &str, after: &str) -> String {
         ));
     }
     diff
+}
+
+/// Replaces the rest of the line after `NAME=` or `NAME:` with `[redacted]` when the name
+/// mentions a token, secret, key, password or credential, in any case.
+fn redact_output(text: &str) -> String {
+    static CREDENTIAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)(\b[A-Z0-9_]*(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*["']?[ \t]*[=:][ \t]*)\S[^\r\n]*"#,
+        )
+        .expect("built-in credential pattern")
+    });
+    CREDENTIAL.replace_all(text, "${1}[redacted]").into_owned()
 }
 
 fn tail(text: &str, bytes: usize) -> &str {
