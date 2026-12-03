@@ -388,7 +388,7 @@ impl Process {
     }
 }
 
-fn redact(line: &str) -> String {
+pub(crate) fn redact(line: &str) -> String {
     let lower = line.to_ascii_lowercase();
     if [
         "authorization",

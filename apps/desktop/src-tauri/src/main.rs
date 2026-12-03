@@ -9,6 +9,8 @@ mod drafts;
 mod execution;
 mod git;
 mod language;
+#[cfg_attr(not(test), allow(dead_code))]
+mod mcp;
 #[cfg(feature = "smoke")]
 mod smoke;
 mod terminal;

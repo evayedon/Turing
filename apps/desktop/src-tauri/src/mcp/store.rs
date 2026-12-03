@@ -1,0 +1,635 @@
+//! Per-device MCP server definitions, workspace settings and tool caches.
+//!
+//! Files live under `<app_local_data>/mcp/` and never hold secret values.
+
+use super::tools::{ToolInfo, ToolRuleEntry};
+use super::url::validate_remote_url;
+use super::{McpError, MAX_SERVERS};
+use crate::agent::checkpoint::atomic_write;
+use crate::drafts::private_dir;
+use reqwest::header::HeaderName;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::{fs, io};
+use uuid::Uuid;
+
+const SERVERS: &str = "servers.json";
+const WORKSPACES: &str = "workspaces.json";
+const MAX_NAME_CHARS: usize = 80;
+const MAX_ARGS: usize = 64;
+const MAX_ARG_BYTES: usize = 4096;
+const MAX_ENV_NAME_BYTES: usize = 128;
+/// Environment names that change how any program loads or runs.
+const DENIED_ENV: [&str; 4] = [
+    "PATH",
+    "NODE_OPTIONS",
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+];
+/// Headers the MCP transport owns.
+const DENIED_HEADERS: [&str; 4] = [
+    "host",
+    "content-length",
+    "mcp-session-id",
+    "mcp-protocol-version",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServerDefinition {
+    pub id: Uuid,
+    pub name: String,
+    pub transport: Transport,
+    pub secrets: Vec<SecretName>,
+    #[serde(default)]
+    pub workspace_access: WorkspaceAccess,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum Transport {
+    Stdio {
+        program: String,
+        args: Vec<String>,
+        cwd: CwdMode,
+    },
+    Http {
+        url: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CwdMode {
+    DataDir,
+    Workspace,
+}
+
+/// A1: servers get no workspace access unless the developer grants it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkspaceAccess {
+    #[default]
+    None,
+    Read,
+    ReadWrite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SecretName {
+    pub kind: SecretKind,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SecretKind {
+    Env,
+    Header,
+}
+
+impl SecretName {
+    pub(crate) fn is_valid(&self) -> bool {
+        let name = self.name.as_str();
+        match self.kind {
+            SecretKind::Env => {
+                let mut bytes = name.bytes();
+                bytes
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                    && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && name.len() <= MAX_ENV_NAME_BYTES
+                    // Case-insensitive because Windows environment names are.
+                    && !DENIED_ENV.iter().any(|denied| denied.eq_ignore_ascii_case(name))
+            }
+            SecretKind::Header => HeaderName::from_bytes(name.as_bytes())
+                .is_ok_and(|header| !DENIED_HEADERS.contains(&header.as_str())),
+        }
+    }
+}
+
+impl ServerDefinition {
+    pub(crate) fn validate(&self) -> Result<(), McpError> {
+        let name_ok = !self.name.is_empty()
+            && self.name.chars().count() <= MAX_NAME_CHARS
+            && !self.name.chars().any(char::is_control);
+        let secret_kind = match &self.transport {
+            Transport::Stdio { program, args, cwd } => {
+                let program_ok = !program.is_empty()
+                    && !program.contains('\0')
+                    // A path must be absolute; a bare name is resolved later through PATH.
+                    && (!program.contains(['/', '\\']) || Path::new(program).is_absolute());
+                let args_ok = args.len() <= MAX_ARGS
+                    && args
+                        .iter()
+                        .all(|arg| arg.len() <= MAX_ARG_BYTES && !arg.contains('\0'));
+                let cwd_ok =
+                    *cwd == CwdMode::DataDir || self.workspace_access != WorkspaceAccess::None;
+                if !(program_ok && args_ok && cwd_ok) {
+                    return Err(McpError::InvalidDefinition);
+                }
+                SecretKind::Env
+            }
+            Transport::Http { url } => {
+                // Remote servers never get workspace access.
+                if validate_remote_url(url).is_err()
+                    || self.workspace_access != WorkspaceAccess::None
+                {
+                    return Err(McpError::InvalidDefinition);
+                }
+                SecretKind::Header
+            }
+        };
+        let mut seen = std::collections::HashSet::new();
+        let secrets_ok = self.secrets.iter().all(|secret| {
+            secret.kind == secret_kind
+                && secret.is_valid()
+                && seen.insert(secret.name.to_ascii_lowercase())
+        });
+        if name_ok && secrets_ok {
+            Ok(())
+        } else {
+            Err(McpError::InvalidDefinition)
+        }
+    }
+
+    /// The exact argv, quoted where needed, or the URL. Shown in every dialog and view.
+    pub(crate) fn target(&self) -> String {
+        match &self.transport {
+            Transport::Stdio { program, args, .. } => std::iter::once(program)
+                .chain(args)
+                .map(|arg| {
+                    let plain = !arg.is_empty()
+                        && !arg.chars().any(|c| {
+                            c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'')
+                        });
+                    if plain {
+                        arg.clone()
+                    } else {
+                        format!("{arg:?}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            Transport::Http { url } => url.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceMcp {
+    pub servers: BTreeMap<Uuid, WorkspaceServer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceServer {
+    pub enabled: bool,
+    pub tools: BTreeMap<String, ToolRuleEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ServerCache {
+    pub tools: Vec<ToolInfo>,
+    pub sandboxed: Option<bool>,
+    pub sandbox_label: Option<String>,
+}
+
+pub(crate) struct McpStore {
+    root: PathBuf,
+    /// Serializes read-modify-write updates of the shared files.
+    lock: Mutex<()>,
+}
+
+impl McpStore {
+    pub(crate) fn open(app_local_data: &Path) -> Result<Self, McpError> {
+        fs::create_dir_all(app_local_data).map_err(|_| McpError::Io)?;
+        let root = app_local_data.join("mcp");
+        private_dir(&root).map_err(|_| McpError::Io)?;
+        Ok(Self {
+            root,
+            lock: Mutex::new(()),
+        })
+    }
+
+    pub(crate) fn definitions(&self) -> Result<Vec<ServerDefinition>, McpError> {
+        let definitions: Vec<ServerDefinition> = read(&self.root.join(SERVERS))?;
+        definitions
+            .iter()
+            .try_for_each(ServerDefinition::validate)?;
+        Ok(definitions)
+    }
+
+    pub(crate) fn save_definition(&self, def: &ServerDefinition) -> Result<(), McpError> {
+        def.validate()?;
+        let _guard = self.guard();
+        let mut definitions = self.definitions()?;
+        match definitions
+            .iter()
+            .position(|existing| existing.id == def.id)
+        {
+            Some(index) => definitions[index] = def.clone(),
+            None if definitions.len() >= MAX_SERVERS => return Err(McpError::TooMany),
+            None => definitions.push(def.clone()),
+        }
+        write(&self.root, SERVERS, &definitions)
+    }
+
+    pub(crate) fn remove_definition(&self, id: Uuid) -> Result<(), McpError> {
+        let _guard = self.guard();
+        let mut definitions = self.definitions()?;
+        let count = definitions.len();
+        definitions.retain(|def| def.id != id);
+        if definitions.len() == count {
+            return Err(McpError::NotFound);
+        }
+        write(&self.root, SERVERS, &definitions)
+    }
+
+    pub(crate) fn workspace(&self, key: &str) -> Result<WorkspaceMcp, McpError> {
+        let mut all: BTreeMap<String, WorkspaceMcp> = read(&self.root.join(WORKSPACES))?;
+        Ok(all.remove(key).unwrap_or_default())
+    }
+
+    pub(crate) fn save_workspace(&self, key: &str, value: &WorkspaceMcp) -> Result<(), McpError> {
+        let _guard = self.guard();
+        let mut all: BTreeMap<String, WorkspaceMcp> = read(&self.root.join(WORKSPACES))?;
+        all.insert(key.to_owned(), value.clone());
+        write(&self.root, WORKSPACES, &all)
+    }
+
+    pub(crate) fn cache(&self, id: Uuid) -> Result<ServerCache, McpError> {
+        read(&self.root.join("cache").join(format!("{id}.json")))
+    }
+
+    pub(crate) fn save_cache(&self, id: Uuid, cache: &ServerCache) -> Result<(), McpError> {
+        let dir = self.root.join("cache");
+        private_dir(&dir).map_err(|_| McpError::Io)?;
+        write(&dir, &format!("{id}.json"), cache)
+    }
+
+    /// The server's private data directory, created on demand.
+    pub(crate) fn data_dir(&self, id: Uuid) -> Result<PathBuf, McpError> {
+        let data = self.root.join("data");
+        let dir = data.join(id.to_string());
+        private_dir(&data)
+            .and_then(|()| private_dir(&dir))
+            .map_err(|_| McpError::Io)?;
+        Ok(dir)
+    }
+
+    pub(crate) fn grants_dir(&self) -> PathBuf {
+        self.root.join("grants")
+    }
+
+    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A missing file reads as the default; a malformed one is refused.
+fn read<T: DeserializeOwned + Default>(path: &Path) -> Result<T, McpError> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| McpError::InvalidDefinition),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(T::default()),
+        Err(_) => Err(McpError::Io),
+    }
+}
+
+fn write<T: Serialize + ?Sized>(dir: &Path, name: &str, value: &T) -> Result<(), McpError> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|_| McpError::Io)?;
+    atomic_write(dir, name, &bytes).map_err(|_| McpError::Io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::secrets::{
+        self,
+        tests::{walk, Memory},
+    };
+    use crate::mcp::tools::{ToolInfo, ToolRule, ToolRuleEntry};
+
+    fn stdio(program: &str, args: Vec<String>) -> ServerDefinition {
+        ServerDefinition {
+            id: Uuid::new_v4(),
+            name: "GitHub".into(),
+            transport: Transport::Stdio {
+                program: program.into(),
+                args,
+                cwd: CwdMode::DataDir,
+            },
+            secrets: vec![],
+            workspace_access: WorkspaceAccess::None,
+        }
+    }
+
+    fn http(url: &str) -> ServerDefinition {
+        ServerDefinition {
+            transport: Transport::Http { url: url.into() },
+            ..stdio("x", vec![])
+        }
+    }
+
+    fn secret(kind: SecretKind, name: &str) -> SecretName {
+        SecretName {
+            kind,
+            name: name.into(),
+        }
+    }
+
+    fn with_secret(mut def: ServerDefinition, kind: SecretKind, name: &str) -> ServerDefinition {
+        def.secrets.push(secret(kind, name));
+        def
+    }
+
+    fn bad_definitions() -> Vec<ServerDefinition> {
+        let named = |name: &str| ServerDefinition {
+            name: name.into(),
+            ..stdio("npx", vec![])
+        };
+        let mut bad = vec![
+            named(""),
+            named(&"n".repeat(81)),
+            named("bad\nname"),
+            stdio("", vec![]),
+            stdio("bin/x", vec![]),
+            stdio("npx", vec!["a".into(); 65]),
+            stdio("npx", vec!["a".repeat(4097)]),
+            http("http://example.com/mcp"),
+            http("not a url"),
+            ServerDefinition {
+                transport: Transport::Stdio {
+                    program: "npx".into(),
+                    args: vec![],
+                    cwd: CwdMode::Workspace,
+                },
+                ..stdio("npx", vec![])
+            },
+        ];
+        for name in [
+            "",
+            "1A",
+            "A-B",
+            &"A".repeat(129),
+            "PATH",
+            "NODE_OPTIONS",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "path",
+        ] {
+            bad.push(with_secret(stdio("npx", vec![]), SecretKind::Env, name));
+        }
+        for name in [
+            "host",
+            "Content-Length",
+            "mcp-session-id",
+            "mcp-protocol-version",
+            "bad header",
+            "",
+        ] {
+            bad.push(with_secret(
+                http("https://e.com/mcp"),
+                SecretKind::Header,
+                name,
+            ));
+        }
+        // Secret kinds must match the transport, and names must be unique.
+        bad.push(with_secret(
+            http("https://e.com/mcp"),
+            SecretKind::Env,
+            "A_TOKEN",
+        ));
+        bad.push(with_secret(
+            stdio("npx", vec![]),
+            SecretKind::Header,
+            "x-key",
+        ));
+        bad.push(with_secret(
+            with_secret(stdio("npx", vec![]), SecretKind::Env, "A"),
+            SecretKind::Env,
+            "A",
+        ));
+        bad
+    }
+
+    #[test]
+    fn validation_rejects_bad_definitions() {
+        for def in bad_definitions() {
+            assert_eq!(def.validate(), Err(McpError::InvalidDefinition), "{def:?}");
+        }
+        let abs = if cfg!(windows) {
+            r"C:\bin\x.exe"
+        } else {
+            "/usr/bin/x"
+        };
+        for good in [
+            stdio("npx", vec!["a".into(); 64]),
+            stdio(abs, vec!["a".repeat(4096)]),
+            with_secret(stdio("npx", vec![]), SecretKind::Env, "GITHUB_TOKEN"),
+            with_secret(
+                http("https://e.com/mcp"),
+                SecretKind::Header,
+                "Authorization",
+            ),
+            ServerDefinition {
+                transport: Transport::Stdio {
+                    program: "npx".into(),
+                    args: vec![],
+                    cwd: CwdMode::Workspace,
+                },
+                workspace_access: WorkspaceAccess::Read,
+                ..stdio("npx", vec![])
+            },
+        ] {
+            assert_eq!(good.validate(), Ok(()), "{good:?}");
+        }
+    }
+
+    #[test]
+    fn target_shows_the_exact_argv_or_the_url() {
+        let def = stdio(
+            "npx",
+            vec!["-y".into(), "a b".into(), "".into(), "x\"y".into()],
+        );
+        assert_eq!(def.target(), r#"npx -y "a b" "" "x\"y""#);
+        assert_eq!(http("https://e.com/mcp").target(), "https://e.com/mcp");
+    }
+
+    #[test]
+    fn definitions_round_trip_and_never_contain_secret_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = McpStore::open(dir.path()).unwrap();
+        assert!(store.definitions().unwrap().is_empty());
+        let def = with_secret(
+            stdio("npx", vec!["-y".into()]),
+            SecretKind::Env,
+            "GITHUB_TOKEN",
+        );
+        let remote = with_secret(http("https://e.com/mcp"), SecretKind::Header, "x-api-key");
+        store.save_definition(&def).unwrap();
+        store.save_definition(&remote).unwrap();
+        let backend = Memory::default();
+        secrets::set(&backend, def.id, &def.secrets[0], "ghp_secretvalue1").unwrap();
+        secrets::set(&backend, remote.id, &remote.secrets[0], "header-secret-2").unwrap();
+        // Saving again replaces rather than duplicates.
+        let renamed = ServerDefinition {
+            name: "Renamed".into(),
+            ..def.clone()
+        };
+        store.save_definition(&renamed).unwrap();
+
+        let reopened = McpStore::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.definitions().unwrap(),
+            vec![renamed.clone(), remote.clone()]
+        );
+
+        let workspace = WorkspaceMcp {
+            servers: [(
+                def.id,
+                WorkspaceServer {
+                    enabled: true,
+                    tools: [(
+                        "search".to_owned(),
+                        ToolRuleEntry {
+                            rule: ToolRule::Allow,
+                            identity: "h1".into(),
+                            changed: false,
+                        },
+                    )]
+                    .into(),
+                },
+            )]
+            .into(),
+        };
+        reopened.save_workspace("ws-key/1", &workspace).unwrap();
+        assert_eq!(reopened.workspace("ws-key/1").unwrap(), workspace);
+        assert_eq!(
+            reopened.workspace("other").unwrap(),
+            WorkspaceMcp::default()
+        );
+
+        let cache = ServerCache {
+            tools: vec![ToolInfo {
+                name: "search".into(),
+                title: None,
+                description: "Search".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+                annotations: Some(serde_json::json!({"readOnlyHint": true})),
+                identity: "h1".into(),
+            }],
+            sandboxed: Some(true),
+            sandbox_label: Some("Seatbelt".into()),
+        };
+        reopened.save_cache(def.id, &cache).unwrap();
+        assert_eq!(reopened.cache(def.id).unwrap(), cache);
+        assert_eq!(reopened.cache(remote.id).unwrap(), ServerCache::default());
+        assert_eq!(ToolRule::default(), ToolRule::Ask);
+
+        let data = reopened.data_dir(def.id).unwrap();
+        assert!(data.is_dir() && data.starts_with(dir.path()));
+        assert!(reopened.grants_dir().starts_with(dir.path()));
+
+        reopened.remove_definition(def.id).unwrap();
+        assert_eq!(reopened.remove_definition(def.id), Err(McpError::NotFound));
+        assert_eq!(reopened.definitions().unwrap(), vec![remote]);
+        for file in walk(dir.path()) {
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(!text.contains("ghp_secretvalue1") && !text.contains("header-secret-2"));
+        }
+    }
+
+    #[test]
+    fn store_refuses_more_than_32_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = McpStore::open(dir.path()).unwrap();
+        let first = stdio("npx", vec![]);
+        store.save_definition(&first).unwrap();
+        for _ in 1..32 {
+            store.save_definition(&stdio("npx", vec![])).unwrap();
+        }
+        assert_eq!(
+            store.save_definition(&stdio("npx", vec![])),
+            Err(McpError::TooMany)
+        );
+        // Updating an existing server is still allowed at the cap.
+        store
+            .save_definition(&ServerDefinition {
+                name: "New".into(),
+                ..first
+            })
+            .unwrap();
+        assert_eq!(store.definitions().unwrap().len(), 32);
+        assert_eq!(
+            store.save_definition(&stdio("", vec![])),
+            Err(McpError::InvalidDefinition)
+        );
+    }
+
+    #[test]
+    fn store_files_are_written_atomically_and_unknown_fields_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = McpStore::open(dir.path()).unwrap();
+        let def = stdio("npx", vec![]);
+        store.save_definition(&def).unwrap();
+        let file = dir.path().join("mcp").join("servers.json");
+        let text = std::fs::read_to_string(&file).unwrap();
+        // No partial or temporary files are left behind.
+        assert_eq!(walk(&dir.path().join("mcp")), vec![file.clone()]);
+        assert!(text.contains("\"workspaceAccess\""));
+
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value[0]["extra"] = serde_json::json!(1);
+        std::fs::write(&file, value.to_string()).unwrap();
+        assert_eq!(store.definitions(), Err(McpError::InvalidDefinition));
+
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value[0]["transport"]["extra"] = serde_json::json!(1);
+        std::fs::write(&file, value.to_string()).unwrap();
+        assert_eq!(store.definitions(), Err(McpError::InvalidDefinition));
+
+        // A hand-edited file that fails validation is refused, too.
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value[0]["name"] = serde_json::json!("");
+        std::fs::write(&file, value.to_string()).unwrap();
+        assert_eq!(store.definitions(), Err(McpError::InvalidDefinition));
+    }
+
+    #[test]
+    fn errors_serialize_as_screaming_snake_case() {
+        let all = [
+            McpError::InvalidDefinition,
+            McpError::InvalidUrl,
+            McpError::InvalidSecretName,
+            McpError::CredentialStore,
+            McpError::SecretMissing,
+            McpError::NotFound,
+            McpError::WorkspaceDenied,
+            McpError::TooMany,
+            McpError::StartFailed,
+            McpError::InitTimeout,
+            McpError::ServerFailed,
+            McpError::ProtocolError,
+            McpError::CallTimeout,
+            McpError::Cancelled,
+            McpError::ApprovalDeclined,
+            McpError::UnsandboxedDeclined,
+            McpError::AllowUnavailable,
+            McpError::GrantUnavailable,
+            McpError::ImportInvalid,
+            McpError::Io,
+        ];
+        let names = serde_json::to_value(all).unwrap();
+        assert_eq!(names[0], "INVALID_DEFINITION");
+        assert_eq!(names[16], "ALLOW_UNAVAILABLE");
+        assert_eq!(names[19], "IO");
+    }
+}

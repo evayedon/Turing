@@ -2,7 +2,7 @@ mod framing;
 #[cfg(test)]
 mod installed_tests;
 
-mod process;
+pub(crate) mod process;
 mod server;
 mod typescript_diagnostics;
 mod workspace_edit;

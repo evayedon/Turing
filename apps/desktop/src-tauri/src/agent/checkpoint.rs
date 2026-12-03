@@ -193,7 +193,7 @@ pub(super) fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 }
 
 /// Writes `bytes` to `dir/name` atomically and durably.
-pub(super) fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let mut temp = tempfile::Builder::new()
         .prefix(".pending-")
         .tempfile_in(dir)?;

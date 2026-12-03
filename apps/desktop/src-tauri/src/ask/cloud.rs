@@ -11,7 +11,7 @@ pub(crate) const ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions
 // The native review lists every shared file range; the payload carries those lines.
 const CLOUD_BYTES: usize = 24 * 1024;
 const REVIEW_TEXT_CHARS: usize = 600;
-const SERVICE: &str = "dev.turingcore.ide";
+pub(crate) const SERVICE: &str = "dev.turingcore.ide";
 const ACCOUNT: &str = "ask-openrouter";
 
 fn entry() -> Result<keyring::Entry, Error> {
