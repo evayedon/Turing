@@ -596,6 +596,9 @@ impl Policy {
             stdout_writer.as_raw_handle(),
             stderr_writer.as_raw_handle(),
         ];
+        // shortcut: these child ends are inheritable process-wide until CreateProcessW returns,
+        // so a concurrent unsandboxed spawn by Turing could inherit one and delay the server's
+        // EOF; take std's spawn lock (or duplicate the handles) if that ever bites.
         for handle in handles {
             if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
                 == 0

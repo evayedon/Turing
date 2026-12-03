@@ -294,6 +294,9 @@ fn launch(
         return Ok((spawned, Box::new(child.stderr)));
     }
     let mut child = command.spawn()?;
+    // shortcut: an unsandboxed (user-approved) Windows server joins its job just after it
+    // starts, so a grandchild spawned in that microsecond window escapes the tree kill; spawn
+    // suspended if that ever matters.
     #[cfg(windows)]
     let job = {
         use std::os::windows::io::AsRawHandle;
@@ -951,16 +954,34 @@ mod platform_tests {
         (program, vec!["-e".to_owned(), script.to_owned()])
     }
 
+    /// Reads stdout on its own thread, so a server that never answers fails the test instead
+    /// of hanging the single-threaded Windows CI step.
     #[cfg(windows)]
-    fn next_line(reader: &mut impl std::io::BufRead, process: &ServerProcess) -> String {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        assert!(
-            !line.is_empty(),
-            "server closed stdout; stderr: {:?}",
-            process.stderr_tail()
-        );
-        line.trim_end().to_owned()
+    fn lines(stdout: Box<dyn Read + Send>) -> mpsc::Receiver<String> {
+        use std::io::BufRead;
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            for line in io::BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                if sender.send(line.trim_end().to_owned()).is_err() {
+                    return;
+                }
+            }
+        });
+        receiver
+    }
+
+    /// The next stdout line within 60 s. On failure the panic drops the session, killing it.
+    #[cfg(windows)]
+    fn next_line(lines: &mpsc::Receiver<String>, process: &ServerProcess) -> String {
+        lines
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "no server output ({error}); stderr: {:?}",
+                    process.stderr_tail()
+                )
+            })
     }
 
     #[cfg(windows)]
@@ -984,8 +1005,6 @@ mod platform_tests {
     #[cfg(windows)]
     #[test]
     fn appcontainer_server_keeps_stdin_open_and_is_confined() {
-        use std::io::BufReader;
-
         let fixture = Fixture::new();
         let (program, args) = runner(&fixture);
         let mut process = sandboxed(fixture.start(
@@ -996,20 +1015,17 @@ mod platform_tests {
             &|reason| panic!("asked to run unsandboxed: {reason}"),
         ));
         let (mut stdin, stdout) = process.take_io();
-        let mut stdout = BufReader::new(stdout);
-        assert_eq!(next_line(&mut stdout, &process), "ready");
+        let stdout = lines(stdout);
+        assert_eq!(next_line(&stdout, &process), "ready");
         for turn in 0..3 {
             send(&mut stdin, &format!("turn {turn}"));
-            assert_eq!(
-                next_line(&mut stdout, &process),
-                format!("echo:turn {turn}")
-            );
+            assert_eq!(next_line(&stdout, &process), format!("echo:turn {turn}"));
         }
         let [inside, outside] = [&fixture.data, &fixture.outside].map(|dir| dir.join("probe"));
         send(&mut stdin, &format!("write {}", inside.display()));
-        assert_eq!(next_line(&mut stdout, &process), "wrote");
+        assert_eq!(next_line(&stdout, &process), "wrote");
         send(&mut stdin, &format!("write {}", outside.display()));
-        let code = next_line(&mut stdout, &process);
+        let code = next_line(&stdout, &process);
         assert!(["EPERM", "EACCES"].contains(&code.as_str()), "{code}");
         assert!(inside.is_file());
         assert!(!outside.exists());
