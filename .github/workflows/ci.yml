@@ -66,8 +66,7 @@ jobs:
 
       # Windows-only code is not linted by local macOS runs. After the build, so the
       # frontend assets the Tauri context embeds exist.
-      - name: Lint Windows native code
-        if: runner.os == 'Windows'
+      - name: Lint native code
         run: cargo clippy --locked --all-targets --manifest-path apps/desktop/src-tauri/Cargo.toml -- -D warnings
 
       - name: Report installed Windows execution toolchains
