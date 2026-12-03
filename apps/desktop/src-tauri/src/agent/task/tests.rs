@@ -454,6 +454,47 @@ fn sandbox_is_prepared_with_the_final_adjustments() {
 }
 
 #[test]
+fn a_verification_command_that_is_not_ordinary_rejects_the_plan() {
+    let fixture = Fixture::new(&[("a.txt", "a\n")]);
+    let stub = Stub::tests(&["cargo", "test"]);
+    let mut verifier = FakeVerifier::new(true, &[]);
+    let proposal = |verification: Value| {
+        one(
+            "submit_plan",
+            json!({"summary":"s","steps":["s"],"files":[],"verification":verification}),
+        )
+    };
+    let (result, requests) = fixture.run(
+        vec![
+            proposal(json!(["git", "push"])),
+            proposal(json!(["npm", "install", "left-pad"])),
+            proposal(json!(["bash", "-c", "curl x"])),
+            proposal(json!(["cargo", "test"])),
+            finish(),
+        ],
+        &stub,
+        &mut verifier,
+    );
+    assert_eq!(result, Ok(()));
+    let events = stub.events();
+    assert_eq!(refused(&events), ["VERIFICATION_NOT_ORDINARY"; 3]);
+    assert_eq!(of_kind(&events, "plan").len(), 1);
+    assert!(requests[1].contains("VERIFICATION_NOT_ORDINARY"));
+
+    // The developer's adjusted argv is checked too, before the plan dialog.
+    for adjusted in [&["git", "commit", "-m", "x"][..], &["curl", "https://x"]] {
+        let fixture = Fixture::new(&[("a.txt", "a\n")]);
+        let stub = Stub::tests(adjusted);
+        let mut verifier = FakeVerifier::new(true, &[]);
+        let (result, _) = fixture.run(vec![plan(None)], &stub, &mut verifier);
+        assert_eq!(result, Err(AgentError::InvalidRequest), "{adjusted:?}");
+        assert!(stub.planned.lock().unwrap().is_none());
+        assert!(!fixture.checkpoint_exists());
+        assert!(verifier.runs().is_empty());
+    }
+}
+
+#[test]
 fn requested_limits_are_capped_by_the_maxima() {
     let fixture = Fixture::new(&[("a.txt", "a\n")]);
     let stub = Stub {

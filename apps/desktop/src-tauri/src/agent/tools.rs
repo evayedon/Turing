@@ -104,7 +104,7 @@ fn read_tools() -> Vec<Value> {
 
 pub(crate) fn planning_tools() -> Value {
     let mut tools = read_tools();
-    tools.push(tool("submit_plan", "Submit the plan for the developer to review. Include the intended verification command as argv when known.", json!({
+    tools.push(tool("submit_plan", "Submit the plan for the developer to review. Include the intended verification command as argv when known. It must be an ordinary test command: no dependency installs, network tools, Git commands that change history, shells, or interpreter inline code (-c, -e).", json!({
         "summary": string_schema(SUMMARY_CHARS),
         "steps": {"type": "array", "minItems": 1, "maxItems": MAX_STEPS, "items": string_schema(SUMMARY_CHARS)},
         "files": {"type": "array", "maxItems": MAX_FILES, "items": string_schema(PATH_BYTES)},
@@ -245,6 +245,7 @@ impl ToolRefusal {
             Self::Policy(Denial::EmptyArgv) => "EMPTY_ARGV",
             Self::Policy(Denial::TestsNotApproved) => "TESTS_NOT_APPROVED",
             Self::Policy(Denial::ShortName) => "SHORT_NAME",
+            Self::Policy(Denial::VerificationNotOrdinary) => "VERIFICATION_NOT_ORDINARY",
             Self::OutsideWorkspace => "OUTSIDE_WORKSPACE",
             Self::NotFound => "NOT_FOUND",
             Self::NotText => "NOT_TEXT",

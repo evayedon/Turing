@@ -146,6 +146,9 @@ fn cloud_text(scope: &CloudScope) -> String {
     )
 }
 
+/// Model-written plan text shown in the dialog, after the facts Approve binds.
+const PLAN_PREVIEW_CHARS: usize = 2000;
+
 fn plan_text(
     plan: &PlanView,
     verification: Option<&[String]>,
@@ -154,18 +157,6 @@ fn plan_text(
     limits: &Limits,
     cloud: Option<&CloudScope>,
 ) -> String {
-    let steps = plan
-        .steps
-        .iter()
-        .map(|step| field(step))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let paths = plan
-        .files
-        .iter()
-        .map(|path| field(path))
-        .collect::<Vec<_>>()
-        .join("\n");
     let verification = verification.map_or_else(
         || "No verification command".to_owned(),
         |argv| {
@@ -176,15 +167,35 @@ fn plan_text(
                 .join("\n")
         },
     );
+    // Native dialogs do not scroll reliably, so what Approve binds comes before the plan.
     let mut text = format!(
-        "{}\n\nSteps\n{}\n\nExpected files\n{}\n\nVerification argv\n{}\n\nRunning tests runs code the agent wrote.\n{}\nNetwork: {}\nModel calls: {}\nTokens: {}\nTool calls: {}\nTask time (seconds): {}\nCommand time (seconds): {}",
-        field(&plan.summary), steps, paths, verification, field(&sandbox.label),
-        if network { "on" } else { "off" }, limits.model_calls, limits.total_tokens,
-        limits.tool_calls, limits.wall_clock_secs, limits.command_secs,
+        "Verification argv\n{verification}\n\nRunning tests runs code the agent wrote.\n{}\nNetwork: {}\nModel calls: {}\nTokens: {}\nTool calls: {}\nTask time (seconds): {}\nCommand time (seconds): {}",
+        field(&sandbox.label), if network { "on" } else { "off" }, limits.model_calls,
+        limits.total_tokens, limits.tool_calls, limits.wall_clock_secs, limits.command_secs,
     );
     if let Some(scope) = cloud {
         text.push_str("\n\n");
         text.push_str(&cloud_text(scope));
+    }
+    let lines = |items: &[String]| {
+        items
+            .iter()
+            .map(|item| field(item))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let full = format!(
+        "{}\n\nSteps\n{}\n\nExpected files\n{}",
+        field(&plan.summary),
+        lines(&plan.steps),
+        lines(&plan.files),
+    );
+    let mut chars = full.chars();
+    let shown: String = chars.by_ref().take(PLAN_PREVIEW_CHARS).collect();
+    text.push_str("\n\nPlan\n");
+    text.push_str(&shown);
+    if chars.next().is_some() {
+        text.push_str("\n…full plan in the Agent panel");
     }
     text
 }
@@ -248,6 +259,46 @@ mod tests {
         ] {
             assert!(text.contains(expected), "{expected}");
         }
+    }
+
+    #[test]
+    fn plan_text_puts_the_approved_facts_first_and_caps_the_plan() {
+        let plan = PlanView {
+            summary: "s".repeat(4000),
+            steps: vec!["step ".repeat(200); 30],
+            files: vec!["f".repeat(600); 100],
+        };
+        let scope = CloudScope {
+            model: "qwen/qwen3-coder",
+            provider: "OpenRouter",
+            max_calls: 30,
+            max_tokens: 400_000,
+        };
+        let text = plan_text(
+            &plan,
+            Some(&["cargo".into(), "test".into()]),
+            &SandboxView {
+                sandboxed: true,
+                label: "Tests run sandboxed (macOS sandbox-exec).".into(),
+            },
+            true,
+            &Limits::MAX,
+            Some(&scope),
+        );
+        assert!(text.starts_with("Verification argv\n[0] \"cargo\"\n[1] \"test\""));
+        let order = [
+            "Verification argv",
+            "Tests run sandboxed (macOS sandbox-exec).",
+            "Network: on",
+            "Model calls: 30",
+            "OpenRouter",
+            "Plan\n",
+        ]
+        .map(|part| text.find(part).unwrap_or_else(|| panic!("{part}")));
+        assert!(order.is_sorted(), "{order:?}");
+        let shown = &text[order[5]..];
+        assert!(shown.chars().count() < 2200, "{}", shown.len());
+        assert!(shown.ends_with("…full plan in the Agent panel"));
     }
 
     #[test]

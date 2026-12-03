@@ -363,6 +363,7 @@ mod contract_tests {
                 Denial::EmptyArgv.into(),
                 Denial::TestsNotApproved.into(),
                 Denial::ShortName.into(),
+                Denial::VerificationNotOrdinary.into(),
                 ToolRefusal::OutsideWorkspace,
                 ToolRefusal::NotFound,
                 ToolRefusal::NotText,

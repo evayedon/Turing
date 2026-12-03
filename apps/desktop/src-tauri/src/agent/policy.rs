@@ -81,6 +81,9 @@ pub(crate) enum Denial {
     TestsNotApproved,
     /// A Windows 8.3 short name (`GIT~1`) could alias a protected directory.
     ShortName,
+    /// A plan's verification argv must be an ordinary test command; anything that would ask
+    /// (dependencies, network, Git history, inline interpreter code) or is denied rejects it.
+    VerificationNotOrdinary,
 }
 
 /// Binds an approval to one exact action.
@@ -436,6 +439,35 @@ pub(crate) fn action_key(action: &Action) -> ActionKey {
         Finish => hash.update([11]),
     }
     ActionKey(hash.finalize().into())
+}
+
+/// Accepts a plan's verification argv only if it is an ordinary command with no inline
+/// interpreter code: approving the plan lets it run without a further prompt.
+pub(crate) fn ordinary_verification(argv: &[String]) -> Result<(), Denial> {
+    let inline = argv.iter().enumerate().any(|(index, arg)| {
+        let program = program_name(arg);
+        (INTERPRETERS.contains(&program.as_str()) || program.starts_with("python"))
+            && argv[index + 1..].iter().any(|arg| inline_flag(arg))
+    });
+    match classify_command(argv) {
+        Ok(CommandClass::Ordinary) if !inline => Ok(()),
+        _ => Err(Denial::VerificationNotOrdinary),
+    }
+}
+
+/// `-c`, `-e`, `-E`, `-p` alone or in a short-option cluster (`-lc`), or `--eval`, `--print`,
+/// `--command`. A stray match only rejects more.
+fn inline_flag(arg: &str) -> bool {
+    match arg.strip_prefix("--") {
+        Some(long) => ["eval", "print", "command"]
+            .iter()
+            .any(|name| long.starts_with(name)),
+        None => arg.strip_prefix('-').is_some_and(|short| {
+            !short.is_empty()
+                && short.chars().all(|c| c.is_ascii_alphabetic())
+                && short.contains(['c', 'e', 'E', 'p'])
+        }),
+    }
 }
 
 /// Classifies a command for its approval dialog, or denies it outright.
@@ -1491,6 +1523,32 @@ mod tests {
                 decide(Executing, &s, &Edit { path }, &none()),
                 Decision::Ask(AskReason::BuildConfigEdit),
                 "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_verification_command_must_classify_as_ordinary() {
+        for a in [
+            &["cargo", "test"][..],
+            &["pnpm", "test", "--", "-u"],
+            &["git", "status"],
+        ] {
+            assert_eq!(ordinary_verification(&argv(a)), Ok(()), "{a:?}");
+        }
+        for a in [
+            &["git", "push"][..],
+            &["git", "tag", "v1"],
+            &["npm", "install"],
+            &["curl", "https://x"],
+            &["python", "-c", "print(1)"],
+            &["bash", "-c", "cargo test"],
+            &["powershell", "x"],
+        ] {
+            assert_eq!(
+                ordinary_verification(&argv(a)),
+                Err(Denial::VerificationNotOrdinary),
+                "{a:?}"
             );
         }
     }

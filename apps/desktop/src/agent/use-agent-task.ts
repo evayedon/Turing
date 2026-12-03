@@ -189,7 +189,9 @@ export function useAgentTask(
     } catch {
       if (active.current === taskId) {
         setSubmitting(false);
-        setActionError("Couldn't submit the plan. Try again.");
+        setActionError(
+          "Couldn't submit the plan. Check that the verification command is an ordinary test command, then try again.",
+        );
       }
     }
   }

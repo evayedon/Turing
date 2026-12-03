@@ -656,6 +656,11 @@
       {
         "kind": "refused",
         "tool": "write_file",
+        "reason": "VERIFICATION_NOT_ORDINARY"
+      },
+      {
+        "kind": "refused",
+        "tool": "write_file",
         "reason": "OUTSIDE_WORKSPACE"
       },
       {

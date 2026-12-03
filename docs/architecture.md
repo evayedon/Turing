@@ -1163,8 +1163,13 @@ agent edit operations. **Keep** discards the checkpoint. **Roll back** checks
 file versions and asks before replacing later user changes. Interrupted
 checkpoints are offered for recovery when their workspace opens again.
 
-The native **Approve this agent plan?** dialog shows the adjusted argv and
-network setting. Rust checks the sandbox after approval, and the timeline
+The native **Approve this agent plan?** dialog shows the adjusted argv,
+sandbox statement, network setting, limits and cloud scope first, then the
+model-written plan capped at 2,000 characters (the panel shows all of it).
+The verification argv must classify as an ordinary command with no inline
+interpreter code (`-c`, `-e`); a model proposal that does not is refused with
+`VERIFICATION_NOT_ORDINARY`, and an adjusted argv that does not rejects the
+plan. Rust checks the sandbox after approval, and the timeline
 reports the actual result. **Running tests…** is announced before verification
 starts. Each unsandboxed run requires its own native approval.
 

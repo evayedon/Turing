@@ -88,6 +88,9 @@ impl Task<'_> {
             }
             ToolArgs::SubmitPlan(mut plan) => {
                 self.authorize_action(phase, &Action::SubmitPlan)?;
+                if let Some(argv) = &plan.verification {
+                    policy::ordinary_verification(argv)?;
+                }
                 for path in &mut plan.files {
                     *path = canonical(path, false)?;
                 }

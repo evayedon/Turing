@@ -466,11 +466,9 @@ pub(crate) fn agent_submit_plan(
     task_id: Uuid,
     adjustments: PlanAdjustments,
 ) -> Result<(), AgentError> {
-    if adjustments
-        .verification
-        .as_deref()
-        .is_some_and(|argv| !super::tools::valid_argv(argv))
-    {
+    if adjustments.verification.as_deref().is_some_and(|argv| {
+        !super::tools::valid_argv(argv) || super::policy::ordinary_verification(argv).is_err()
+    }) {
         return Err(AgentError::InvalidRequest);
     }
     active(&window, task_id)?.1.submit_plan(adjustments)

@@ -281,7 +281,11 @@ function PlanCard({
         disabled={submitting}
         onChange={(e) => setVerification(e.currentTarget.value)}
       />
-      <small>Enter one argument per line.</small>
+      <small>
+        Enter one argument per line. Use an ordinary test command: no dependency
+        installs, network tools, Git history commands or inline interpreter
+        code.
+      </small>
       <label>
         <input
           type="checkbox"

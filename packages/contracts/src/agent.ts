@@ -202,6 +202,7 @@ export type AgentRefusalCode =
   | "EMPTY_ARGV"
   | "TESTS_NOT_APPROVED"
   | "SHORT_NAME"
+  | "VERIFICATION_NOT_ORDINARY"
   | "OUTSIDE_WORKSPACE"
   | "NOT_FOUND"
   | "NOT_TEXT"

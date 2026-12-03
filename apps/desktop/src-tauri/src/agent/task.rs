@@ -533,11 +533,9 @@ impl Task<'_> {
         })?;
         let adjustments = self.ctx.host.plan_adjustments()?;
         self.check().map_err(phase_error)?;
-        if adjustments
-            .verification
-            .as_deref()
-            .is_some_and(|argv| !tools::valid_argv(argv))
-        {
+        if adjustments.verification.as_deref().is_some_and(|argv| {
+            !tools::valid_argv(argv) || policy::ordinary_verification(argv).is_err()
+        }) {
             return Err(AgentError::InvalidRequest);
         }
         self.verification = adjustments.verification;
