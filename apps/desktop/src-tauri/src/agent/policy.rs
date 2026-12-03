@@ -216,12 +216,6 @@ const GIT_READ: &[&str] = &[
 ];
 
 const GIT_HISTORY: &[&str] = &[
-    "commit",
-    "checkout",
-    "switch",
-    "merge",
-    "cherry-pick",
-    "revert",
     "stash",
     "tag",
     "branch",
@@ -230,7 +224,6 @@ const GIT_HISTORY: &[&str] = &[
     "rm",
     "mv",
     "fetch",
-    "pull",
     "clone",
     "remote",
     "config",
@@ -245,7 +238,29 @@ const GIT_HISTORY: &[&str] = &[
     "update-ref",
 ];
 
-const GIT_DENIED: &[&str] = &["push", "reset", "rebase"];
+/// The agent never commits, pushes, resets or rebases, and never runs a Git operation that
+/// runs hooks: a test could have planted one, and Git runs it unsandboxed.
+const GIT_DENIED: &[&str] = &[
+    "push",
+    "reset",
+    "rebase",
+    "commit",
+    "merge",
+    "pull",
+    "checkout",
+    "switch",
+    "cherry-pick",
+    "am",
+    "revert",
+];
+
+/// Subcommands denied only for these operations, found among the next words: they check out
+/// files or commits and run hooks (`stash pop`, `worktree add`, `submodule update`).
+const GIT_DENIED_OPERATIONS: &[(&str, &[&str])] = &[
+    ("stash", &["apply", "pop", "branch"]),
+    ("worktree", &["add"]),
+    ("submodule", &["update"]),
+];
 
 /// Shells whose inline code is not inspected; always denied.
 const SHELLS: &[&str] = &["ksh", "cmd", "powershell", "pwsh", "nu"];
@@ -534,9 +549,9 @@ fn denied_git_tokens(argv: &[String]) -> Result<(), Denial> {
     let tokens: Vec<String> = tokens(argv).map(str::to_owned).collect();
     for (index, token) in tokens.iter().enumerate() {
         let program = program_name(token);
-        let dashed = program
-            .strip_prefix("git-")
-            .is_some_and(|subcommand| GIT_DENIED.contains(&subcommand));
+        let dashed = program.strip_prefix("git-").is_some_and(|subcommand| {
+            git_subcommand(subcommand, &tokens[index + 1..]) == Err(Denial::DeniedGit)
+        });
         if dashed
             || (program == "git" && classify_git(&tokens[index + 1..]) == Err(Denial::DeniedGit))
         {
@@ -592,22 +607,36 @@ fn classify_git(args: &[String]) -> Result<CommandClass, Denial> {
                 return Err(Denial::DeniedGit);
             }
             option if option.starts_with('-') => return Err(Denial::UnknownGitSubcommand),
-            subcommand => {
-                let subcommand = subcommand.to_ascii_lowercase();
-                let subcommand = subcommand.as_str();
-                return if GIT_DENIED.contains(&subcommand) {
-                    Err(Denial::DeniedGit)
-                } else if GIT_HISTORY.contains(&subcommand) {
-                    Ok(CommandClass::GitHistory)
-                } else if GIT_READ.contains(&subcommand) {
-                    Ok(CommandClass::Ordinary)
-                } else {
-                    Err(Denial::UnknownGitSubcommand)
-                };
-            }
+            subcommand => return git_subcommand(subcommand, &args[index + 1..]),
         }
     }
     Err(Denial::UnknownGitSubcommand)
+}
+
+/// Classifies `git <subcommand> <rest>`. Only the first words of `rest` are looked at, which
+/// keeps scanning every `git` word of an argv linear.
+fn git_subcommand(subcommand: &str, rest: &[String]) -> Result<CommandClass, Denial> {
+    let subcommand = subcommand.to_ascii_lowercase();
+    let subcommand = subcommand.as_str();
+    let denied_operation = GIT_DENIED_OPERATIONS
+        .iter()
+        .find(|(name, _)| *name == subcommand)
+        .is_some_and(|(_, operations)| {
+            rest.iter().take(MAX_GIT_OPTIONS + 1).any(|word| {
+                operations
+                    .iter()
+                    .any(|operation| word.eq_ignore_ascii_case(operation))
+            })
+        });
+    if GIT_DENIED.contains(&subcommand) || denied_operation {
+        Err(Denial::DeniedGit)
+    } else if GIT_HISTORY.contains(&subcommand) {
+        Ok(CommandClass::GitHistory)
+    } else if GIT_READ.contains(&subcommand) {
+        Ok(CommandClass::Ordinary)
+    } else {
+        Err(Denial::UnknownGitSubcommand)
+    }
 }
 
 pub(crate) fn build_config(path: &str) -> bool {
@@ -941,6 +970,10 @@ mod tests {
         );
         assert_eq!(
             classify_command(&argv(&["git", "commit", "-m", "x"])),
+            Err(Denial::DeniedGit)
+        );
+        assert_eq!(
+            classify_command(&argv(&["git", "tag", "v1"])),
             Ok(CommandClass::GitHistory)
         );
         assert_eq!(
@@ -1174,7 +1207,7 @@ mod tests {
         );
         assert_eq!(
             classify_command(&argv(&["sudo", "git", "commit"])),
-            Ok(CommandClass::GitHistory)
+            Err(Denial::DeniedGit)
         );
         assert_eq!(
             classify_command(&argv(&["env", "A=1", "git", "-C", "x", "status"])),
@@ -1287,7 +1320,7 @@ mod tests {
                 CommandClass::Network,
             ),
             (
-                &["bash", "-c", "ls && git commit -m x"],
+                &["bash", "-c", "ls && git tag v1"],
                 CommandClass::GitHistory,
             ),
             (&["npx", "cowsay"], CommandClass::Dependency),
@@ -1458,6 +1491,43 @@ mod tests {
                 decide(Executing, &s, &Edit { path }, &none()),
                 Decision::Ask(AskReason::BuildConfigEdit),
                 "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_agent_never_runs_git_that_runs_hooks_or_rewrites_history() {
+        for a in [
+            &["git", "commit", "-m", "x"][..],
+            &["git", "-C", "sub", "commit", "--amend"],
+            &["git", "merge", "main"],
+            &["git", "pull"],
+            &["git", "checkout", "main"],
+            &["git", "switch", "-c", "x"],
+            &["git", "cherry-pick", "abc"],
+            &["git", "am", "patch"],
+            &["git", "revert", "HEAD"],
+            &["git", "stash", "pop"],
+            &["git", "stash", "apply", "stash@{0}"],
+            &["git", "worktree", "add", "../x"],
+            &["git", "submodule", "update", "--init"],
+            &["git", "submodule", "--quiet", "update"],
+            &["git-commit", "-m", "x"],
+            &["bash", "-c", "ls && git commit -m x"],
+            &["env", "A=1", "git", "merge", "x"],
+        ] {
+            assert_eq!(classify_command(&argv(a)), Err(Denial::DeniedGit), "{a:?}");
+        }
+        for a in [
+            &["git", "stash", "list"][..],
+            &["git", "worktree", "list"],
+            &["git", "submodule", "status"],
+            &["git", "tag", "v1"],
+        ] {
+            assert_eq!(
+                classify_command(&argv(a)),
+                Ok(CommandClass::GitHistory),
+                "{a:?}"
             );
         }
     }

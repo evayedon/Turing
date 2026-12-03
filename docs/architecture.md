@@ -1146,7 +1146,12 @@ Modules under `apps/desktop/src-tauri/src/`:
   arguments, a stripped environment, bounded output, and a timeout.
 
 Every tool call passes the Rust policy gate. Only native dialogs grant
-approvals. In cloud mode, task consent precedes model calls. The timeline
+approvals. `run_command` denies every Git operation that runs hooks or
+changes history: `commit`, `merge`, `pull`, `checkout`, `switch`,
+`cherry-pick`, `am`, `revert`, `push`, `reset`, `rebase`, `stash
+apply/pop/branch`, `worktree add` and `submodule update`. The agent therefore
+cannot run a hook a test planted, so the `gitWarning` gate only needs to guard
+the Git panel; it does not cover the integrated terminal. In cloud mode, task consent precedes model calls. The timeline
 records the files and ranges sent for each call and the provider's measured
 token usage.
 
