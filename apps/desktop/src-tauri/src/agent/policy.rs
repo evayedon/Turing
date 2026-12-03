@@ -241,13 +241,10 @@ const GIT_READ: &[&str] = &[
 
 const GIT_HISTORY: &[&str] = &[
     "stash",
-    "tag",
     "branch",
     "restore",
-    "add",
     "rm",
     "mv",
-    "fetch",
     "clone",
     "remote",
     "config",
@@ -263,8 +260,13 @@ const GIT_HISTORY: &[&str] = &[
 ];
 
 /// The agent never commits, pushes, resets or rebases, and never runs a Git operation that
-/// runs hooks: a test could have planted one, and Git runs it unsandboxed.
+/// runs hooks, filters or helpers: a test could have planted one, and Git runs it
+/// unsandboxed. The agent has no reason to stage, tag or fetch (`add` runs clean filters,
+/// `fetch` credential helpers and auto-gc, `tag` the reference-transaction hook).
 const GIT_DENIED: &[&str] = &[
+    "add",
+    "tag",
+    "fetch",
     "push",
     "reset",
     "rebase",
@@ -1065,6 +1067,10 @@ mod tests {
         );
         assert_eq!(
             classify_command(&argv(&["git", "tag", "v1"])),
+            Err(Denial::DeniedGit)
+        );
+        assert_eq!(
+            classify_command(&argv(&["git", "branch", "x"])),
             Ok(CommandClass::GitHistory)
         );
         assert_eq!(
@@ -1455,7 +1461,7 @@ mod tests {
                 CommandClass::Network,
             ),
             (
-                &["bash", "-c", "ls && git tag v1"],
+                &["bash", "-c", "ls && git branch x"],
                 CommandClass::GitHistory,
             ),
             (&["npx", "cowsay"], CommandClass::Dependency),
@@ -1680,6 +1686,14 @@ mod tests {
             &["git-commit", "-m", "x"],
             &["bash", "-c", "ls && git commit -m x"],
             &["env", "A=1", "git", "merge", "x"],
+            // Clean filters run on add, and fetch can run credential helpers and auto-gc.
+            &["git", "add", "."],
+            &["git", "-C", "sub", "add", "src/lib.rs"],
+            &["git-add", "-A"],
+            &["git", "tag", "v1"],
+            &["git", "TAG", "-d", "v1"],
+            &["git", "fetch", "origin"],
+            &["bash", "-c", "git fetch --all"],
         ] {
             assert_eq!(classify_command(&argv(a)), Err(Denial::DeniedGit), "{a:?}");
         }
@@ -1687,7 +1701,7 @@ mod tests {
             &["git", "stash", "list"][..],
             &["git", "worktree", "list"],
             &["git", "submodule", "status"],
-            &["git", "tag", "v1"],
+            &["git", "branch", "x"],
         ] {
             assert_eq!(
                 classify_command(&argv(a)),
