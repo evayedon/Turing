@@ -1431,10 +1431,17 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Event::Diagnostics { version: 1, .. }))
         });
-        for (request_id, feature, new_name) in [
-            (3, Feature::PrepareRename, None),
-            (4, Feature::Rename, Some("renamed".into())),
-        ] {
+        // clangd's background index fills in unopened files asynchronously, so a
+        // rename sent too early omits them; retry until it covers the header.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut request_id = 2;
+        loop {
+            request_id += 1;
+            let (feature, new_name) = if request_id == 3 {
+                (Feature::PrepareRename, None)
+            } else {
+                (Feature::Rename, Some("renamed".into()))
+            };
             session
                 .apply(
                     &registry,
@@ -1468,22 +1475,25 @@ mod tests {
                 .unwrap();
             if request_id == 3 {
                 assert_eq!(value, json!({"placeholder":"item"}));
-            } else {
+                continue;
+            }
+            if value.pointer("/files/1/path") == Some(&json!("helper.hpp")) {
                 assert_eq!(
                     value.pointer("/files/0/path"),
                     Some(&json!("hello.cpp")),
                     "{value}"
                 );
                 assert_eq!(
-                    value.pointer("/files/1/path"),
-                    Some(&json!("helper.hpp")),
-                    "{value}"
-                );
-                assert_eq!(
                     value.pointer("/files/1/documentVersion"),
                     Some(&Value::Null)
                 );
+                return;
             }
+            assert!(
+                Instant::now() < deadline,
+                "rename never covered the unopened header; last response: {value}"
+            );
+            thread::sleep(Duration::from_millis(500));
         }
     }
 
