@@ -1150,6 +1150,7 @@ mod platform_tests {
         }
         std::mem::forget(process);
         std::mem::forget(log);
+        crate::mcp::grants::simulate_crash(&logs, session);
         assert!(logged
             .iter()
             .all(|path| session_has_allow_ace(Path::new(path), session)));

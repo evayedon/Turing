@@ -119,6 +119,16 @@ impl Connection {
         headers: Vec<(String, String)>,
         init_timeout: Duration,
     ) -> Result<Self, McpError> {
+        Self::connect_http_with(reqwest::Client::builder(), url, headers, init_timeout).await
+    }
+
+    /// `builder` is a test seam: whatever proxy it carries is cleared.
+    pub(crate) async fn connect_http_with(
+        builder: reqwest::ClientBuilder,
+        url: reqwest::Url,
+        headers: Vec<(String, String)>,
+        init_timeout: Duration,
+    ) -> Result<Self, McpError> {
         let mut custom = HashMap::new();
         for (name, value) in &headers {
             let name = HeaderName::try_from(name).map_err(|_| McpError::InvalidSecretName)?;
@@ -127,7 +137,10 @@ impl Connection {
             value.set_sensitive(true);
             custom.insert(name, value);
         }
-        let client = reqwest::Client::builder()
+        // Secret headers go only to the server's own URL: never to a proxy or a redirect.
+        let client = builder
+            .no_proxy()
+            .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| McpError::StartFailed)?;

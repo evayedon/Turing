@@ -19,7 +19,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering::SeqCst},
-        Arc, Mutex,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -55,6 +55,23 @@ impl McpApprover for Declining {
     fn unsandboxed_start(&self, _def: &ServerDefinition, _reason: &str) -> bool {
         self.0.fetch_add(1, SeqCst);
         false
+    }
+}
+
+/// Holds the first start inside its approval until released; later starts go straight on.
+struct Gated {
+    calls: AtomicUsize,
+    entered: Mutex<mpsc::Sender<()>>,
+    release: Mutex<mpsc::Receiver<()>>,
+}
+
+impl McpApprover for Gated {
+    fn unsandboxed_start(&self, _def: &ServerDefinition, _reason: &str) -> bool {
+        if self.calls.fetch_add(1, SeqCst) == 0 {
+            self.entered.lock().unwrap().send(()).unwrap();
+            self.release.lock().unwrap().recv_timeout(DEADLINE).unwrap();
+        }
+        true
     }
 }
 
@@ -305,6 +322,82 @@ fn http_initialize_list_and_call() {
     ));
     assert_eq!(refused.err(), Some(McpError::ProtocolError));
     assert!(redirecting.paths().iter().all(|path| path == "/mcp"));
+}
+
+#[test]
+fn secret_headers_never_go_through_a_proxy() {
+    let server = FakeHttpMcp::start(false);
+    // A proxy that accepts but never answers: a request sent there would hang the start.
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", proxy.local_addr().unwrap());
+    let builder = reqwest::Client::builder().proxy(reqwest::Proxy::all(address).unwrap());
+    let headers = vec![("Authorization".to_owned(), "Bearer http-secret".to_owned())];
+    let connection = block_on(Connection::connect_http_with(
+        builder,
+        server.url(),
+        headers,
+        LONG,
+    ))
+    .unwrap();
+    assert_eq!(
+        names(&block_on(connection.list_tools()).unwrap()),
+        ["echo", "write"]
+    );
+    proxy.set_nonblocking(true).unwrap();
+    assert!(
+        matches!(proxy.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+        "a request went to the proxy"
+    );
+    block_on(connection.close());
+}
+
+#[test]
+fn a_workspace_closed_while_a_caller_waits_to_start_gets_no_server() {
+    let harness = Harness::new();
+    let workspace = Workspace::open("main");
+    let liveness = Liveness::new();
+    let def = harness.server(&["basic", &liveness.port(), "s"]);
+    // Forced unsandboxed, so the first start pauses inside its approval.
+    let service = McpService::forcing_unsandboxed();
+    let (entered, started) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let approver = Gated {
+        calls: AtomicUsize::new(0),
+        entered: Mutex::new(entered),
+        release: Mutex::new(released),
+    };
+    let ctx = harness.ctx(&workspace, &approver, INIT_TIMEOUT);
+    thread::scope(|scope| {
+        let first = scope.spawn(|| block_on(service.connection(&ctx, &def)));
+        started.recv_timeout(DEADLINE).unwrap();
+        // The second caller passed the workspace check and now waits for the start gate.
+        let second = scope.spawn(|| block_on(service.connection(&ctx, &def)));
+        wait_until("the second caller to wait for the gate", || {
+            service.start_waiters(&workspace.id, def.id) == 2
+        });
+        // What workspace_close does.
+        workspace
+            .service
+            .registry()
+            .unwrap()
+            .close(&workspace.owner, &workspace.id)
+            .unwrap();
+        service.stop_workspace(&workspace.id);
+        release.send(()).unwrap();
+        // The closed workspace wins over "stopped while starting".
+        assert_eq!(first.join().unwrap().err(), Some(McpError::WorkspaceDenied));
+        assert_eq!(
+            second.join().unwrap().err(),
+            Some(McpError::WorkspaceDenied)
+        );
+    });
+    assert_eq!(service.state(&workspace.id, def.id), ServerState::Stopped);
+    for _ in 0..2 {
+        let (_, stream) = liveness.accept();
+        assert!(ended(&stream), "a server outlived the closed workspace");
+    }
+    let logs = fs::read_dir(harness.store.grants_dir()).unwrap();
+    assert_eq!(logs.count(), 0);
 }
 
 #[test]

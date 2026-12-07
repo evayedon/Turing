@@ -1,5 +1,7 @@
 //! Durable recovery records for sandbox grants. Recover only at startup, before
-//! any live session can own a log.
+//! any live session of this process can own a log. Each log names the Turing process that
+//! owns it, and recovery leaves alone the logs of an owner that is still running (another
+//! Turing instance sharing the same app data).
 
 use crate::{
     agent::checkpoint::{atomic_write, read_limited},
@@ -14,6 +16,8 @@ use std::{
 use uuid::Uuid;
 
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
+/// An interrupted write's temp file this old belongs to no live write.
+const STALE_PENDING: std::time::Duration = std::time::Duration::from_secs(600);
 
 pub(crate) struct GrantLog {
     dir: PathBuf,
@@ -31,6 +35,11 @@ impl GrantLog {
 
         if fs::symlink_metadata(dir.join(retired_name(session))).is_ok() {
             return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        // The owner first, so a log never exists without one (on a supported OS).
+        if let Some(started) = process_start(std::process::id()) {
+            let owner = format!("{} {started}", std::process::id());
+            atomic_write(dir, &owner_name(session), owner.as_bytes())?;
         }
         let name = format!("{session}.json");
         let mut temp = tempfile::Builder::new()
@@ -94,8 +103,26 @@ impl GrantLog {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
-        remove(&self.dir, &self.dir.join(self.name))
+        remove(&self.dir, &self.dir.join(self.name))?;
+        remove_owner(&self.dir, self.session)
     }
+}
+
+fn remove_owner(dir: &Path, session: Uuid) -> io::Result<()> {
+    match fs::remove_file(dir.join(owner_name(session))) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Makes the session's owner look dead (a pid that now names another process).
+#[cfg(test)]
+pub(crate) fn simulate_crash(dir: &Path, session: Uuid) {
+    fs::write(
+        dir.join(owner_name(session)),
+        format!("{} 0", std::process::id()),
+    )
+    .unwrap();
 }
 
 pub(crate) fn recover_stale(dir: &Path) -> io::Result<usize> {
@@ -110,6 +137,24 @@ fn retired_name(session: Uuid) -> String {
 
 fn process_name(session: Uuid) -> String {
     format!("{session}.pid")
+}
+
+fn owner_name(session: Uuid) -> String {
+    format!("{session}.owner")
+}
+
+/// The pid in a `pid start` record, while that pid is still the same process.
+fn running(record: &Path) -> Option<u32> {
+    let text = read_limited(record, 64).ok()?;
+    let text = String::from_utf8_lossy(&text);
+    let (pid, started) = text.split_once(' ')?;
+    let pid = pid.parse::<u32>().ok().filter(|pid| *pid > 1)?;
+    (process_start(pid).as_deref() == Some(started)).then_some(pid)
+}
+
+/// Whether the session's owning Turing process is still running.
+fn owner_alive(dir: &Path, session: &str) -> bool {
+    running(&dir.join(format!("{session}.owner"))).is_some()
 }
 
 /// When `pid` started, so a recorded pid that the OS has since reused is never signalled.
@@ -144,32 +189,51 @@ fn process_start(pid: u32) -> Option<String> {
     ))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+fn process_start(pid: u32) -> Option<String> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, FILETIME, STILL_ACTIVE},
+        System::Threading::{
+            GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+    };
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    let mut code = 0;
+    let running = unsafe {
+        GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) != 0
+            && GetExitCodeProcess(process, &mut code) != 0
+    } && code == STILL_ACTIVE as u32;
+    unsafe { CloseHandle(process) };
+    running.then(|| format!("{}.{}", created.dwHighDateTime, created.dwLowDateTime))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn process_start(_pid: u32) -> Option<String> {
     None
 }
 
 /// Kills a recorded server's process group, but only while its leader is the same process.
+// shortcut: a group whose leader already exited is not killed (its pgid cannot be proven to be
+// the server's), and a pid could exit and be reused between the check and the kill; checking
+// each member's start time would close both.
 fn kill_recorded(record: &Path) {
-    let Ok(text) = read_limited(record, 64) else {
-        return;
-    };
-    let text = String::from_utf8_lossy(&text);
-    let Some((pid, started)) = text.split_once(' ') else {
-        return;
-    };
-    let Ok(pid) = pid.parse::<u32>() else {
-        return;
-    };
-    if pid > 1 && process_start(pid).as_deref() == Some(started) {
-        #[cfg(unix)]
-        if let Ok(pid) = libc::pid_t::try_from(pid) {
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-                libc::kill(pid, libc::SIGKILL);
-            }
+    #[cfg(unix)]
+    if let Some(pid) = running(record).and_then(|pid| libc::pid_t::try_from(pid).ok()) {
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+            libc::kill(pid, libc::SIGKILL);
         }
     }
+    #[cfg(not(unix))]
+    let _ = record;
 }
 
 fn valid_path(path: &str) -> bool {
@@ -196,20 +260,37 @@ fn recover_with(
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error),
     }
-    // First end servers that outlived a crash, and clear files no live session can own: an
-    // interrupted create's temp file, and retirements from earlier runs whose log is gone.
+    // First end servers that outlived their (dead) owner, and clear files no live session can
+    // own: old temp files of interrupted writes, retirements from earlier runs whose log is
+    // gone, and owner records left without a log.
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let path = entry.path();
-        if name.ends_with(".pid") {
-            kill_recorded(&path);
-            let _ = fs::remove_file(&path);
+        let log_gone =
+            |session: &str| fs::symlink_metadata(dir.join(format!("{session}.json"))).is_err();
+        if let Some(session) = name.strip_suffix(".pid") {
+            if !owner_alive(dir, session) {
+                kill_recorded(&path);
+                let _ = fs::remove_file(&path);
+            }
         } else if name.starts_with(".pending-") {
-            let _ = fs::remove_file(&path);
+            let old = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age > STALE_PENDING);
+            if old {
+                let _ = fs::remove_file(&path);
+            }
         } else if let Some(session) = name.strip_suffix(".retired") {
-            if fs::symlink_metadata(dir.join(format!("{session}.json"))).is_err() {
+            if log_gone(session) {
+                let _ = fs::remove_file(&path);
+            }
+        } else if let Some(session) = name.strip_suffix(".owner") {
+            if log_gone(session) && !owner_alive(dir, session) {
                 let _ = fs::remove_file(&path);
             }
         }
@@ -234,6 +315,9 @@ fn recover_with(
         else {
             continue;
         };
+        if owner_alive(dir, &session.to_string()) {
+            continue;
+        }
         let log = entry.path();
         let paths = read_limited(&log, MAX_LOG_BYTES)
             .ok()
@@ -249,6 +333,7 @@ fn recover_with(
         match retired
             .and_then(|()| revoke(session, &paths))
             .and_then(|()| remove(dir, &log))
+            .and_then(|()| remove_owner(dir, session))
         {
             Ok(()) => recovered += 1,
             Err(error) => {
@@ -281,6 +366,9 @@ mod tests {
             io::ErrorKind::AlreadyExists
         );
         drop(log);
+        // The owner (this process) is alive: another instance's recovery leaves the log alone.
+        assert_eq!(recover_with(&dir, |_, _| unreachable!()).unwrap(), 0);
+        simulate_crash(&dir, session);
 
         let record = dir.join(format!("{session}.json"));
         assert_eq!(
@@ -327,15 +415,25 @@ mod tests {
         let dir = root.path();
         let gone = Uuid::new_v4();
         let pending = dir.join(".pending-abc");
+        let fresh = dir.join(".pending-def");
         let stale = dir.join(format!("{gone}.retired"));
         let planted = dir.join(format!("{}.json", Uuid::new_v4()));
         fs::write(&pending, b"[]").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&pending)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - 2 * STALE_PENDING)
+            .unwrap();
+        // A fresh temp file may be another instance's write in progress.
+        fs::write(&fresh, b"[]").unwrap();
         fs::write(&stale, b"").unwrap();
         fs::create_dir(&planted).unwrap();
         // Twice: a directory named like a log never fails recovery.
         assert_eq!(recover_with(dir, |_, _| Ok(())).unwrap(), 0);
         assert_eq!(recover_with(dir, |_, _| Ok(())).unwrap(), 0);
         assert!(!pending.exists());
+        assert!(fresh.exists());
         assert!(!stale.exists());
         assert!(planted.is_dir());
         GrantLog::create(dir, gone).unwrap().finish().unwrap();
@@ -356,7 +454,8 @@ mod tests {
             .process_group(0)
             .spawn()
             .unwrap();
-        let log = GrantLog::create(dir.path(), Uuid::new_v4()).unwrap();
+        let session = Uuid::new_v4();
+        let log = GrantLog::create(dir.path(), session).unwrap();
         log.record_process(server.id()).unwrap();
         // A record whose pid now names a different process (pid reuse) is never signalled.
         fs::write(
@@ -365,6 +464,11 @@ mod tests {
         )
         .unwrap();
         std::mem::forget(log);
+        // A live owner (another Turing instance) keeps its server and its log.
+        assert_eq!(recover_stale(dir.path()).unwrap(), 0);
+        assert!(server.try_wait().unwrap().is_none());
+        assert!(dir.path().join(format!("{session}.pid")).exists());
+        simulate_crash(dir.path(), session);
         assert_eq!(recover_stale(dir.path()).unwrap(), 1);
         assert_eq!(server.wait().unwrap().signal(), Some(libc::SIGKILL));
         assert!(other.try_wait().unwrap().is_none());

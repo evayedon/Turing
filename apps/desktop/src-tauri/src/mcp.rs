@@ -132,6 +132,14 @@ pub(crate) struct McpService {
 }
 
 impl McpService {
+    /// How many callers hold this server's start gate or wait for it.
+    #[cfg(test)]
+    pub(crate) fn start_waiters(&self, workspace_id: &str, id: Uuid) -> usize {
+        lock(&self.starts)
+            .get(&(workspace_id.to_owned(), id))
+            .map_or(0, |gate| Arc::strong_count(gate) - 1)
+    }
+
     #[cfg(test)]
     pub(crate) fn forcing_unsandboxed() -> Self {
         Self {
@@ -148,16 +156,9 @@ impl McpService {
         def: &ServerDefinition,
     ) -> Result<Arc<Connection>, McpError> {
         self.recover_grants_once(ctx.store);
-        ctx.registry
-            .registry()
-            .ok()
-            .and_then(|registry| {
-                registry
-                    .authorize(ctx.owner, ctx.workspace_id)
-                    .ok()
-                    .map(drop)
-            })
-            .ok_or(McpError::WorkspaceDenied)?;
+        if !workspace_open(ctx) {
+            return Err(McpError::WorkspaceDenied);
+        }
         def.validate()?;
         let key = (ctx.workspace_id.to_owned(), def.id);
         let gate = Arc::clone(lock(&self.starts).entry(key.clone()).or_default());
@@ -172,13 +173,24 @@ impl McpService {
         lock(&self.slots).insert(key.clone(), Slot::Starting);
         let started = self.start(ctx, def).await;
         let mut slots = lock(&self.slots);
-        if !matches!(slots.get(&key), Some(Slot::Starting)) {
-            // Stopped while starting (a closed workspace or window): never keep it.
+        // Checked again under the lock: the workspace may have closed while this caller waited
+        // for the gate or started, after its close already stopped this workspace's sessions.
+        let open = workspace_open(ctx);
+        let starting = matches!(slots.get(&key), Some(Slot::Starting));
+        if !open || !starting {
+            // Never keep a server for a closed workspace, or one stopped while starting.
+            if starting {
+                slots.remove(&key);
+            }
             drop(slots);
             if let Ok(session) = started {
                 session.stop();
             }
-            return Err(McpError::Cancelled);
+            return Err(if open {
+                McpError::Cancelled
+            } else {
+                McpError::WorkspaceDenied
+            });
         }
         match started {
             Ok(session) => {
@@ -394,6 +406,12 @@ impl McpService {
             Err(error) => Err((abandon(log, error), stderr)),
         }
     }
+}
+
+fn workspace_open(ctx: &StartContext<'_>) -> bool {
+    ctx.registry
+        .registry()
+        .is_ok_and(|registry| registry.authorize(ctx.owner, ctx.workspace_id).is_ok())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
