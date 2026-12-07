@@ -810,3 +810,88 @@ fn http_reply(request: &Value) -> Option<Value> {
     };
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
+
+#[test]
+fn a_fresh_start_rechecks_cached_tools() {
+    use crate::mcp::{
+        store::{ServerCache, WorkspaceMcp, WorkspaceServer},
+        tools::{ToolInfo, ToolRule, ToolRuleEntry},
+    };
+    let harness = Harness::new();
+    let workspace = Workspace::open("main");
+    let def = harness.server(&["basic"]);
+    harness.store.save_definition(&def).unwrap();
+    let key = crate::drafts::approved(
+        &workspace.service.registry().unwrap(),
+        &workspace.owner,
+        &workspace.id,
+    )
+    .unwrap()
+    .0;
+    // Cached from an earlier run, when search_issues had another description and was allowed.
+    let schema = json!({ "type": "object", "properties": { "query": { "type": "string" } } });
+    let old = crate::mcp::tools::tool_identity("search_issues", "Search issues (old)", &schema);
+    let stale = ToolInfo {
+        name: "search_issues".into(),
+        title: None,
+        description: "Search issues (old)".into(),
+        input_schema: schema,
+        annotations: None,
+        identity: old.clone(),
+    };
+    harness
+        .store
+        .save_cache(
+            def.id,
+            &ServerCache {
+                tools: vec![stale],
+                sandboxed: Some(true),
+                sandbox_label: None,
+            },
+        )
+        .unwrap();
+    let allowed = ToolRuleEntry {
+        rule: ToolRule::Allow,
+        identity: old.clone(),
+        changed: false,
+    };
+    let mut rules = WorkspaceMcp::default();
+    rules.servers.insert(
+        def.id,
+        WorkspaceServer {
+            enabled: true,
+            tools: [
+                ("search_issues".to_owned(), allowed.clone()),
+                ("removed".to_owned(), allowed),
+            ]
+            .into(),
+        },
+    );
+    harness.store.save_workspace(&key, &rules).unwrap();
+
+    let service = McpService::default();
+    let ctx = harness.ctx(&workspace, &Approver, INIT_TIMEOUT);
+    block_on(service.connection(&ctx, &def)).unwrap();
+
+    let server = &harness.store.workspace(&key).unwrap().servers[&def.id];
+    assert!(server.enabled);
+    let entry = &server.tools["search_issues"];
+    assert_eq!(entry.rule, ToolRule::Ask);
+    assert!(entry.changed);
+    assert_ne!(entry.identity, old);
+    assert_eq!(
+        server.tools.keys().collect::<Vec<_>>(),
+        ["create_issue", "search_issues"]
+    );
+    let cache = crate::mcp::tools::cached(&harness.store, def.id);
+    let names: Vec<_> = cache.tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert_eq!(names, ["create_issue", "search_issues"]);
+    assert_eq!(cache.tools[1].identity, entry.identity);
+    assert_eq!(cache.sandboxed, Some(!cfg!(windows)));
+    assert!(cache.sandbox_label.is_some());
+
+    // discover on the running server lists the same tools and leaves the rules alone.
+    let tools = block_on(service.discover(&ctx, &def)).unwrap();
+    assert_eq!(tools, cache.tools);
+    service.stop_all();
+}

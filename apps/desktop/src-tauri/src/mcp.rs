@@ -12,7 +12,7 @@ pub(crate) mod url;
 use crate::{
     execution::{
         sandbox::ServerProfile,
-        session::{resolve_server_program, ServerProcess, SessionSpec, StderrTail},
+        session::{resolve_server_program, ServerProcess, SessionSandbox, SessionSpec, StderrTail},
         ExecutionError,
     },
     workspace::WorkspaceService,
@@ -28,7 +28,8 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::Duration,
 };
-use store::{CwdMode, McpStore, SecretKind, ServerDefinition, Transport};
+use store::{CwdMode, McpStore, SecretKind, ServerCache, ServerDefinition, Transport};
+use tools::{ToolInfo, ToolRule, ToolRuleEntry};
 use uuid::Uuid;
 
 /// Most server definitions one device keeps.
@@ -41,6 +42,12 @@ pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const MAX_RESULT_BYTES: usize = 64 * 1024;
 /// Largest JSON-RPC message a server may send (one stdio line, or one HTTP body or event).
 pub(crate) const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Most tools kept from one server.
+pub(crate) const MAX_TOOLS_PER_SERVER: usize = 128;
+/// Longest tool description (and title) kept.
+pub(crate) const MAX_DESCRIPTION_CHARS: usize = 1024;
+/// Largest input schema; a tool with a larger one is not kept.
+pub(crate) const MAX_SCHEMA_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -171,7 +178,18 @@ impl McpService {
         // Restart on demand: whatever is left of a failed session goes first.
         self.stop_where(|candidate| *candidate == key);
         lock(&self.slots).insert(key.clone(), Slot::Starting);
-        let started = self.start(ctx, def).await;
+        let started = match self.start(ctx, def).await {
+            // Tools that changed while the server was stopped drop to Ask before any call.
+            Ok(session) => match self.recheck(ctx, def, &session.connection).await {
+                Ok(_) => Ok(session),
+                Err(error) => {
+                    let stderr = session.connection.stderr();
+                    session.stop();
+                    Err((error, stderr))
+                }
+            },
+            Err(failed) => Err(failed),
+        };
         let mut slots = lock(&self.slots);
         // Checked again under the lock: the workspace may have closed while this caller waited
         // for the gate or started, after its close already stopped this workspace's sessions.
@@ -207,6 +225,98 @@ impl McpService {
                 Err(error)
             }
         }
+    }
+
+    /// Starts the server if needed and refreshes its cached tools and this workspace's rules.
+    pub(crate) async fn discover(
+        &self,
+        ctx: &StartContext<'_>,
+        def: &ServerDefinition,
+    ) -> Result<Vec<ToolInfo>, McpError> {
+        let connection = self.connection(ctx, def).await?;
+        self.recheck(ctx, def, &connection).await
+    }
+
+    /// Lists the server's tools, caches them with the sandbox state, and resets new or
+    /// changed tools in this workspace to Ask.
+    async fn recheck(
+        &self,
+        ctx: &StartContext<'_>,
+        def: &ServerDefinition,
+        connection: &Connection,
+    ) -> Result<Vec<ToolInfo>, McpError> {
+        let workspace_key = {
+            let registry = ctx
+                .registry
+                .registry()
+                .map_err(|_| McpError::WorkspaceDenied)?;
+            crate::drafts::approved(&registry, ctx.owner, ctx.workspace_id)
+                .map_err(|_| McpError::WorkspaceDenied)?
+                .0
+        };
+        let listed = connection.list_tools().await?;
+        let tools = tools::sanitize(listed.iter().map(ToolInfo::from_rmcp).collect());
+        let (sandboxed, sandbox_label) = match connection.sandbox() {
+            None => (None, None),
+            Some(SessionSandbox::Sandboxed { label }) => (Some(true), Some(label.to_owned())),
+            Some(SessionSandbox::Unsandboxed { reason }) => (Some(false), Some(reason.to_owned())),
+        };
+        let cache = ServerCache {
+            tools,
+            sandboxed,
+            sandbox_label,
+        };
+        ctx.store.save_cache(def.id, &cache)?;
+        ctx.store.update_workspace(&workspace_key, |workspace| {
+            let server = workspace.servers.entry(def.id).or_default();
+            tools::reconcile(&mut server.tools, &cache.tools);
+        })?;
+        Ok(cache.tools)
+    }
+
+    /// Sets one tool's rule in a workspace. Allow needs `confirm_allow()` and is refused on a
+    /// local server not known to run sandboxed (B1). Any rule clears the change flag.
+    pub(crate) fn set_rule(
+        &self,
+        store: &McpStore,
+        workspace_key: &str,
+        server: Uuid,
+        tool: &str,
+        rule: ToolRule,
+        confirm_allow: &dyn Fn() -> bool,
+    ) -> Result<(), McpError> {
+        let def = store
+            .definitions()?
+            .into_iter()
+            .find(|def| def.id == server)
+            .ok_or(McpError::NotFound)?;
+        let cache = tools::cached(store, server);
+        // The rule binds to the tool as last listed, the one the panel shows.
+        let identity = cache
+            .tools
+            .iter()
+            .find(|cached| cached.name == tool)
+            .ok_or(McpError::NotFound)?
+            .identity
+            .clone();
+        if rule == ToolRule::Allow {
+            // The cache holds the last start's sandbox state; unknown counts as unsandboxed.
+            if tools::local_unsandboxed(&def, &cache) {
+                return Err(McpError::AllowUnavailable);
+            }
+            if !confirm_allow() {
+                return Err(McpError::ApprovalDeclined);
+            }
+        }
+        store.update_workspace(workspace_key, |workspace| {
+            let entry = ToolRuleEntry {
+                rule,
+                identity,
+                changed: false,
+            };
+            let server = workspace.servers.entry(server).or_default();
+            server.tools.insert(tool.to_owned(), entry);
+        })
     }
 
     pub(crate) fn state(&self, workspace_id: &str, id: Uuid) -> ServerState {
@@ -418,4 +528,173 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use store::{ServerCache, WorkspaceAccess, WorkspaceServer};
+    use tools::{ToolInfo, ToolRule, ToolRuleEntry};
+
+    fn tool(name: &str) -> ToolInfo {
+        let schema = serde_json::json!({"type": "object"});
+        ToolInfo {
+            name: name.into(),
+            title: None,
+            description: "d".into(),
+            identity: tools::tool_identity(name, "d", &schema),
+            input_schema: schema,
+            annotations: None,
+        }
+    }
+
+    fn definition(transport: Transport) -> ServerDefinition {
+        ServerDefinition {
+            id: Uuid::new_v4(),
+            name: format!("server {}", Uuid::new_v4()),
+            transport,
+            secrets: Vec::new(),
+            workspace_access: WorkspaceAccess::None,
+        }
+    }
+
+    fn entry(store: &McpStore, id: Uuid, name: &str) -> Option<ToolRuleEntry> {
+        let workspace = store.workspace("ws").unwrap();
+        workspace.servers.get(&id)?.tools.get(name).cloned()
+    }
+
+    #[test]
+    fn setting_allow_needs_confirmation_and_a_sandbox() {
+        let root = tempfile::tempdir().unwrap();
+        let store = McpStore::open(root.path()).unwrap();
+        let service = McpService::default();
+        let local = definition(Transport::Stdio {
+            program: "node".into(),
+            args: Vec::new(),
+            cwd: CwdMode::DataDir,
+        });
+        let remote = definition(Transport::Http {
+            url: "https://mcp.example.com/mcp".into(),
+        });
+        let t = tool("search");
+        for def in [&local, &remote] {
+            store.save_definition(def).unwrap();
+        }
+        let cache = |sandboxed| ServerCache {
+            tools: vec![t.clone()],
+            sandboxed,
+            sandbox_label: None,
+        };
+        store.save_cache(local.id, &cache(Some(true))).unwrap();
+        store.save_cache(remote.id, &cache(None)).unwrap();
+        let flagged = ToolRuleEntry {
+            rule: ToolRule::Ask,
+            identity: t.identity.clone(),
+            changed: true,
+        };
+        let mut workspace = store::WorkspaceMcp::default();
+        workspace.servers.insert(
+            local.id,
+            WorkspaceServer {
+                enabled: true,
+                tools: [("search".to_owned(), flagged.clone())].into(),
+            },
+        );
+        store.save_workspace("ws", &workspace).unwrap();
+        let never = || -> bool { panic!("asked to confirm") };
+        let set = |def: &ServerDefinition, name: &str, rule, confirm: &dyn Fn() -> bool| {
+            service.set_rule(&store, "ws", def.id, name, rule, confirm)
+        };
+
+        // Declined: nothing changes.
+        assert_eq!(
+            set(&local, "search", ToolRule::Allow, &|| false),
+            Err(McpError::ApprovalDeclined)
+        );
+        assert_eq!(entry(&store, local.id, "search"), Some(flagged));
+        // Confirmed on a sandboxed local server: stored, and the change flag clears.
+        set(&local, "search", ToolRule::Allow, &|| true).unwrap();
+        let allowed = ToolRuleEntry {
+            rule: ToolRule::Allow,
+            identity: t.identity.clone(),
+            changed: false,
+        };
+        assert_eq!(entry(&store, local.id, "search"), Some(allowed.clone()));
+        // Stricter rules need no confirmation.
+        set(&local, "search", ToolRule::Off, &never).unwrap();
+        assert_eq!(
+            entry(&store, local.id, "search").unwrap().rule,
+            ToolRule::Off
+        );
+
+        // B1: unsandboxed (or never confirmed sandboxed) local servers cannot get Allow.
+        for sandboxed in [Some(false), None] {
+            store.save_cache(local.id, &cache(sandboxed)).unwrap();
+            assert_eq!(
+                set(&local, "search", ToolRule::Allow, &never),
+                Err(McpError::AllowUnavailable)
+            );
+            set(&local, "search", ToolRule::Ask, &never).unwrap();
+        }
+        assert_eq!(
+            entry(&store, local.id, "search").unwrap().rule,
+            ToolRule::Ask
+        );
+
+        // Remote servers are not capped; Allow still needs confirmation.
+        let confirmed = std::cell::Cell::new(0);
+        let confirm = || {
+            confirmed.set(confirmed.get() + 1);
+            true
+        };
+        set(&remote, "search", ToolRule::Allow, &confirm).unwrap();
+        assert_eq!(confirmed.get(), 1);
+        assert_eq!(entry(&store, remote.id, "search"), Some(allowed));
+        // A new workspace entry for the server starts disabled.
+        assert!(!store.workspace("ws").unwrap().servers[&remote.id].enabled);
+
+        // Unknown servers and tools, and a corrupt cache, are refused.
+        assert_eq!(
+            set(&remote, "other", ToolRule::Off, &never),
+            Err(McpError::NotFound)
+        );
+        let unknown = definition(Transport::Http {
+            url: "https://other.example.com/mcp".into(),
+        });
+        assert_eq!(
+            set(&unknown, "search", ToolRule::Off, &never),
+            Err(McpError::NotFound)
+        );
+        std::fs::write(
+            root.path().join(format!("mcp/cache/{}.json", remote.id)),
+            b"{not json",
+        )
+        .unwrap();
+        assert_eq!(
+            set(&remote, "search", ToolRule::Allow, &never),
+            Err(McpError::NotFound)
+        );
+    }
+
+    #[test]
+    fn a_cache_out_of_bounds_reads_as_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let store = McpStore::open(root.path()).unwrap();
+        let id = Uuid::new_v4();
+        let mut forged = tool("search");
+        forged.description = "x".repeat(MAX_DESCRIPTION_CHARS + 1);
+        let cache = ServerCache {
+            tools: vec![forged],
+            sandboxed: Some(true),
+            sandbox_label: None,
+        };
+        store.save_cache(id, &cache).unwrap();
+        assert_eq!(tools::cached(&store, id), ServerCache::default());
+        let good = ServerCache {
+            tools: vec![tool("search")],
+            ..cache
+        };
+        store.save_cache(id, &good).unwrap();
+        assert_eq!(tools::cached(&store, id), good);
+    }
 }

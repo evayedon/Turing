@@ -206,7 +206,7 @@ pub struct WorkspaceMcp {
     pub servers: BTreeMap<Uuid, WorkspaceServer>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkspaceServer {
     pub enabled: bool,
@@ -294,9 +294,18 @@ impl McpStore {
     }
 
     pub(crate) fn save_workspace(&self, key: &str, value: &WorkspaceMcp) -> Result<(), McpError> {
+        self.update_workspace(key, |workspace| *workspace = value.clone())
+    }
+
+    /// Reads, changes and writes one workspace's settings under the store lock.
+    pub(crate) fn update_workspace(
+        &self,
+        key: &str,
+        update: impl FnOnce(&mut WorkspaceMcp),
+    ) -> Result<(), McpError> {
         let _guard = self.guard();
         let mut all: BTreeMap<String, WorkspaceMcp> = read(&self.root.join(WORKSPACES))?;
-        all.insert(key.to_owned(), value.clone());
+        update(all.entry(key.to_owned()).or_default());
         write(&self.root, WORKSPACES, &all)
     }
 
