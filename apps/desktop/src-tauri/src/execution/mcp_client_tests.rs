@@ -49,6 +49,15 @@ impl McpApprover for Approver {
     }
 }
 
+/// Approves every unsandboxed start, for services that force one.
+struct Approving;
+
+impl McpApprover for Approving {
+    fn unsandboxed_start(&self, _def: &ServerDefinition, _reason: &str) -> bool {
+        true
+    }
+}
+
 struct Declining(AtomicUsize);
 
 impl McpApprover for Declining {
@@ -869,8 +878,9 @@ fn a_fresh_start_rechecks_cached_tools() {
     );
     harness.store.save_workspace(&key, &rules).unwrap();
 
-    let service = McpService::default();
-    let ctx = harness.ctx(&workspace, &Approver, INIT_TIMEOUT);
+    // Forced unsandboxed, so the recorded sandbox state does not depend on the host.
+    let service = McpService::forcing_unsandboxed();
+    let ctx = harness.ctx(&workspace, &Approving, INIT_TIMEOUT);
     block_on(service.connection(&ctx, &def)).unwrap();
 
     let server = &harness.store.workspace(&key).unwrap().servers[&def.id];
@@ -887,8 +897,8 @@ fn a_fresh_start_rechecks_cached_tools() {
     let names: Vec<_> = cache.tools.iter().map(|tool| tool.name.as_str()).collect();
     assert_eq!(names, ["create_issue", "search_issues"]);
     assert_eq!(cache.tools[1].identity, entry.identity);
-    assert_eq!(cache.sandboxed, Some(!cfg!(windows)));
-    assert!(cache.sandbox_label.is_some());
+    assert_eq!(cache.sandboxed, Some(false));
+    assert_eq!(cache.sandbox_label.as_deref(), Some("forced by a test"));
 
     // discover on the running server lists the same tools and leaves the rules alone.
     let tools = block_on(service.discover(&ctx, &def)).unwrap();

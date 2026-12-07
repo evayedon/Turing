@@ -294,18 +294,22 @@ impl McpStore {
     }
 
     pub(crate) fn save_workspace(&self, key: &str, value: &WorkspaceMcp) -> Result<(), McpError> {
-        self.update_workspace(key, |workspace| *workspace = value.clone())
+        self.update_workspace(key, |workspace| {
+            *workspace = value.clone();
+            Ok(())
+        })
     }
 
-    /// Reads, changes and writes one workspace's settings under the store lock.
+    /// Reads, changes and writes one workspace's settings under the store lock; an error
+    /// from `update` writes nothing.
     pub(crate) fn update_workspace(
         &self,
         key: &str,
-        update: impl FnOnce(&mut WorkspaceMcp),
+        update: impl FnOnce(&mut WorkspaceMcp) -> Result<(), McpError>,
     ) -> Result<(), McpError> {
         let _guard = self.guard();
         let mut all: BTreeMap<String, WorkspaceMcp> = read(&self.root.join(WORKSPACES))?;
-        update(all.entry(key.to_owned()).or_default());
+        update(all.entry(key.to_owned()).or_default())?;
         write(&self.root, WORKSPACES, &all)
     }
 
@@ -752,10 +756,12 @@ mod tests {
             McpError::GrantUnavailable,
             McpError::ImportInvalid,
             McpError::Io,
+            McpError::ToolChanged,
         ];
         let names = serde_json::to_value(all).unwrap();
         assert_eq!(names[0], "INVALID_DEFINITION");
         assert_eq!(names[16], "ALLOW_UNAVAILABLE");
         assert_eq!(names[19], "IO");
+        assert_eq!(names[20], "TOOL_CHANGED");
     }
 }
