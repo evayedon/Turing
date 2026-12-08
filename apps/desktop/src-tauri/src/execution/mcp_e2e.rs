@@ -45,6 +45,8 @@ struct Panel<'a> {
     prompts: Mutex<Vec<String>>,
     scoped: Mutex<Vec<McpServerScope>>,
     planned: Mutex<Vec<McpToolView>>,
+    verification: Option<Vec<String>>,
+    decision: Option<ReviewDecision>,
 }
 
 impl Panel<'_> {
@@ -75,12 +77,12 @@ impl Host for Panel<'_> {
     }
     fn plan_adjustments(&self) -> Result<PlanAdjustments, AgentError> {
         Ok(PlanAdjustments {
-            verification: None,
+            verification: self.verification.clone(),
             allow_network: false,
         })
     }
     fn review_decision(&self) -> Result<ReviewDecision, AgentError> {
-        Ok(ReviewDecision::Keep)
+        Ok(self.decision.unwrap_or(ReviewDecision::Keep))
     }
 }
 
@@ -104,6 +106,9 @@ impl TaskApprover for Panel<'_> {
         true
     }
     fn action(&self, reason: AskReason, summary: &str) -> bool {
+        if self.verification.is_some() && reason == AskReason::UnsandboxedTests {
+            return true;
+        }
         assert_eq!(reason, AskReason::McpCall, "{summary}");
         self.prompts.lock().unwrap().push(summary.into());
         if let Some(hook) = &self.on_action {
@@ -475,6 +480,87 @@ fn allowed_search(
         def,
         &[("search_issues", ToolRule::Allow)],
     );
+}
+
+#[test]
+fn issue_lookup_drives_verified_changes_that_can_be_kept_or_rolled_back() {
+    for decision in [ReviewDecision::Keep, ReviewDecision::RollBack] {
+        let harness = Harness::new();
+        let workspace = Workspace::open("main");
+        let service = McpService::default();
+        let def = harness.server(&["basic"]);
+        allowed_search(&harness, &workspace, &service, &def);
+        let root = workspace
+            .service
+            .registry()
+            .unwrap()
+            .workspace_path(&workspace.owner, &workspace.id)
+            .unwrap()
+            .to_owned();
+        let file = root.join("math.cjs");
+        std::fs::write(&file, "module.exports = (a, b) => a + b;\n").unwrap();
+        std::fs::write(
+            root.join("verify.cjs"),
+            "const test = require('node:test');\nconst assert = require('node:assert/strict');\ntest('subtract', () => assert.equal(require('./math.cjs')(5, 2), 3));\n",
+        )
+        .unwrap();
+
+        let run = Run::new(&harness, &workspace, &service);
+        let panel = Panel {
+            verification: Some(vec!["node".into(), "--test".into(), "verify.cjs".into()]),
+            decision: Some(decision),
+            ..Panel::default()
+        };
+        let (result, requests) = run.run(
+            &panel,
+            vec![
+                call(
+                    "submit_plan",
+                    json!({
+                        "summary":"Fix subtraction in the issue",
+                        "steps":["Search issues", "Edit math.cjs", "Verify subtraction"],
+                        "files":["math.cjs"],
+                    }),
+                ),
+                call(&run.function("search_issues"), json!({"query":"subtract"})),
+                call(
+                    "edit_file",
+                    json!({"path":"math.cjs","old":"a + b","new":"a - b"}),
+                ),
+                call("run_tests", json!({})),
+                finish(),
+            ],
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            timeline(&panel),
+            [("Fake".into(), "search_issues".into(), "ok".into())]
+        );
+        assert!(requests
+            .iter()
+            .any(|request| request.contains("Fixture issue: math.cjs should subtract")));
+        let events = panel.events();
+        let review = events
+            .iter()
+            .find(|event| event["kind"] == "review")
+            .unwrap();
+        assert_eq!(review["verification"], json!({"status":"passed"}));
+        assert_eq!(review["files"][0]["relativePath"], "math.cjs");
+        assert_eq!(
+            review["files"][0]["after"],
+            "module.exports = (a, b) => a - b;\n"
+        );
+        let expected = if decision == ReviewDecision::Keep {
+            "-"
+        } else {
+            "+"
+        };
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("module.exports = (a, b) => a {expected} b;\n"),
+        );
+        service.stop_all();
+    }
 }
 
 #[test]

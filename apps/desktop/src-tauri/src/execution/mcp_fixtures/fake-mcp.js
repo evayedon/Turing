@@ -56,6 +56,11 @@ function call(args, reply) {
       process.stderr.write(`fake-mcp: key is ${process.env.MCP_KEY}\n`);
       return text(`key is ${process.env.MCP_KEY}`);
     default:
+      if (args.query === "subtract") {
+        return text(
+          "Fixture issue: math.cjs should subtract the second argument.",
+        );
+      }
       return text(JSON.stringify(args));
   }
 }
