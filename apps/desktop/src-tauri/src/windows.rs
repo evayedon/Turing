@@ -29,6 +29,7 @@ pub struct Resources {
     pub terminal: TerminalService,
     pub language: LanguageService,
     pub mcp: McpService,
+    pub(crate) mcp_imports: Mutex<Vec<crate::mcp::import::Proposal>>,
     pub extensions: ExtensionService,
 }
 
@@ -43,6 +44,7 @@ impl Resources {
             terminal: TerminalService::default(),
             language: LanguageService::default(),
             mcp: McpService::default(),
+            mcp_imports: Mutex::default(),
             extensions: ExtensionService::default(),
         }
     }
@@ -54,6 +56,9 @@ impl Resources {
         self.agent.detach();
         self.language.revoke(false);
         self.mcp.stop_all();
+        if let Ok(mut imports) = self.mcp_imports.lock() {
+            imports.clear();
+        }
         self.extensions.clear_preview();
         self.terminal.close_all();
         self.workspace.page_reloaded();
@@ -64,6 +69,9 @@ impl Resources {
         self.agent.detach();
         self.language.revoke(true);
         self.mcp.stop_all();
+        if let Ok(mut imports) = self.mcp_imports.lock() {
+            imports.clear();
+        }
         self.extensions.clear_preview();
         self.execution.shutdown();
         self.terminal.shutdown();
@@ -146,6 +154,19 @@ impl Windows {
                 resource.shutdown();
             }
         }
+    }
+}
+
+pub(crate) fn stop_mcp_server(window: &WebviewWindow, server: uuid::Uuid) {
+    let state = window.state::<Windows>();
+    let resources = state
+        .0
+        .lock()
+        .ok()
+        .map(|windows| windows.values().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    for resource in resources {
+        resource.mcp.stop_server(server);
     }
 }
 

@@ -46,6 +46,7 @@
             "allow-draft-recovery",
             "allow-ask",
             "allow-agent",
+            "allow-mcp",
             "allow-extensions"
           ]
         },

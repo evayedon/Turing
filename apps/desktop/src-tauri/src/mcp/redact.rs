@@ -1,10 +1,12 @@
 //! Redaction for MCP stderr and results, built on the language-server rules.
 
+#[cfg(test)]
 use crate::language::process::redact;
 
 const REDACTED: &str = "[redacted]";
 
 /// Redacts a secret-looking log line, then any known secret value in it.
+#[cfg(test)]
 pub(crate) fn redact_line(line: &str, secrets: &[&str]) -> String {
     redact_text(&redact(line), secrets)
 }
@@ -19,9 +21,45 @@ pub(crate) fn redact_text(text: &str, secrets: &[&str]) -> String {
     })
 }
 
+/// Detects known values in decoded metadata, including property names.
+pub(crate) fn contains_secret(value: &serde_json::Value, secrets: &[String]) -> bool {
+    use serde_json::Value;
+
+    let matches = |text: &str| {
+        secrets
+            .iter()
+            .any(|secret| secret.len() >= 4 && text.contains(secret))
+    };
+    match value {
+        Value::String(text) => matches(text),
+        Value::Array(items) => items.iter().any(|item| contains_secret(item, secrets)),
+        Value::Object(entries) => entries
+            .iter()
+            .any(|(key, item)| matches(key) || contains_secret(item, secrets)),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_secrets_in_metadata_keys_and_nested_values() {
+        let secrets = vec!["secret-value".to_owned()];
+        assert!(contains_secret(
+            &serde_json::json!({"schema":{"secret-value": true}}),
+            &secrets
+        ));
+        assert!(contains_secret(
+            &serde_json::json!({"schema":[{"text":"prefix secret-value"}]}),
+            &secrets
+        ));
+        assert!(!contains_secret(
+            &serde_json::json!({"schema":"ordinary"}),
+            &secrets
+        ));
+    }
 
     #[test]
     fn redacts_known_values_and_secret_looking_lines() {

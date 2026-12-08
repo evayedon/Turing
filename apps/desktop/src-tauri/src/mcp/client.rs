@@ -1,6 +1,9 @@
 //! The MCP client: rmcp over a sandboxed server's stdin and stdout, or over streamable HTTP.
 
-use super::{redact::redact_text, McpError, MAX_LINE_BYTES, MAX_RESULT_BYTES};
+use super::{
+    redact::{contains_secret, redact_text},
+    McpError, MAX_LINE_BYTES, MAX_RESULT_BYTES,
+};
 use crate::execution::session::{ServerProcess, SessionSandbox, StderrTail};
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::{
@@ -170,6 +173,14 @@ impl Connection {
             .await
             .map_err(|_| McpError::CallTimeout)?
             .map_err(|error| self.service_error(&error))?;
+        if self.secrets.iter().any(|secret| secret.len() >= 4) {
+            // Dropping a tool keeps its invokable name and input schema intact for every
+            // tool we do expose. Rewriting those fields would change the call contract.
+            tools.retain(|tool| {
+                serde_json::to_value(tool)
+                    .is_ok_and(|value| !contains_secret(&value, &self.secrets))
+            });
+        }
         tools.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(tools)
     }
@@ -233,6 +244,7 @@ impl Connection {
         self.sandbox
     }
 
+    #[cfg(test)]
     pub(crate) fn stderr_tail(&self) -> Vec<String> {
         self.stderr.lines()
     }
@@ -252,6 +264,7 @@ impl Connection {
         process.map_or(Ok(()), |process| process.stop(grants))
     }
 
+    #[cfg(test)]
     pub(crate) async fn close(self) {
         let _ = self.terminate(&[]);
         let _ = self.service.cancel().await;

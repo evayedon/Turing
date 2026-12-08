@@ -10,7 +10,6 @@ mod execution;
 mod extensions;
 mod git;
 mod language;
-#[cfg_attr(not(test), allow(dead_code))]
 mod mcp;
 #[cfg(test)]
 mod permission_tests;
@@ -61,6 +60,18 @@ fn main() {
             agent::service::agent_dirty_files,
             agent::service::agent_review_file,
             agent::service::agent_recovery,
+            mcp::commands::mcp_servers,
+            mcp::commands::mcp_server_save,
+            mcp::commands::mcp_server_remove,
+            mcp::commands::mcp_server_enable,
+            mcp::commands::mcp_secret,
+            mcp::commands::mcp_tools,
+            mcp::commands::mcp_tool_rule,
+            mcp::commands::mcp_server_access,
+            mcp::commands::mcp_server_restart,
+            mcp::commands::mcp_import_scan,
+            mcp::commands::mcp_import_pick,
+            mcp::commands::mcp_import_approve,
             extensions::extensions_list,
             extensions::extensions_pick,
             extensions::extensions_install,

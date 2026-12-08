@@ -33,24 +33,24 @@ pub(crate) struct Proposal {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ProposalView<'a> {
+pub(crate) struct ProposalView {
     id: Uuid,
     source: ImportSource,
-    definition: &'a ServerDefinition,
-    literal_names: Vec<&'a SecretName>,
-    unset: &'a [SecretName],
-    problems: &'a [String],
+    definition: ServerDefinition,
+    literal_names: Vec<SecretName>,
+    unset: Vec<SecretName>,
+    problems: Vec<String>,
 }
 
 impl Proposal {
-    pub(crate) fn view(&self) -> ProposalView<'_> {
+    pub(crate) fn view(&self) -> ProposalView {
         ProposalView {
             id: self.id,
             source: self.source,
-            definition: &self.definition,
-            literal_names: self.literal.iter().map(|(name, _)| name).collect(),
-            unset: &self.unset,
-            problems: &self.problems,
+            definition: self.definition.clone(),
+            literal_names: self.literal.iter().map(|(name, _)| name.clone()).collect(),
+            unset: self.unset.clone(),
+            problems: self.problems.clone(),
         }
     }
 }

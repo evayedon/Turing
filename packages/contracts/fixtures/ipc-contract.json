@@ -899,5 +899,85 @@
       "tsx",
       "yaml"
     ]
+  },
+  "mcp": {
+    "errors": [
+      "INVALID_DEFINITION",
+      "INVALID_URL",
+      "INVALID_SECRET_NAME",
+      "CREDENTIAL_STORE",
+      "SECRET_MISSING",
+      "NOT_FOUND",
+      "WORKSPACE_DENIED",
+      "TOO_MANY",
+      "START_FAILED",
+      "INIT_TIMEOUT",
+      "SERVER_FAILED",
+      "PROTOCOL_ERROR",
+      "CALL_TIMEOUT",
+      "CANCELLED",
+      "APPROVAL_DECLINED",
+      "UNSANDBOXED_DECLINED",
+      "ALLOW_UNAVAILABLE",
+      "GRANT_UNAVAILABLE",
+      "IMPORT_INVALID",
+      "IO",
+      "TOOL_CHANGED"
+    ],
+    "serverView": {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "name": "Demo",
+      "transport": {
+        "type": "stdio",
+        "program": "node",
+        "args": ["server.js"],
+        "cwd": "dataDir"
+      },
+      "workspaceAccess": "none",
+      "workspaceAccessUnavailable": null,
+      "enabled": false,
+      "status": "stopped",
+      "sandboxed": null,
+      "sandboxLabel": null,
+      "error": null,
+      "stderr": [],
+      "secrets": [
+        {
+          "kind": "env",
+          "name": "TOKEN",
+          "set": false
+        }
+      ],
+      "tools": []
+    },
+    "proposalView": {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "source": "picked",
+      "definition": {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "name": "Demo",
+        "transport": {
+          "type": "stdio",
+          "program": "node",
+          "args": ["server.js"],
+          "cwd": "dataDir"
+        },
+        "secrets": [
+          {
+            "kind": "env",
+            "name": "TOKEN"
+          }
+        ],
+        "workspaceAccess": "none"
+      },
+      "literalNames": [
+        {
+          "kind": "env",
+          "name": "TOKEN"
+        }
+      ],
+      "unset": [],
+      "problems": []
+    }
   }
 }

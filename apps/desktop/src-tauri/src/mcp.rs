@@ -2,6 +2,7 @@
 
 pub(crate) mod approval;
 pub(crate) mod client;
+pub(crate) mod commands;
 pub(crate) mod grants;
 pub(crate) mod import;
 pub(crate) mod redact;

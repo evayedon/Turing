@@ -221,10 +221,10 @@ pub struct ServerCache {
     pub sandbox_label: Option<String>,
 }
 
+static STORE_CHANGES: Mutex<()> = Mutex::new(());
+
 pub(crate) struct McpStore {
     root: PathBuf,
-    /// Serializes read-modify-write updates of the shared files.
-    lock: Mutex<()>,
 }
 
 impl McpStore {
@@ -232,10 +232,7 @@ impl McpStore {
         fs::create_dir_all(app_local_data).map_err(|_| McpError::Io)?;
         let root = app_local_data.join("mcp");
         private_dir(&root).map_err(|_| McpError::Io)?;
-        Ok(Self {
-            root,
-            lock: Mutex::new(()),
-        })
+        Ok(Self { root })
     }
 
     pub(crate) fn definitions(&self) -> Result<Vec<ServerDefinition>, McpError> {
@@ -270,6 +267,55 @@ impl McpStore {
             return Err(McpError::NotFound);
         }
         write(&self.root, SERVERS, &definitions)?;
+        self.prune_removed(id)
+    }
+
+    /// Replacing a transport rotates its server ID and resets the old workspace rules.
+    pub(crate) fn replace_definition(
+        &self,
+        keyring: &dyn super::secrets::SecretBackend,
+        previous: &ServerDefinition,
+        next: &ServerDefinition,
+    ) -> Result<(), McpError> {
+        next.validate()?;
+        let _guard = self.guard();
+        let mut definitions = self.definitions()?;
+        if definitions.iter().any(|def| def.id == next.id) {
+            return Err(McpError::InvalidDefinition);
+        }
+        let index = definitions
+            .iter()
+            .position(|def| def == previous)
+            .ok_or(McpError::NotFound)?;
+        let mut shared_secrets = previous.clone();
+        shared_secrets
+            .secrets
+            .retain(|name| next.secrets.contains(name));
+        let written = super::secrets::copy_all(keyring, &shared_secrets, next.id).and_then(|()| {
+            definitions[index] = next.clone();
+            write(&self.root, SERVERS, &definitions)
+        });
+        if written.is_err()
+            && self
+                .definitions()
+                .is_ok_and(|defs| !defs.iter().any(|def| def.id == next.id))
+        {
+            let _ = super::secrets::remove_all(keyring, next);
+        }
+        written
+    }
+
+    pub(crate) fn cleanup_removed(
+        &self,
+        keyring: &dyn super::secrets::SecretBackend,
+        previous: &ServerDefinition,
+    ) -> Result<(), McpError> {
+        let _guard = self.guard();
+        self.prune_removed(previous.id)
+            .and(super::secrets::remove_all(keyring, previous))
+    }
+
+    fn prune_removed(&self, id: Uuid) -> Result<(), McpError> {
         // The definition is gone first, so a failure below leaves only unreachable files.
         let mut all: BTreeMap<String, WorkspaceMcp> = read(&self.root.join(WORKSPACES))?;
         for workspace in all.values_mut() {
@@ -293,6 +339,7 @@ impl McpStore {
         Ok(all.remove(key).unwrap_or_default())
     }
 
+    #[cfg(test)]
     pub(crate) fn save_workspace(&self, key: &str, value: &WorkspaceMcp) -> Result<(), McpError> {
         self.update_workspace(key, |workspace| {
             *workspace = value.clone();
@@ -338,7 +385,7 @@ impl McpStore {
     }
 
     fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.lock
+        STORE_CHANGES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -554,6 +601,37 @@ mod tests {
         );
         assert_eq!(def.target(), r#"npx -y "a b" "" "x\"y""#);
         assert_eq!(http("https://e.com/mcp").target(), "https://e.com/mcp");
+    }
+
+    #[test]
+    fn transport_replacement_rotates_the_id_and_copies_only_declared_secrets() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = McpStore::open(directory.path()).unwrap();
+        let keyring = Memory::default();
+        let shared = secret(SecretKind::Env, "SHARED");
+        let old_only = secret(SecretKind::Env, "OLD_ONLY");
+        let mut previous = stdio("node", vec!["old.js".into()]);
+        previous.secrets = vec![shared.clone(), old_only.clone()];
+        store.save_definition(&previous).unwrap();
+        secrets::set(&keyring, previous.id, &shared, "shared-value").unwrap();
+        secrets::set(&keyring, previous.id, &old_only, "old-value").unwrap();
+        store
+            .update_workspace("workspace", |workspace| {
+                workspace.servers.entry(previous.id).or_default().enabled = true;
+                Ok(())
+            })
+            .unwrap();
+        let mut next = stdio("node", vec!["new.js".into()]);
+        next.secrets = vec![shared.clone()];
+        store
+            .replace_definition(&keyring, &previous, &next)
+            .unwrap();
+        store.cleanup_removed(&keyring, &previous).unwrap();
+        assert_eq!(store.definitions().unwrap(), [next.clone()]);
+        assert!(secrets::is_set(&keyring, next.id, &shared).unwrap());
+        assert!(!secrets::is_set(&keyring, next.id, &old_only).unwrap());
+        assert!(!secrets::is_set(&keyring, previous.id, &shared).unwrap());
+        assert!(store.workspace("workspace").unwrap().servers.is_empty());
     }
 
     #[test]

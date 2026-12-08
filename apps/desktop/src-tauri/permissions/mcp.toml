@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-mcp"
+description = "Manage MCP server definitions, credentials, tool rules and imports in the workbench."
+commands.allow = ["mcp_servers", "mcp_server_save", "mcp_server_remove", "mcp_server_enable", "mcp_secret", "mcp_tools", "mcp_tool_rule", "mcp_server_access", "mcp_server_restart", "mcp_import_scan", "mcp_import_pick", "mcp_import_approve"]

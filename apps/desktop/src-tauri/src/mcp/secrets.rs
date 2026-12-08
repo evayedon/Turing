@@ -89,6 +89,14 @@ pub(crate) fn set(
     backend.set(&account(server, name)?, value)
 }
 
+pub(crate) fn remove(
+    backend: &dyn SecretBackend,
+    server: Uuid,
+    name: &SecretName,
+) -> Result<(), McpError> {
+    backend.delete(&account(server, name)?)
+}
+
 pub(crate) fn is_set(
     backend: &dyn SecretBackend,
     server: Uuid,
