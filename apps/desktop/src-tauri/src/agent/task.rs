@@ -3,6 +3,7 @@
 use super::{
     checkpoint::{Checkpoint, CheckpointState},
     git_warning,
+    mcp::{McpHost, McpServerScope, McpToolView, McpToolset},
     model::{self, Endpoint, ToolCall},
     policy::{self, Action, AskReason, Decision, Phase, Scope},
     tools::{self, ToolArgs, ToolRefusal},
@@ -32,6 +33,7 @@ use std::{
 };
 use uuid::Uuid;
 
+mod mcp_tools;
 mod workspace_tools;
 
 #[cfg(test)]
@@ -39,9 +41,20 @@ mod tests;
 
 const MAX_UNTRACKED: usize = 50;
 const OUTPUT_TAIL: usize = 8 * 1024;
+/// Largest v0.3 tool result sent to the model.
+const RESULT_BYTES: usize = 32 * 1024;
+
+// Test seam: a shorter MCP call timeout for the end-to-end tests.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_MCP_CALL_SECS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
 
 pub(crate) trait Approver: Send + Sync {
-    fn cloud_scope(&self, scope: &CloudScope) -> bool;
+    /// Task-start consent naming every place task data may go: the cloud model, if any, and
+    /// every MCP server the task may call (all of them have network access).
+    fn task_scope(&self, cloud: Option<&CloudScope>, mcp: &[McpServerScope]) -> bool;
+    #[allow(clippy::too_many_arguments)]
     fn plan(
         &self,
         plan: &PlanView,
@@ -50,6 +63,7 @@ pub(crate) trait Approver: Send + Sync {
         network: bool,
         limits: &Limits,
         cloud: Option<&CloudScope>,
+        mcp: &[McpToolView],
     ) -> bool;
     fn action(&self, reason: AskReason, summary: &str) -> bool;
     fn overwrite_after_agent(&self, path: &str) -> bool;
@@ -216,6 +230,7 @@ pub(crate) struct TaskContext<'a> {
     pub host: &'a dyn Host,
     pub approver: &'a dyn Approver,
     pub verifier: &'a mut dyn Verifier,
+    pub mcp: &'a dyn McpHost,
 }
 
 struct Task<'a> {
@@ -233,6 +248,10 @@ struct Task<'a> {
     latest_test: Option<ArgvOutcome>,
     verify_pending: bool,
     git_warnings: Vec<String>,
+    /// The MCP tools snapshot taken at task start, with rules downgraded by changes.
+    mcp: McpToolset,
+    /// MCP functions whose tool the server removed during the task.
+    mcp_gone: HashSet<String>,
 }
 
 pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
@@ -242,14 +261,18 @@ pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
     if ctx.endpoint.is_cloud() != ctx.cloud.is_some() {
         return Err(AgentError::InvalidRequest);
     }
-    if ctx
-        .cloud
-        .as_ref()
-        .is_some_and(|scope| !ctx.approver.cloud_scope(scope))
+    let mcp = ctx.mcp.toolset();
+    let scopes = mcp.scopes();
+    if (ctx.cloud.is_some() || !scopes.is_empty())
+        && !ctx.approver.task_scope(ctx.cloud.as_ref(), &scopes)
     {
         return Err(AgentError::CloudConsentDeclined);
     }
     let mut limits = Limits::MAX;
+    #[cfg(test)]
+    if let Some(secs) = TEST_MCP_CALL_SECS.get() {
+        limits.mcp_call_secs = secs;
+    }
     if let Some(scope) = &ctx.cloud {
         limits.model_calls = limits.model_calls.min(scope.max_calls);
         limits.total_tokens = limits.total_tokens.min(scope.max_tokens);
@@ -274,6 +297,8 @@ pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
         latest_test: None,
         verify_pending: false,
         git_warnings: Vec::new(),
+        mcp,
+        mcp_gone: HashSet::new(),
     };
     task.emit(AgentEvent::Planning)?;
     let plan = match task.run_phase(&client, None).await {
@@ -346,11 +371,14 @@ impl Task<'_> {
         } else {
             Phase::Planning
         };
-        let schema = if checkpoint.is_some() {
+        let mut schema = if checkpoint.is_some() {
             tools::execution_tools()
         } else {
             tools::planning_tools()
         };
+        if let Value::Array(tools) = &mut schema {
+            tools.extend(self.mcp.schemas.iter().cloned());
+        }
         loop {
             let completion = match self.next_completion(client, &schema).await {
                 Ok(completion) => completion,
@@ -396,8 +424,19 @@ impl Task<'_> {
                     return PhaseEnd::Review(ReviewReason::Limit { limit: "toolCalls" }, None);
                 }
                 self.tool_calls += 1;
+                let mcp = self.mcp.lookup(&call.name).cloned();
+                let cap = if mcp.is_some() {
+                    crate::mcp::MAX_RESULT_BYTES + 1024
+                } else {
+                    RESULT_BYTES
+                };
                 let result = if pending_plan.is_some() {
                     Err(ToolRefusal::Policy(policy::Denial::NotInPhase))
+                } else if let Some(view) = mcp {
+                    // MCP functions are routed first and never reach the built-in tools.
+                    self.call_mcp(phase, &call, view)
+                        .await
+                        .map(ToolResult::Value)
                 } else {
                     tools::parse(&call)
                         .and_then(|args| self.dispatch(phase, args, checkpoint.as_deref_mut()))
@@ -415,7 +454,11 @@ impl Task<'_> {
                         // A cancel or limit reached during an approval dialog stops the
                         // task; it is not a refusal.
                         if let Err(reason) = self.check() {
-                            self.add_tool_result(&call, json!({ "stopped": stop_code(&reason) }));
+                            self.add_tool_result(
+                                &call,
+                                json!({ "stopped": stop_code(&reason) }),
+                                RESULT_BYTES,
+                            );
                             return PhaseEnd::Review(reason, None);
                         }
                         let reason = refused.reason_code();
@@ -426,7 +469,7 @@ impl Task<'_> {
                         json!({"refused":reason})
                     }
                 };
-                self.add_tool_result(&call, value);
+                self.add_tool_result(&call, value, cap);
             }
             if let Some(plan) = pending_plan {
                 return PhaseEnd::Plan(plan);
@@ -494,9 +537,9 @@ impl Task<'_> {
         Ok(completion)
     }
 
-    fn add_tool_result(&mut self, call: &ToolCall, value: Value) {
+    fn add_tool_result(&mut self, call: &ToolCall, value: Value, cap: usize) {
         let content = value.to_string();
-        let content = if content.len() <= 32 * 1024 {
+        let content = if content.len() <= cap {
             content
         } else {
             json!({"refused":"RESULT_TOO_LARGE","instruction":"Request a smaller result."})
@@ -530,6 +573,7 @@ impl Task<'_> {
             verification: self.verification.clone(),
             limits: self.limits,
             cloud: self.ctx.cloud.clone(),
+            mcp_tools: self.mcp.tools.clone(),
         })?;
         let adjustments = self.ctx.host.plan_adjustments()?;
         self.check().map_err(phase_error)?;
@@ -559,6 +603,7 @@ impl Task<'_> {
             self.network,
             &self.limits,
             self.ctx.cloud.as_ref(),
+            &self.mcp.tools,
         ) {
             checkpoint.discard().map_err(|_| AgentError::CheckpointIo)?;
             return Err(AgentError::PlanDeclined);
@@ -991,6 +1036,7 @@ fn approval_reason(reason: AskReason) -> &'static str {
         AskReason::Delete => "delete",
         AskReason::UnsandboxedTests => "unsandboxedTests",
         AskReason::Command(_) => "command",
+        AskReason::McpCall => "mcpCall",
     }
 }
 

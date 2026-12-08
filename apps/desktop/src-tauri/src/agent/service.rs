@@ -1,6 +1,7 @@
 use super::{
     approval::NativeApprover,
     checkpoint::{self, Checkpoint, Recovery, RollbackReport},
+    mcp::{McpHost, McpServiceHost, NoMcp},
     model::Endpoint,
     policy,
     task::{run_task, Approver, ArgvVerifier, Host, TaskContext},
@@ -442,6 +443,22 @@ pub(crate) async fn agent_start(
             session: Arc::clone(&job.session),
             events,
         };
+        // An unreadable MCP store offers no tools rather than blocking the agent.
+        let store = crate::mcp::store::McpStore::open(&data).ok();
+        let mcp: Box<dyn McpHost + '_> = match &store {
+            Some(store) => Box::new(McpServiceHost::new(
+                &resources.mcp,
+                crate::mcp::StartContext {
+                    store,
+                    owner,
+                    workspace_id: &request.workspace_id,
+                    registry: &resources.workspace,
+                    approver: &approver,
+                    init_timeout: crate::mcp::INIT_TIMEOUT,
+                },
+            )),
+            None => Box::new(NoMcp),
+        };
         tauri::async_runtime::block_on(run_task(TaskContext {
             task_id,
             owner,
@@ -454,6 +471,7 @@ pub(crate) async fn agent_start(
             host: &host,
             approver: &approver,
             verifier: &mut verifier,
+            mcp: mcp.as_ref(),
         }))
     })
     .await

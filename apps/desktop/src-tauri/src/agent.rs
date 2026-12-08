@@ -2,6 +2,7 @@
 
 pub(crate) mod checkpoint;
 pub(crate) mod git_warning;
+pub(crate) mod mcp;
 pub(crate) mod model;
 pub(crate) mod policy;
 pub(crate) mod tools;
@@ -67,6 +68,7 @@ pub(crate) enum AgentEvent {
         verification: Option<Vec<String>>,
         limits: Limits,
         cloud: Option<CloudScope>,
+        mcp_tools: Vec<mcp::McpToolView>,
     },
     Executing {
         network: bool,
@@ -100,6 +102,22 @@ pub(crate) enum AgentEvent {
         tool: String,
         reason: &'static str,
     },
+    /// One MCP tool call, whatever its outcome. `arguments` is bounded for display; `sent_bytes`
+    /// is the full size sent to the server (0 when nothing was sent).
+    McpCall {
+        server: String,
+        tool: String,
+        rule: crate::mcp::tools::ToolRule,
+        arguments: String,
+        sent_bytes: usize,
+        outcome: McpCallView,
+    },
+    /// The server changed or removed this tool during the task: it asks (or is unavailable)
+    /// for the rest of the task.
+    McpToolChanged {
+        server: String,
+        tool: String,
+    },
     /// A sandboxed test created Git or hook files the sandbox could not stop. Every later
     /// test run in the task needs the per-run unsandboxed approval.
     GitWarning {
@@ -112,6 +130,27 @@ pub(crate) enum AgentEvent {
     Finished {
         outcome: ReviewDecision,
         report: Option<RollbackReport>,
+    },
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum McpCallView {
+    Ok {
+        result_bytes: usize,
+        truncated: bool,
+        is_error: bool,
+        /// The first 2000 characters of the redacted result.
+        summary: String,
+    },
+    Denied,
+    Declined,
+    Failed {
+        code: &'static str,
     },
 }
 
@@ -147,6 +186,7 @@ pub(crate) struct Limits {
     pub tool_calls: u32,
     pub wall_clock_secs: u64,
     pub command_secs: u64,
+    pub mcp_call_secs: u64,
 }
 
 impl Limits {
@@ -156,6 +196,7 @@ impl Limits {
         tool_calls: 60,
         wall_clock_secs: 1200,
         command_secs: 300,
+        mcp_call_secs: crate::mcp::CALL_TIMEOUT.as_secs(),
     };
 
     pub fn within(self, requested: Option<&tools::LimitsRequest>) -> Limits {
@@ -180,6 +221,7 @@ impl Limits {
                 .unwrap_or(self.wall_clock_secs)
                 .min(self.wall_clock_secs),
             command_secs: self.command_secs,
+            mcp_call_secs: self.mcp_call_secs,
         }
     }
 }
@@ -299,6 +341,16 @@ mod contract_tests {
                 verification: Some(argv.clone()),
                 limits: Limits::MAX,
                 cloud: None,
+                mcp_tools: vec![mcp::McpToolView {
+                    function: "m0_search_issues".into(),
+                    server_id: Uuid::nil(),
+                    server: "Issues".into(),
+                    tool: "search_issues".into(),
+                    rule: crate::mcp::tools::ToolRule::Allow,
+                    remote: false,
+                    sandboxed: Some(true),
+                    identity: "not serialized".into(),
+                }],
             },
             AgentEvent::Executing {
                 network: false,
@@ -373,13 +425,44 @@ mod contract_tests {
                 ToolRefusal::ApprovalDeclined,
                 ToolRefusal::WorkspaceError,
                 ToolRefusal::Interrupted,
+                Denial::McpToolOff.into(),
+                ToolRefusal::McpUnavailable,
+                ToolRefusal::McpTimeout,
+                ToolRefusal::McpError,
             ]
             .map(|refusal| AgentEvent::Refused {
                 tool: "write_file".into(),
                 reason: refusal.reason_code(),
             }),
         );
+        events.extend(
+            [
+                McpCallView::Ok {
+                    result_bytes: 70_000,
+                    truncated: true,
+                    is_error: false,
+                    summary: "[]".into(),
+                },
+                McpCallView::Denied,
+                McpCallView::Declined,
+                McpCallView::Failed {
+                    code: "MCP_TIMEOUT",
+                },
+            ]
+            .map(|outcome| AgentEvent::McpCall {
+                server: "Issues".into(),
+                tool: "search_issues".into(),
+                rule: crate::mcp::tools::ToolRule::Ask,
+                arguments: r#"{"query":"bug"}"#.into(),
+                sent_bytes: 15,
+                outcome,
+            }),
+        );
         events.extend([
+            AgentEvent::McpToolChanged {
+                server: "Issues".into(),
+                tool: "search_issues".into(),
+            },
             AgentEvent::GitWarning {
                 relative_path: ".git".into(),
             },

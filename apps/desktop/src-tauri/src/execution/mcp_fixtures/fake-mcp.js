@@ -33,7 +33,8 @@ function call(args, reply) {
     case "big":
       return text("x".repeat(200 * 1024));
     case "hang":
-      return undefined;
+      // Tells tests the call reached the server (the working directory is its data directory).
+      return fs.writeFileSync("hanging", "");
     case "crash":
       return process.stderr.write("fake-mcp: crashing on purpose\n", () =>
         process.exit(1),

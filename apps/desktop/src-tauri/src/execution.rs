@@ -1133,3 +1133,5 @@ mod contract_tests {
 mod agent_e2e;
 #[cfg(test)]
 mod mcp_client_tests;
+#[cfg(test)]
+mod mcp_e2e;

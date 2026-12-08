@@ -1,4 +1,5 @@
 import type { AskSource } from "./ask";
+import type { McpToolView, ToolRule } from "./mcp";
 import type { WorkspaceDescriptor } from "./workspace";
 
 export interface AgentRequest {
@@ -26,6 +27,7 @@ export interface AgentLimits {
   toolCalls: number;
   wallClockSecs: number;
   commandSecs: number;
+  mcpCallSecs: number;
 }
 
 export interface AgentCloudScope {
@@ -41,7 +43,25 @@ export interface AgentSandbox {
 }
 
 export type AgentApprovalReason =
-  "buildConfigEdit" | "rename" | "delete" | "unsandboxedTests" | "command";
+  | "buildConfigEdit"
+  | "rename"
+  | "delete"
+  | "unsandboxedTests"
+  | "command"
+  | "mcpCall";
+
+/** How one MCP tool call ended. `summary` is the start of the redacted result. */
+export type AgentMcpCallOutcome =
+  | {
+      status: "ok";
+      resultBytes: number;
+      truncated: boolean;
+      isError: boolean;
+      summary: string;
+    }
+  | { status: "denied" }
+  | { status: "declined" }
+  | { status: "failed"; code: AgentRefusalCode };
 
 interface AgentChangePath {
   relativePath: string;
@@ -114,6 +134,7 @@ export type AgentEvent =
       verification: string[] | null;
       limits: AgentLimits;
       cloud: AgentCloudScope | null;
+      mcpTools: McpToolView[];
     }
   | { kind: "executing"; network: boolean; sandbox: AgentSandbox }
   | {
@@ -139,6 +160,17 @@ export type AgentEvent =
       outputTokens: number | null;
     }
   | { kind: "refused"; tool: string; reason: AgentRefusalCode }
+  | {
+      kind: "mcpCall";
+      server: string;
+      tool: string;
+      rule: ToolRule;
+      /** Bounded for display; `sentBytes` is the full size sent (0 if nothing was sent). */
+      arguments: string;
+      sentBytes: number;
+      outcome: AgentMcpCallOutcome;
+    }
+  | { kind: "mcpToolChanged"; server: string; tool: string }
   | { kind: "gitWarning"; relativePath: string }
   | { kind: "error"; code: AgentError }
   | ({ kind: "review" } & AgentReview)
@@ -211,4 +243,8 @@ export type AgentRefusalCode =
   | "OLD_TEXT_NOT_UNIQUE"
   | "APPROVAL_DECLINED"
   | "WORKSPACE_ERROR"
-  | "INTERRUPTED";
+  | "INTERRUPTED"
+  | "MCP_TOOL_OFF"
+  | "MCP_UNAVAILABLE"
+  | "MCP_TIMEOUT"
+  | "MCP_ERROR";

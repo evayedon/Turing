@@ -29,11 +29,11 @@ use uuid::Uuid;
 
 const FAKE_MCP: &str = include_str!("mcp_fixtures/fake-mcp.js");
 /// Bounds waits for things that do happen; CI hosts can be several times slower.
-const DEADLINE: Duration = Duration::from_secs(60);
+pub(super) const DEADLINE: Duration = Duration::from_secs(60);
 const LONG: Duration = CALL_TIMEOUT;
 
 /// Node runs sandboxed on macOS and Linux; Windows has no sandbox for Node, so it asks.
-fn allow_unsandboxed(reason: &str) -> bool {
+pub(super) fn allow_unsandboxed(reason: &str) -> bool {
     assert!(
         cfg!(windows) || std::env::var_os("TURING_CI_REQUIRE_SANDBOX").is_none(),
         "asked to run unsandboxed: {reason}"
@@ -41,7 +41,7 @@ fn allow_unsandboxed(reason: &str) -> bool {
     true
 }
 
-struct Approver;
+pub(super) struct Approver;
 
 impl McpApprover for Approver {
     fn unsandboxed_start(&self, _def: &ServerDefinition, reason: &str) -> bool {
@@ -84,7 +84,7 @@ impl McpApprover for Gated {
     }
 }
 
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+pub(super) fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + DEADLINE;
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting: {what}");
@@ -92,15 +92,15 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-struct Workspace {
-    service: WorkspaceService,
-    owner: String,
-    id: String,
+pub(super) struct Workspace {
+    pub(super) service: WorkspaceService,
+    pub(super) owner: String,
+    pub(super) id: String,
     _folder: tempfile::TempDir,
 }
 
 impl Workspace {
-    fn open(owner: &str) -> Self {
+    pub(super) fn open(owner: &str) -> Self {
         let folder = isolated_tempdir();
         let service = WorkspaceService::for_window(owner);
         let id = service
@@ -118,14 +118,14 @@ impl Workspace {
     }
 }
 
-struct Harness {
+pub(super) struct Harness {
     _root: tempfile::TempDir,
-    store: McpStore,
+    pub(super) store: McpStore,
     node: PathBuf,
 }
 
 impl Harness {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = isolated_tempdir();
         Self {
             store: McpStore::open(root.path()).unwrap(),
@@ -135,7 +135,7 @@ impl Harness {
     }
 
     /// A fake-mcp server whose script lives in its data directory, readable by the sandbox.
-    fn server(&self, args: &[&str]) -> ServerDefinition {
+    pub(super) fn server(&self, args: &[&str]) -> ServerDefinition {
         let id = Uuid::new_v4();
         let script = self.data(id).join("fake-mcp.js");
         fs::write(&script, FAKE_MCP).unwrap();
@@ -154,11 +154,11 @@ impl Harness {
         }
     }
 
-    fn data(&self, id: Uuid) -> PathBuf {
+    pub(super) fn data(&self, id: Uuid) -> PathBuf {
         self.store.data_dir(id).unwrap()
     }
 
-    fn ctx<'a>(
+    pub(super) fn ctx<'a>(
         &'a self,
         workspace: &'a Workspace,
         approver: &'a dyn McpApprover,
@@ -217,14 +217,14 @@ fn never() -> bool {
 }
 
 /// Servers started with its port hold a connection to it while they live.
-struct Liveness(TcpListener);
+pub(super) struct Liveness(TcpListener);
 
 impl Liveness {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(TcpListener::bind("127.0.0.1:0").unwrap())
     }
 
-    fn port(&self) -> String {
+    pub(super) fn port(&self) -> String {
         self.0.local_addr().unwrap().port().to_string()
     }
 
@@ -263,7 +263,7 @@ impl Liveness {
     }
 
     /// The next server's connection, which must still be live.
-    fn accept_live(&self) -> (String, TcpStream) {
+    pub(super) fn accept_live(&self) -> (String, TcpStream) {
         self.accept()
             .expect("the server ended before its connection was accepted")
     }
@@ -288,7 +288,7 @@ fn ended_now(stream: &TcpStream) -> bool {
 }
 
 /// Waits for the server holding `stream` to end.
-fn ended(stream: &TcpStream) -> bool {
+pub(super) fn ended(stream: &TcpStream) -> bool {
     stream.set_read_timeout(Some(DEADLINE)).unwrap();
     match (&*stream).read(&mut [0; 16]) {
         Ok(0) => true,

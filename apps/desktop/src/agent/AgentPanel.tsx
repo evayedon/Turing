@@ -440,6 +440,30 @@ function Timeline({
           </li>,
         );
         break;
+      case "mcpCall":
+        rows.push(
+          <li key={i}>
+            <details>
+              <summary>
+                MCP {event.server} · {event.tool} · {mcpOutcome(event.outcome)}{" "}
+                · {event.sentBytes.toLocaleString()} bytes sent
+              </summary>
+              <pre>{event.arguments}</pre>
+              {event.outcome.status === "ok" && (
+                <pre>{event.outcome.summary}</pre>
+              )}
+            </details>
+          </li>,
+        );
+        break;
+      case "mcpToolChanged":
+        rows.push(
+          <li key={i}>
+            {event.server} changed {event.tool} during this task. It now asks
+            before each call, or is unavailable if removed.
+          </li>,
+        );
+        break;
       case "gitWarning":
         rows.push(
           <li key={i} role="alert">
@@ -460,6 +484,21 @@ function Timeline({
       {rows}
     </ol>
   );
+}
+
+function mcpOutcome(
+  outcome: Extract<AgentEvent, { kind: "mcpCall" }>["outcome"],
+): string {
+  switch (outcome.status) {
+    case "ok":
+      return `${outcome.isError ? "tool error" : "ok"}${outcome.truncated ? " (truncated)" : ""}`;
+    case "denied":
+      return "off";
+    case "declined":
+      return "declined";
+    case "failed":
+      return outcome.code.toLowerCase().replaceAll("_", " ");
+  }
 }
 
 function inlineDiff(before: string | null, after: string | null) {

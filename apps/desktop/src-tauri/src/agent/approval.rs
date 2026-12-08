@@ -1,5 +1,13 @@
-use super::{policy::AskReason, task::Approver, CloudScope, Limits, PlanView, SandboxView};
-use crate::ask::cloud::dialog_text;
+use super::{
+    mcp::{McpServerScope, McpToolView},
+    policy::AskReason,
+    task::Approver,
+    CloudScope, Limits, PlanView, SandboxView,
+};
+use crate::{
+    ask::cloud::dialog_text,
+    mcp::{approval::McpApprover, store::ServerDefinition, tools::ToolRule},
+};
 use tauri::WebviewWindow;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
@@ -75,11 +83,32 @@ fn delete_damaged_text(task_id: uuid::Uuid, unrevocable: bool) -> String {
     )
 }
 
-impl Approver for NativeApprover {
-    fn cloud_scope(&self, scope: &CloudScope) -> bool {
+impl McpApprover for NativeApprover {
+    fn unsandboxed_start(&self, def: &ServerDefinition, reason: &str) -> bool {
         self.dialog(
-            "Let this agent task use OpenRouter?",
-            cloud_text(scope),
+            "Start this MCP server without a sandbox?",
+            format!(
+                "This local server can't run sandboxed ({}). It would run with your user account's access to files and the network.\n\nServer: {}\nCommand: {}",
+                field(reason),
+                field(&def.name),
+                field(&def.target()),
+            ),
+            "Start unsandboxed",
+            "Cancel",
+        )
+    }
+}
+
+impl Approver for NativeApprover {
+    fn task_scope(&self, cloud: Option<&CloudScope>, mcp: &[McpServerScope]) -> bool {
+        let title = if cloud.is_some() {
+            "Let this agent task use OpenRouter?"
+        } else {
+            "Let this agent task use MCP servers?"
+        };
+        self.dialog(
+            title,
+            scope_text(cloud, mcp),
             "Allow for this task",
             "Cancel",
         )
@@ -93,10 +122,11 @@ impl Approver for NativeApprover {
         network: bool,
         limits: &Limits,
         cloud: Option<&CloudScope>,
+        mcp: &[McpToolView],
     ) -> bool {
         self.dialog(
             "Approve this agent plan?",
-            plan_text(plan, verification, sandbox, network, limits, cloud),
+            plan_text(plan, verification, sandbox, network, limits, cloud, mcp),
             "Approve",
             "Decline",
         )
@@ -146,6 +176,52 @@ fn cloud_text(scope: &CloudScope) -> String {
     )
 }
 
+/// Most servers or tools one dialog lists; the Agent panel shows the rest.
+const MCP_LINES: usize = 40;
+
+fn rule_text(rule: ToolRule) -> &'static str {
+    match rule {
+        ToolRule::Off => "off",
+        ToolRule::Ask => "ask each time",
+        ToolRule::Allow => "allowed",
+    }
+}
+
+fn more(total: usize) -> String {
+    if total > MCP_LINES {
+        format!("\n…and {} more in the Agent panel", total - MCP_LINES)
+    } else {
+        String::new()
+    }
+}
+
+fn scope_text(cloud: Option<&CloudScope>, mcp: &[McpServerScope]) -> String {
+    let mut parts = Vec::new();
+    if let Some(scope) = cloud {
+        parts.push(cloud_text(scope));
+    }
+    if !mcp.is_empty() {
+        let servers = mcp
+            .iter()
+            .take(MCP_LINES)
+            .map(|server| {
+                let kind = if server.remote { "remote" } else { "local" };
+                format!(
+                    "{} ({kind}): {}",
+                    field(&server.name),
+                    field(&server.target)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        parts.push(format!(
+            "MCP servers this task may call\n{servers}{}\n\nEvery MCP server has network access. Arguments the agent sends, which may include workspace code, go to that server.",
+            more(mcp.len())
+        ));
+    }
+    parts.join("\n\n")
+}
+
 /// Model-written plan text shown in the dialog, after the facts Approve binds.
 const PLAN_PREVIEW_CHARS: usize = 2000;
 
@@ -156,6 +232,7 @@ fn plan_text(
     network: bool,
     limits: &Limits,
     cloud: Option<&CloudScope>,
+    mcp: &[McpToolView],
 ) -> String {
     let verification = verification.map_or_else(
         || "No verification command".to_owned(),
@@ -176,6 +253,25 @@ fn plan_text(
     if let Some(scope) = cloud {
         text.push_str("\n\n");
         text.push_str(&cloud_text(scope));
+    }
+    if !mcp.is_empty() {
+        let tools = mcp
+            .iter()
+            .take(MCP_LINES)
+            .map(|view| {
+                format!(
+                    "{} · {}: {}",
+                    field(&view.server),
+                    field(&view.tool),
+                    rule_text(view.rule)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        text.push_str(&format!(
+            "\n\nMCP tools (rules apply to every call)\n{tools}{}",
+            more(mcp.len())
+        ));
     }
     let lines = |items: &[String]| {
         items
@@ -207,9 +303,10 @@ fn action_text(reason: AskReason, summary: &str) -> String {
         AskReason::Delete => "Delete this workspace path?",
         AskReason::UnsandboxedTests => "Run these tests without OS isolation? Running tests runs code the agent wrote.",
         AskReason::Command(_) => "Run this command in the open workspace? Changes made by this command are not covered by rollback.",
+        AskReason::McpCall => "Call this MCP tool? The server receives these exact arguments.",
     };
-    // A build-config change carries its diff, one escaped line per line.
-    let summary = if reason == AskReason::BuildConfigEdit {
+    // A build-config diff and MCP arguments are shown one escaped line per line.
+    let summary = if matches!(reason, AskReason::BuildConfigEdit | AskReason::McpCall) {
         summary.lines().map(field).collect::<Vec<_>>().join("\n")
     } else {
         field(summary)
@@ -260,6 +357,7 @@ mod tests {
             false,
             &Limits::MAX,
             None,
+            &[],
         );
         for expected in [
             "Running tests runs code the agent wrote.",
@@ -299,6 +397,7 @@ mod tests {
             true,
             &Limits::MAX,
             Some(&scope),
+            &[],
         );
         assert!(text.starts_with("Verification argv\n[0] \"cargo\"\n[1] \"test\""));
         let order = [
@@ -314,6 +413,64 @@ mod tests {
         let shown = &text[order[5]..];
         assert!(shown.chars().count() < 2200, "{}", shown.len());
         assert!(shown.ends_with("…full plan in the Agent panel"));
+    }
+
+    #[test]
+    fn scope_and_plan_text_name_every_mcp_server_and_tool_rule() {
+        let local = McpServerScope {
+            name: "Issues".into(),
+            remote: false,
+            target: "node server.js".into(),
+        };
+        let remote = McpServerScope {
+            name: "Docs\u{202e}".into(),
+            remote: true,
+            target: "https://mcp.example.com/mcp".into(),
+        };
+        let text = scope_text(None, &[local, remote]);
+        assert!(text.contains("Issues (local): node server.js"));
+        assert!(text.contains("(remote): https://mcp.example.com/mcp"));
+        assert!(text.contains("network access"));
+        assert!(!text.contains('\u{202e}'));
+        let view = |tool: &str, rule| McpToolView {
+            function: "m0_x".into(),
+            server_id: uuid::Uuid::nil(),
+            server: "Issues".into(),
+            tool: tool.into(),
+            rule,
+            remote: false,
+            sandboxed: Some(true),
+            identity: String::new(),
+        };
+        let plan = PlanView {
+            summary: "s".into(),
+            steps: vec![],
+            files: vec![],
+        };
+        let mut tools = vec![
+            view("search", ToolRule::Allow),
+            view("create", ToolRule::Off),
+        ];
+        tools.extend((0..50).map(|i| view(&format!("t{i}"), ToolRule::Ask)));
+        let sandbox = SandboxView {
+            sandboxed: true,
+            label: "l".into(),
+        };
+        let text = plan_text(&plan, None, &sandbox, false, &Limits::MAX, None, &tools);
+        assert!(text.contains(
+            "Issues · search: allowed\nIssues · create: off\nIssues · t0: ask each time"
+        ));
+        assert!(text.contains("…and 12 more in the Agent panel"));
+        assert!(text.find("MCP tools").unwrap() < text.find("Plan\n").unwrap());
+    }
+
+    #[test]
+    fn mcp_call_approval_shows_each_argument_line_escaped() {
+        let text = action_text(
+            AskReason::McpCall,
+            "Server: S\nTool: t\nArguments:\n{\n  \"a\": \"\u{202e}\"\n}",
+        );
+        assert!(text.ends_with("Server: S\nTool: t\nArguments:\n{\n  \"a\": \"\\u{202e}\"\n}"));
     }
 
     #[test]
@@ -343,6 +500,23 @@ mod tests {
 
     #[test]
     fn cloud_text_states_model_provider_and_caps() {
+        assert_eq!(
+            scope_text(
+                Some(&CloudScope {
+                    model: "m",
+                    provider: "p",
+                    max_calls: 1,
+                    max_tokens: 2,
+                }),
+                &[]
+            ),
+            cloud_text(&CloudScope {
+                model: "m",
+                provider: "p",
+                max_calls: 1,
+                max_tokens: 2,
+            })
+        );
         let text = cloud_text(&CloudScope {
             model: "qwen/qwen3-coder",
             provider: "OpenRouter",

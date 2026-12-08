@@ -535,9 +535,21 @@
           "totalTokens": 400000,
           "toolCalls": 60,
           "wallClockSecs": 1200,
-          "commandSecs": 300
+          "commandSecs": 300,
+          "mcpCallSecs": 60
         },
-        "cloud": null
+        "cloud": null,
+        "mcpTools": [
+          {
+            "function": "m0_search_issues",
+            "serverId": "00000000-0000-0000-0000-000000000000",
+            "server": "Issues",
+            "tool": "search_issues",
+            "rule": "allow",
+            "remote": false,
+            "sandboxed": true
+          }
+        ]
       },
       {
         "kind": "executing",
@@ -703,6 +715,53 @@
         "tool": "write_file",
         "reason": "INTERRUPTED"
       },
+      { "kind": "refused", "tool": "write_file", "reason": "MCP_TOOL_OFF" },
+      { "kind": "refused", "tool": "write_file", "reason": "MCP_UNAVAILABLE" },
+      { "kind": "refused", "tool": "write_file", "reason": "MCP_TIMEOUT" },
+      { "kind": "refused", "tool": "write_file", "reason": "MCP_ERROR" },
+      {
+        "kind": "mcpCall",
+        "server": "Issues",
+        "tool": "search_issues",
+        "rule": "ask",
+        "arguments": "{\"query\":\"bug\"}",
+        "sentBytes": 15,
+        "outcome": {
+          "status": "ok",
+          "resultBytes": 70000,
+          "truncated": true,
+          "isError": false,
+          "summary": "[]"
+        }
+      },
+      {
+        "kind": "mcpCall",
+        "server": "Issues",
+        "tool": "search_issues",
+        "rule": "ask",
+        "arguments": "{\"query\":\"bug\"}",
+        "sentBytes": 15,
+        "outcome": { "status": "denied" }
+      },
+      {
+        "kind": "mcpCall",
+        "server": "Issues",
+        "tool": "search_issues",
+        "rule": "ask",
+        "arguments": "{\"query\":\"bug\"}",
+        "sentBytes": 15,
+        "outcome": { "status": "declined" }
+      },
+      {
+        "kind": "mcpCall",
+        "server": "Issues",
+        "tool": "search_issues",
+        "rule": "ask",
+        "arguments": "{\"query\":\"bug\"}",
+        "sentBytes": 15,
+        "outcome": { "status": "failed", "code": "MCP_TIMEOUT" }
+      },
+      { "kind": "mcpToolChanged", "server": "Issues", "tool": "search_issues" },
       {
         "kind": "gitWarning",
         "relativePath": ".git"

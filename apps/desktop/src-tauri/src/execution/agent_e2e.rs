@@ -50,7 +50,7 @@ impl Host for Panel {
 }
 
 impl Approver for Panel {
-    fn cloud_scope(&self, _: &CloudScope) -> bool {
+    fn task_scope(&self, _: Option<&CloudScope>, _: &[crate::agent::mcp::McpServerScope]) -> bool {
         false
     }
     fn plan(
@@ -61,6 +61,7 @@ impl Approver for Panel {
         network: bool,
         _: &Limits,
         _: Option<&CloudScope>,
+        _: &[crate::agent::mcp::McpToolView],
     ) -> bool {
         assert!(sandbox.label.starts_with("Tests run "), "{}", sandbox.label);
         assert_eq!(verification.unwrap(), ["node", "check.js"]);
@@ -153,6 +154,7 @@ impl Fixture {
             host: panel,
             approver: panel,
             verifier: &mut verifier,
+            mcp: &crate::agent::mcp::NoMcp,
         }))
     }
 

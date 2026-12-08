@@ -56,8 +56,10 @@ const plan: AgentEvent = {
     toolCalls: 60,
     wallClockSecs: 1200,
     commandSecs: 300,
+    mcpCallSecs: 60,
   },
   cloud: null,
+  mcpTools: [],
 };
 
 function emit(event: AgentEvent) {
@@ -129,6 +131,59 @@ it("shows an approved build-config diff on its own lines in the timeline", async
   const diff = screen.getByText(/^@@ -1,1 \+1,1 @@/);
   expect(diff.tagName).toBe("PRE");
   expect(diff.textContent).toBe('@@ -1,1 +1,1 @@\n-{}\n+{"scripts":{}}');
+});
+
+it("logs each MCP call with its server, outcome and size, and tool changes", async () => {
+  render(<AskPanel {...props} />);
+  await start();
+  emit({
+    kind: "mcpCall",
+    server: "Issues",
+    tool: "search_issues",
+    rule: "allow",
+    arguments: '{"query":"bug"}',
+    sentBytes: 1500,
+    outcome: {
+      status: "ok",
+      resultBytes: 9,
+      truncated: true,
+      isError: false,
+      summary: "found one",
+    },
+  });
+  emit({
+    kind: "mcpCall",
+    server: "Docs",
+    tool: "write",
+    rule: "off",
+    arguments: "{}",
+    sentBytes: 0,
+    outcome: { status: "denied" },
+  });
+  emit({
+    kind: "mcpCall",
+    server: "Docs",
+    tool: "echo",
+    rule: "ask",
+    arguments: "{}",
+    sentBytes: 2,
+    outcome: { status: "failed", code: "MCP_TIMEOUT" },
+  });
+  emit({ kind: "mcpToolChanged", server: "Issues", tool: "search_issues" });
+  expect(
+    screen.getByText(
+      /MCP Issues · search_issues · ok \(truncated\) · 1,500 bytes sent/,
+    ),
+  ).toBeTruthy();
+  expect(screen.getByText('{"query":"bug"}')).toBeTruthy();
+  expect(screen.getByText("found one")).toBeTruthy();
+  expect(
+    screen.getByText(/MCP Docs · write · off · 0 bytes sent/),
+  ).toBeTruthy();
+  expect(screen.getByText(/MCP Docs · echo · mcp timeout/)).toBeTruthy();
+  expect(
+    screen.getByText(/Issues changed search_issues during this task/),
+  ).toBeTruthy();
 });
 
 it("repairs a model's single-entry npm test command before approval", async () => {

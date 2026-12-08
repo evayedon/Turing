@@ -48,6 +48,12 @@ pub(crate) const MAX_TOOLS_PER_SERVER: usize = 128;
 pub(crate) const MAX_DESCRIPTION_CHARS: usize = 1024;
 /// Largest input schema; a tool with a larger one is not kept.
 pub(crate) const MAX_SCHEMA_BYTES: usize = 16 * 1024;
+/// Largest tool-call arguments the agent sends (the model's JSON text).
+pub(crate) const MAX_ARGUMENT_BYTES: usize = 64 * 1024;
+/// Arguments shown in a timeline entry.
+pub(crate) const TIMELINE_ARGUMENT_CHARS: usize = 8000;
+/// Arguments shown in an approval dialog; the approval still covers all of them.
+pub(crate) const DIALOG_ARGUMENT_CHARS: usize = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -138,6 +144,9 @@ pub(crate) struct McpService {
     starts: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
     #[cfg(test)]
     force_unsandboxed: bool,
+    /// Test seam: secrets from memory instead of the OS credential store.
+    #[cfg(test)]
+    test_secrets: Option<Arc<secrets::tests::Memory>>,
 }
 
 impl McpService {
@@ -147,6 +156,14 @@ impl McpService {
         lock(&self.starts)
             .get(&(workspace_id.to_owned(), id))
             .map_or(0, |gate| Arc::strong_count(gate) - 1)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_secrets(secrets: Arc<secrets::tests::Memory>) -> Self {
+        Self {
+            test_secrets: Some(secrets),
+            ..Self::default()
+        }
     }
 
     #[cfg(test)]
@@ -411,7 +428,14 @@ impl McpService {
         def: &ServerDefinition,
     ) -> Result<Session, (McpError, StderrTail)> {
         let failed = |error| (error, StderrTail::default());
-        let secrets = secrets::load(&secrets::Keyring, def).map_err(failed)?;
+        #[cfg(test)]
+        let secrets = match &self.test_secrets {
+            Some(memory) => secrets::load(memory.as_ref(), def),
+            None => secrets::load(&secrets::Keyring, def),
+        };
+        #[cfg(not(test))]
+        let secrets = secrets::load(&secrets::Keyring, def);
+        let secrets = secrets.map_err(failed)?;
         let values = |kind: SecretKind| -> Vec<(String, String)> {
             secrets
                 .iter()

@@ -229,6 +229,10 @@ pub(crate) enum ToolRefusal {
     WorkspaceError,
     /// The task was cancelled or hit a limit; the loop ends instead of reporting a refusal.
     Interrupted,
+    /// The MCP server or tool cannot be reached (stopped, failed, removed or changed away).
+    McpUnavailable,
+    McpTimeout,
+    McpError,
 }
 
 impl ToolRefusal {
@@ -246,6 +250,7 @@ impl ToolRefusal {
             Self::Policy(Denial::TestsNotApproved) => "TESTS_NOT_APPROVED",
             Self::Policy(Denial::ShortName) => "SHORT_NAME",
             Self::Policy(Denial::VerificationNotOrdinary) => "VERIFICATION_NOT_ORDINARY",
+            Self::Policy(Denial::McpToolOff) => "MCP_TOOL_OFF",
             Self::OutsideWorkspace => "OUTSIDE_WORKSPACE",
             Self::NotFound => "NOT_FOUND",
             Self::NotText => "NOT_TEXT",
@@ -255,6 +260,9 @@ impl ToolRefusal {
             Self::ApprovalDeclined => "APPROVAL_DECLINED",
             Self::WorkspaceError => "WORKSPACE_ERROR",
             Self::Interrupted => "INTERRUPTED",
+            Self::McpUnavailable => "MCP_UNAVAILABLE",
+            Self::McpTimeout => "MCP_TIMEOUT",
+            Self::McpError => "MCP_ERROR",
         }
     }
 }

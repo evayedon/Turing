@@ -410,6 +410,10 @@ const agentRefusals = every<AgentRefusalCode>()([
   "APPROVAL_DECLINED",
   "WORKSPACE_ERROR",
   "INTERRUPTED",
+  "MCP_TOOL_OFF",
+  "MCP_UNAVAILABLE",
+  "MCP_TIMEOUT",
+  "MCP_ERROR",
 ]);
 const agentEventShapes = {
   verifying: shape<Extract<AgentEvent, { kind: "verifying" }>>()({
@@ -424,6 +428,17 @@ const agentEventShapes = {
     verification: "nullable",
     limits: "required",
     cloud: "nullable",
+    mcpTools: {
+      array: {
+        function: "required",
+        serverId: "required",
+        server: "required",
+        tool: "required",
+        rule: { values: ["off", "ask", "allow"] },
+        remote: "required",
+        sandboxed: "nullable",
+      },
+    },
   }),
   executing: shape<Extract<AgentEvent, { kind: "executing" }>>()({
     kind: { values: ["executing"] },
@@ -467,6 +482,20 @@ const agentEventShapes = {
     kind: { values: ["refused"] },
     tool: "required",
     reason: { values: agentRefusals },
+  }),
+  mcpCall: shape<Extract<AgentEvent, { kind: "mcpCall" }>>()({
+    kind: { values: ["mcpCall"] },
+    server: "required",
+    tool: "required",
+    rule: { values: ["off", "ask", "allow"] },
+    arguments: "required",
+    sentBytes: "required",
+    outcome: "required",
+  }),
+  mcpToolChanged: shape<Extract<AgentEvent, { kind: "mcpToolChanged" }>>()({
+    kind: { values: ["mcpToolChanged"] },
+    server: "required",
+    tool: "required",
   }),
   gitWarning: shape<Extract<AgentEvent, { kind: "gitWarning" }>>()({
     kind: { values: ["gitWarning"] },
