@@ -270,6 +270,8 @@ pub(crate) async fn mcp_server_save(
                 context
                     .store
                     .replace_definition(&Keyring, &previous, &def)?;
+            } else if def.workspace_access > previous.workspace_access {
+                context.store.save_raised_definition(&def, &workspace.key)?;
             } else {
                 context.store.save_definition(&def)?;
             }
@@ -473,14 +475,8 @@ pub(crate) async fn mcp_server_access(
             }
         }
         def.validate()?;
-        let rank = |access| match access {
-            WorkspaceAccess::None => 0,
-            WorkspaceAccess::Read => 1,
-            WorkspaceAccess::ReadWrite => 2,
-        };
-        if rank(access) > rank(prior.workspace_access)
-            && !NativeMcpApprover(&context.window).grant(&def, &workspace.display_path)
-        {
+        let raised = access > prior.workspace_access;
+        if raised && !NativeMcpApprover(&context.window).grant(&def, &workspace.display_path) {
             return Err(McpError::ApprovalDeclined);
         }
         let _changes = DEFINITION_CHANGES.lock().map_err(|_| McpError::Io)?;
@@ -488,7 +484,10 @@ pub(crate) async fn mcp_server_access(
         if context.definition(id)? != prior {
             return Err(McpError::InvalidDefinition);
         }
-        if def != prior {
+        if raised {
+            context.store.save_raised_definition(&def, &workspace.key)?;
+            crate::windows::stop_mcp_server(&context.window, id);
+        } else if def != prior {
             context.store.save_definition(&def)?;
             crate::windows::stop_mcp_server(&context.window, id);
         }

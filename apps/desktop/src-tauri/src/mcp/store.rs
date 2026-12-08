@@ -79,7 +79,8 @@ pub enum CwdMode {
 }
 
 /// A1: servers get no workspace access unless the developer grants it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Ordered by how much access it grants.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum WorkspaceAccess {
     #[default]
@@ -246,6 +247,32 @@ impl McpStore {
     pub(crate) fn save_definition(&self, def: &ServerDefinition) -> Result<(), McpError> {
         def.validate()?;
         let _guard = self.guard();
+        self.write_definition(def)
+    }
+
+    /// Saves `def` after the developer granted its raised workspace access for `approved`
+    /// only: every other workspace that had it enabled now has it disabled, so enabling it
+    /// there asks for that workspace's grant.
+    pub(crate) fn save_raised_definition(
+        &self,
+        def: &ServerDefinition,
+        approved: &str,
+    ) -> Result<(), McpError> {
+        def.validate()?;
+        let _guard = self.guard();
+        let mut all: BTreeMap<String, WorkspaceMcp> = read(&self.root.join(WORKSPACES))?;
+        for (_, workspace) in all.iter_mut().filter(|(key, _)| *key != approved) {
+            if let Some(server) = workspace.servers.get_mut(&def.id) {
+                server.enabled = false;
+            }
+        }
+        // Disable first: a failure after this leaves the server off, never granted.
+        write(&self.root, WORKSPACES, &all)?;
+        self.write_definition(def)
+    }
+
+    /// Call with the store lock held.
+    fn write_definition(&self, def: &ServerDefinition) -> Result<(), McpError> {
         let mut definitions = self.definitions()?;
         match definitions
             .iter()
@@ -753,6 +780,37 @@ mod tests {
         store.save_definition(&fresh).unwrap();
         store.remove_definition(fresh.id).unwrap();
         assert_eq!(store.remove_definition(fresh.id), Err(McpError::NotFound));
+    }
+
+    #[test]
+    fn raised_access_stays_enabled_only_in_the_approving_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = McpStore::open(dir.path()).unwrap();
+        let (mut def, other) = (stdio("npx", vec![]), stdio("npx", vec![]));
+        store.save_definition(&def).unwrap();
+        store.save_definition(&other).unwrap();
+        let mut workspace = WorkspaceMcp::default();
+        for id in [def.id, other.id] {
+            workspace.servers.insert(
+                id,
+                WorkspaceServer {
+                    enabled: true,
+                    tools: BTreeMap::new(),
+                },
+            );
+        }
+        for key in ["a", "b", "c"] {
+            store.save_workspace(key, &workspace).unwrap();
+        }
+
+        def.workspace_access = WorkspaceAccess::Read;
+        store.save_raised_definition(&def, "a").unwrap();
+        assert_eq!(store.definitions().unwrap()[0], def);
+        let enabled = |key: &str, id: Uuid| store.workspace(key).unwrap().servers[&id].enabled;
+        assert!(enabled("a", def.id));
+        assert!(!enabled("b", def.id) && !enabled("c", def.id));
+        // Other servers keep their state.
+        assert!(["a", "b", "c"].iter().all(|key| enabled(key, other.id)));
     }
 
     #[test]
