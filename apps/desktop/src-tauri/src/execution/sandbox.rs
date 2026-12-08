@@ -113,6 +113,27 @@ pub(crate) const WINDOWS_SERVER_UNAVAILABLE: &str =
 /// sandbox being unavailable, so the start approval can say so truthfully.
 pub(crate) const SERVER_UNCONFIRMED: &str = "Turing could not confirm this server runs in the sandbox: it rejected --version and its server command did not exit cleanly with input closed";
 
+/// Why a server cannot run sandboxed when the sandbox itself failed here: it could not run
+/// even a basic system program (macOS, Linux) or start the server's process (Windows).
+pub(crate) const SANDBOX_FAILED: &str =
+    "The sandbox failed on this computer, so no server can run in it right now";
+
+/// Programs that run wherever the sandbox works, to tell a failing host sandbox from a server
+/// that did not confirm.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const CONTROL_PROGRAMS: [&str; 2] = ["/usr/bin/true", "/bin/true"];
+
+/// The reason for a server that failed both probes: [`SANDBOX_FAILED`] when the first
+/// existing control program also fails to `run` under the same sandbox, otherwise
+/// [`SERVER_UNCONFIRMED`].
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn unconfirmed_reason(controls: &[&str], run: impl FnOnce(&Path) -> bool) -> &'static str {
+    match controls.iter().map(Path::new).find(|path| path.is_file()) {
+        Some(control) if !run(control) => SANDBOX_FAILED,
+        _ => SERVER_UNCONFIRMED,
+    }
+}
+
 /// Private download caches inside a server's data directory, since the shared ones are
 /// read-only to it. `CARGO_HOME` and `RUSTUP_HOME` stay put: they hold read-only toolchains.
 pub(crate) fn server_cache_env(data: &Path) -> Vec<(&'static str, PathBuf)> {
@@ -164,28 +185,30 @@ pub(crate) fn detect_for_server(
         let Ok(cwd) = cap_std::fs::Dir::open_ambient_dir(data, cap_std::ambient_authority()) else {
             return Availability::Unavailable(platform::UNAVAILABLE);
         };
-        let policies = || {
+        let policies = |program: &Path| -> Vec<platform::Policy> {
             #[cfg(target_os = "macos")]
-            return platform::server_policies(profile, home, program);
+            return platform::server_policies(profile, home, program).collect();
             #[cfg(target_os = "linux")]
-            return platform::server_policies(data, temp, home, program);
+            return platform::server_policies(data, temp, home, program).collect();
         };
         let cwd = profile
             .workspace
             .as_ref()
             .filter(|grant| grant.use_as_cwd)
             .map_or(&cwd, |grant| grant.directory);
-        let check = |args: &[String]| {
-            policies().find_map(|policy| {
+        let check = |program: &Path, args: &[String]| {
+            policies(program).into_iter().find_map(|policy| {
                 Sandbox::self_check(policy, cwd, data, temp, program, true, args)
             })
         };
-        if policies().next().is_none() {
+        if policies(program).is_empty() {
             return Availability::Unavailable(platform::UNAVAILABLE);
         }
-        match check(&["--version".to_owned()]).or_else(|| check(args)) {
+        match check(program, &["--version".to_owned()]).or_else(|| check(program, args)) {
             Some(sandbox) => Availability::Available(sandbox),
-            None => Availability::Unavailable(SERVER_UNCONFIRMED),
+            None => Availability::Unavailable(unconfirmed_reason(&CONTROL_PROGRAMS, |control| {
+                check(control, &[]).is_some()
+            })),
         }
     }
     #[cfg(windows)]
@@ -199,29 +222,34 @@ pub(crate) fn detect_for_server(
             return Availability::Unavailable(WINDOWS_SERVER_UNAVAILABLE);
         };
         // Both probes run in the container the start reuses, with the start's environment.
-        let check = |args: &[String]| -> bool {
+        // `None` when the container could not run the program at all.
+        let check = |args: &[String]| -> Option<bool> {
             use std::{sync::atomic::AtomicBool, time::Duration};
             let mut command = Command::new(program);
             command.args(args);
-            if super::session::server_env(&mut command, profile, &[], |key| std::env::var_os(key))
-                .is_err()
-            {
-                return false;
-            }
-            policy.spawn(&command).is_ok_and(|child| {
-                super::process::supervise_container(
-                    child,
-                    &super::Progress::new(None),
-                    &AtomicBool::new(false),
-                    Duration::from_secs(20),
-                )
-                .is_ok_and(|status| status.is_some_and(|status| status.success()))
-            })
+            super::session::server_env(&mut command, profile, &[], |key| std::env::var_os(key))
+                .ok()?;
+            let child = policy.spawn(&command).ok()?;
+            super::process::supervise_container(
+                child,
+                &super::Progress::new(None),
+                &AtomicBool::new(false),
+                Duration::from_secs(20),
+            )
+            .ok()
+            // A run that timed out still ran: that is the server's doing.
+            .map(|status| status.is_some_and(|status| status.success()))
         };
-        if check(&["--version".to_owned()]) || check(args) {
-            Availability::Available(Sandbox { policy })
+        let version = check(&["--version".to_owned()]);
+        let own = if version == Some(true) {
+            None
         } else {
-            Availability::Unavailable(SERVER_UNCONFIRMED)
+            check(args)
+        };
+        match (version, own) {
+            (Some(true), _) | (_, Some(true)) => Availability::Available(Sandbox { policy }),
+            (None, None) => Availability::Unavailable(SANDBOX_FAILED),
+            _ => Availability::Unavailable(SERVER_UNCONFIRMED),
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -2330,6 +2358,37 @@ mod conformance {
             || std::env::var_os("TURING_CI_REQUIRE_SANDBOX").is_some()
         {
             assert_eq!(reason, SERVER_UNCONFIRMED);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_failing_host_sandbox_is_not_blamed_on_the_server() {
+        // The sandbox cannot run even a system program: the host failed, not the server.
+        assert_eq!(
+            unconfirmed_reason(&["/usr/bin/true", "/bin/true"], |_| false),
+            SANDBOX_FAILED
+        );
+        assert_eq!(
+            unconfirmed_reason(&["/usr/bin/true", "/bin/true"], |_| true),
+            SERVER_UNCONFIRMED
+        );
+        // No control program to tell the two apart: keep the server-side reason.
+        assert_eq!(
+            unconfirmed_reason(&["/nonexistent/true"], |_| panic!("ran a missing program")),
+            SERVER_UNCONFIRMED
+        );
+        // The control really runs under a server policy wherever the sandbox works.
+        if std::env::var_os("TURING_CI_REQUIRE_SANDBOX").is_some() {
+            let fixture = Fixture::new();
+            let control = ["/usr/bin/true", "/bin/true"]
+                .into_iter()
+                .find(|path| Path::new(path).is_file())
+                .unwrap();
+            assert!(matches!(
+                detect_server(&fixture, Path::new(control), &[]),
+                Availability::Available(_)
+            ));
         }
     }
 
