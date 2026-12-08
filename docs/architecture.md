@@ -1241,12 +1241,9 @@ smoke checks.
 
 ### MCP and extensions (v0.4)
 
-_Implemented progressively by the v0.4 plan; this section describes the target
-design and may run ahead of the code until the plan completes._
-
 The MCP client runs in the Rust host through rmcp (SAD ADR-012). An MCP tool
 call is a policy-gate action. Extensions are declarative data only (themes,
-palette commands, snippets, language associations); there is no extension code
+palette commands, snippets); there is no extension code
 or VS Code extension host, so ADR-007 stays deferred.
 
 Modules under `apps/desktop/src-tauri/src/`:
@@ -1272,13 +1269,27 @@ Modules under `apps/desktop/src-tauri/src/`:
 
 Tool rules are `Off`, `Ask` (default) and `Allow`, stored per workspace and
 server definition. Server annotations only suggest a rule. A local server that
-runs without a sandbox is capped at `Ask`. Every networked server is named in the
-task-start consent. Rust owns every approval dialog (save, Allow, access grant,
-unsandboxed start, remove, extension install).
+runs without a sandbox is capped at `Ask`. Every enabled server with a tool that
+is not `Off` is named in the task-start consent. Rust owns every approval dialog (save, Allow, access grant,
+unsandboxed start, remove, extension install). The panel and the agent share one
+unsandboxed-start dialog: it states why the server cannot run sandboxed (the
+server did not confirm, or the host sandbox itself failed), the server, its full
+command, and the `Ask` cap.
+
+A running task re-reads the workspace's enabled flag before it starts a server
+and before every call, so a server disabled mid-task is unavailable to it.
+Raising a server's workspace access applies only to the workspace that approved
+the grant: the server is disabled in every other workspace where it was enabled,
+and re-enabling it there asks for that workspace's grant.
+
+Import proposals carry blocking problems and non-blocking warnings. A URL whose
+path or `;` parameters may hold a credential is a warning, shown in the review
+and in the native import dialog.
 
 App data under `<app_local_data_dir>`:
 
-- `mcp/servers.json`, `mcp/workspaces/<workspace-key>.json`,
+- `mcp/servers.json`, `mcp/workspaces.json` (enabled flags and tool rules, keyed
+  by workspace key),
   `mcp/cache/<server-id>.json`, `mcp/data/<server-id>/`,
   `mcp/grants/<session-id>.json`
 - `extensions/`
