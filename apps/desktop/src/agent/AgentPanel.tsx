@@ -476,8 +476,10 @@ function Timeline({
       case "mcpToolChanged":
         rows.push(
           <li key={i}>
-            {event.server} changed {event.tool} during this task. It no longer
-            runs without your approval for the rest of the task.
+            {event.server} changed {event.tool} during this task.{" "}
+            {event.rule === "off"
+              ? "It stays off."
+              : "It no longer runs without your approval for the rest of the task."}
           </li>,
         );
         break;

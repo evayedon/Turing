@@ -497,6 +497,7 @@ const agentEventShapes = {
     kind: { values: ["mcpToolChanged"] },
     server: "required",
     tool: "required",
+    rule: { values: ["off", "ask", "allow"] },
   }),
   gitWarning: shape<Extract<AgentEvent, { kind: "gitWarning" }>>()({
     kind: { values: ["gitWarning"] },

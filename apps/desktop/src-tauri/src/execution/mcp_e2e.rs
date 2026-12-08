@@ -440,7 +440,7 @@ fn discovery_allow_ask_deny_change_bound_timeout_crash_cancel() {
         .collect();
     assert_eq!(
         changed,
-        [json!({"kind":"mcpToolChanged","server":"Fake","tool":"search_issues"})]
+        [json!({"kind":"mcpToolChanged","server":"Fake","tool":"search_issues","rule":"ask"})]
     );
     let rules: Vec<_> = calls.iter().map(|e| e["rule"].as_str().unwrap()).collect();
     if !cfg!(windows) {

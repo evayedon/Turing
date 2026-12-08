@@ -1834,7 +1834,7 @@ mod mcp {
         assert_eq!(changed.len(), 1);
         assert_eq!(
             *changed[0],
-            json!({"kind":"mcpToolChanged","server":"Issues","tool":"search"})
+            json!({"kind":"mcpToolChanged","server":"Issues","tool":"search","rule":"ask"})
         );
         let rules: Vec<_> = mcp_calls(&events)
             .iter()
@@ -1967,11 +1967,15 @@ mod mcp {
         let mut expected = vec!["INVALID_ARGUMENTS"; 2];
         expected.extend(cases.iter().map(|(_, code)| *code));
         assert_eq!(refused(&events), expected);
-        let failed: Vec<_> = mcp_calls(&events)
+        let logged = mcp_calls(&events);
+        let failed: Vec<_> = logged
             .iter()
             .map(|event| event["outcome"]["code"].as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(failed, cases.map(|(_, code)| code));
+        // Malformed calls are logged too, as refused before anything was sent.
+        assert_eq!(failed, expected);
+        assert!(logged[..2].iter().all(|event| event["sentBytes"] == 0));
+        assert_eq!(logged[1]["arguments"], r#"["not","an","object"]"#);
         assert_eq!(mcp.calls().len(), cases.len());
     }
 
@@ -1999,6 +2003,26 @@ mod mcp {
             assert_eq!(entry["sentBytes"], 0);
             assert_eq!(entry["outcome"]["code"], "MCP_UNAVAILABLE");
         }
+    }
+
+    #[test]
+    fn a_changed_off_tool_is_reported_as_still_off() {
+        let fixture = Fixture::new(&[]);
+        let stub = declined();
+        let mcp = StubMcp::new(&[
+            ("Issues", "search", ToolRule::Allow),
+            ("Issues", "delete", ToolRule::Off),
+        ])
+        .changes(vec![Ok(Some(vec![
+            ("search".into(), identity("search")),
+            ("delete".into(), "v2".into()),
+        ]))]);
+        let _ = fixture.run_mcp(planning(vec![one("m0_search", json!({}))]), &stub, &mcp);
+        let events = stub.events();
+        assert_eq!(
+            of_kind(&events, "mcpToolChanged"),
+            [&json!({"kind":"mcpToolChanged","server":"Issues","tool":"delete","rule":"off"})]
+        );
     }
 
     #[test]

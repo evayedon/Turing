@@ -172,7 +172,13 @@ export type AgentEvent =
       sentBytes: number;
       outcome: AgentMcpCallOutcome;
     }
-  | { kind: "mcpToolChanged"; server: string; tool: string }
+  | {
+      kind: "mcpToolChanged";
+      server: string;
+      tool: string;
+      /** The tool's rule for the rest of the task. */
+      rule: ToolRule;
+    }
   | { kind: "gitWarning"; relativePath: string }
   | { kind: "error"; code: AgentError }
   | ({ kind: "review" } & AgentReview)

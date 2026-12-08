@@ -169,7 +169,13 @@ it("logs each MCP call with its server, outcome and size, and tool changes", asy
     sentBytes: 2,
     outcome: { status: "failed", code: "MCP_TIMEOUT" },
   });
-  emit({ kind: "mcpToolChanged", server: "Issues", tool: "search_issues" });
+  emit({
+    kind: "mcpToolChanged",
+    server: "Issues",
+    tool: "search_issues",
+    rule: "ask",
+  });
+  emit({ kind: "mcpToolChanged", server: "Docs", tool: "write", rule: "off" });
   expect(
     screen.getByText(
       /MCP Issues · search_issues · ok \(truncated\) · 1,500 bytes sent/,
@@ -182,7 +188,13 @@ it("logs each MCP call with its server, outcome and size, and tool changes", asy
   ).toBeTruthy();
   expect(screen.getByText(/MCP Docs · echo · mcp timeout/)).toBeTruthy();
   expect(
-    screen.getByText(/Issues changed search_issues during this task/),
+    screen.getByText(
+      /Issues changed search_issues during this task\. It no longer runs without your approval/,
+    ),
+  ).toBeTruthy();
+  // An Off tool never runs, so its change does not claim it needs approval.
+  expect(
+    screen.getByText(/Docs changed write during this task\. It stays off\./),
   ).toBeTruthy();
 });
 

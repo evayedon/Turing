@@ -771,7 +771,12 @@
         "sentBytes": 15,
         "outcome": { "status": "interrupted" }
       },
-      { "kind": "mcpToolChanged", "server": "Issues", "tool": "search_issues" },
+      {
+        "kind": "mcpToolChanged",
+        "server": "Issues",
+        "tool": "search_issues",
+        "rule": "ask"
+      },
       {
         "kind": "gitWarning",
         "relativePath": ".git"

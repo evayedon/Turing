@@ -19,10 +19,17 @@ impl Task<'_> {
         call: &ToolCall,
         view: McpToolView,
     ) -> Result<Value, ToolRefusal> {
-        let arguments = (call.arguments.len() <= MAX_ARGUMENT_BYTES)
+        let Some(arguments) = (call.arguments.len() <= MAX_ARGUMENT_BYTES)
             .then(|| serde_json::from_str::<Map<String, Value>>(&call.arguments).ok())
             .flatten()
-            .ok_or(ToolRefusal::InvalidArguments)?;
+        else {
+            let refused = ToolRefusal::InvalidArguments;
+            let failed = McpCallView::Failed {
+                code: refused.reason_code(),
+            };
+            self.log_mcp(&view, view.rule, &call.arguments, 0, failed)?;
+            return Err(refused);
+        };
         let canonical = canonical_json(&Value::Object(arguments.clone()));
         let interrupted = |task: &Self, view: &McpToolView| {
             let _ = task.log_mcp(view, view.rule, &canonical, 0, McpCallView::Interrupted);
@@ -175,10 +182,10 @@ impl Task<'_> {
                     self.mcp_gone.insert(view.function.clone());
                 }
             }
-            changed.push((view.server.clone(), view.tool.clone()));
+            changed.push((view.server.clone(), view.tool.clone(), view.rule));
         }
-        for (server, tool) in changed {
-            self.emit(AgentEvent::McpToolChanged { server, tool })
+        for (server, tool, rule) in changed {
+            self.emit(AgentEvent::McpToolChanged { server, tool, rule })
                 .map_err(|_| ToolRefusal::WorkspaceError)?;
         }
         Ok(())

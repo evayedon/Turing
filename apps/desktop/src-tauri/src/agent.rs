@@ -117,6 +117,8 @@ pub(crate) enum AgentEvent {
     McpToolChanged {
         server: String,
         tool: String,
+        /// The tool's rule for the rest of the task: Off stays Off, Allow drops to Ask.
+        rule: crate::mcp::tools::ToolRule,
     },
     /// A sandboxed test created Git or hook files the sandbox could not stop. Every later
     /// test run in the task needs the per-run unsandboxed approval.
@@ -466,6 +468,7 @@ mod contract_tests {
             AgentEvent::McpToolChanged {
                 server: "Issues".into(),
                 tool: "search_issues".into(),
+                rule: crate::mcp::tools::ToolRule::Ask,
             },
             AgentEvent::GitWarning {
                 relative_path: ".git".into(),
