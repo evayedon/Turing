@@ -85,15 +85,13 @@ fn delete_damaged_text(task_id: uuid::Uuid, unrevocable: bool) -> String {
 
 impl McpApprover for NativeApprover {
     fn unsandboxed_start(&self, def: &ServerDefinition, reason: &str) -> bool {
+        use crate::mcp::approval::{
+            unsandboxed_start_text, UNSANDBOXED_START_ACTION, UNSANDBOXED_START_TITLE,
+        };
         self.dialog(
-            "Start this MCP server without a sandbox?",
-            format!(
-                "This local server can't run sandboxed ({}). It would run with your user account's access to files and the network.\n\nServer: {}\nCommand: {}",
-                field(reason),
-                field(&def.name),
-                field(&def.target()),
-            ),
-            "Start unsandboxed",
+            UNSANDBOXED_START_TITLE,
+            unsandboxed_start_text(def, reason),
+            UNSANDBOXED_START_ACTION,
             "Cancel",
         )
     }
