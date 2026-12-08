@@ -100,4 +100,6 @@ export interface McpImportProposal {
   literalNames: McpSecretName[];
   unset: McpSecretName[];
   problems: string[];
+  /** Shown before import; unlike `problems`, they do not block it. */
+  warnings: string[];
 }

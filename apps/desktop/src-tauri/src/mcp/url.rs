@@ -5,7 +5,7 @@ use crate::execution::argv::secret_env_name;
 use reqwest::Url;
 
 /// Query keys containing any of these are refused (case-insensitive).
-const QUERY_WORDS: [&str; 11] = [
+pub(super) const QUERY_WORDS: [&str; 11] = [
     "token",
     "secret",
     "key",

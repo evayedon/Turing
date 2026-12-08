@@ -43,6 +43,7 @@ it("mirrors the native MCP server view, import proposal, and error codes", () =>
     literalNames: [secret],
     unset: [],
     problems: [],
+    warnings: [],
   } satisfies McpImportProposal;
   const codes = {
     INVALID_DEFINITION: true,

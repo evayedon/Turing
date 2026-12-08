@@ -122,6 +122,7 @@ it("reviews imports and only requests the native approval after an explicit acti
     literalNames: [{ kind: "env", name: "TOKEN" }],
     unset: [],
     problems: [],
+    warnings: ["This URL may contain a credential in its path."],
   };
   ipc.mockImplementation(async (command) => {
     if (command === "mcp_servers") return [];
@@ -136,6 +137,10 @@ it("reviews imports and only requests the native approval after an explicit acti
   });
   expect(within(review).getByText('"node" "issue server.js"')).toBeTruthy();
   expect(within(review).getByText(/TOKEN/)).toBeTruthy();
+  // A warning is shown but, unlike a problem, does not block the import.
+  expect(
+    within(review).getByText("This URL may contain a credential in its path."),
+  ).toBeTruthy();
   expect(ipc).not.toHaveBeenCalledWith("mcp_import_approve", expect.anything());
 
   await user.click(within(review).getByRole("checkbox"));

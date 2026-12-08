@@ -55,6 +55,13 @@ export function McpImportReview({
           ))}
         </ul>
       )}
+      {!!proposal.warnings.length && (
+        <ul aria-label="Warnings">
+          {proposal.warnings.map((warning, index) => (
+            <li key={index}>{warning}</li>
+          ))}
+        </ul>
+      )}
       {!!proposal.literalNames.length && (
         <label className="mcp-check">
           <input

@@ -2,7 +2,7 @@
 
 use super::{
     store::{CwdMode, SecretKind, SecretName, ServerDefinition, Transport, WorkspaceAccess},
-    url::validate_remote_url,
+    url::{validate_remote_url, QUERY_WORDS},
     McpError,
 };
 use serde::Serialize;
@@ -29,6 +29,8 @@ pub(crate) struct Proposal {
     pub literal: Vec<(SecretName, String)>,
     pub unset: Vec<SecretName>,
     pub problems: Vec<String>,
+    /// Shown in review and in the import dialog; unlike `problems`, they do not block import.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -40,6 +42,7 @@ pub(crate) struct ProposalView {
     literal_names: Vec<SecretName>,
     unset: Vec<SecretName>,
     problems: Vec<String>,
+    warnings: Vec<String>,
 }
 
 impl Proposal {
@@ -51,6 +54,7 @@ impl Proposal {
             literal_names: self.literal.iter().map(|(name, _)| name.clone()).collect(),
             unset: self.unset.clone(),
             problems: self.problems.clone(),
+            warnings: self.warnings.clone(),
         }
     }
 }
@@ -101,6 +105,7 @@ pub(crate) fn parse(source: ImportSource, text: &str) -> Result<Vec<Proposal>, M
 
 fn proposal(source: ImportSource, name: &str, entry: &Value, vscode: bool) -> Proposal {
     let mut problems = Vec::new();
+    let mut warnings = Vec::new();
     let mut literal = Vec::new();
     let mut unset = Vec::new();
     let id = Uuid::new_v4();
@@ -126,6 +131,9 @@ fn proposal(source: ImportSource, name: &str, entry: &Value, vscode: bool) -> Pr
             .and_then(|url| validate_remote_url(url).ok());
         if url.is_none() {
             problems.push("Enter a permitted MCP URL without embedded credentials.".into());
+        }
+        if url.as_ref().is_some_and(url_may_hold_credential) {
+            warnings.push("This URL may contain a credential in its path or parameters. Turing stores and shows the URL in plain text; prefer a header secret if the server supports one.".into());
         }
         (
             Transport::Http {
@@ -210,7 +218,29 @@ fn proposal(source: ImportSource, name: &str, entry: &Value, vscode: bool) -> Pr
         literal,
         unset,
         problems,
+        warnings,
     }
+}
+
+/// Hosted servers often put an access key in the URL path or in `;` parameters, which the URL
+/// rules cannot tell from an ordinary path: a segment naming a credential, or one that looks
+/// like a token (20+ characters of letters and digits).
+fn url_may_hold_credential(url: &reqwest::Url) -> bool {
+    let secret_segment = |segment: &str| {
+        let lower = segment.to_ascii_lowercase();
+        QUERY_WORDS.iter().any(|word| lower.contains(word))
+            || (segment.len() >= 20
+                && segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                && segment.chars().any(|c| c.is_ascii_digit())
+                && segment.chars().any(|c| c.is_ascii_alphabetic()))
+    };
+    url.path().contains(';')
+        || url.query().is_some_and(|query| query.contains(';'))
+        || url
+            .path_segments()
+            .is_some_and(|mut segments| segments.any(secret_segment))
 }
 
 #[cfg(test)]
@@ -264,6 +294,37 @@ mod tests {
             assert!(!serde_json::to_string(&proposal.view())
                 .unwrap()
                 .contains("sensitive"));
+        }
+    }
+
+    #[test]
+    fn warns_about_urls_with_credentials_in_the_path_or_parameters() {
+        let text = serde_json::json!({"mcpServers": {
+            "token": {"url":"https://mcp.example.test/sk-live-4f9a8b7c6d5e4f3a2b1c/sse"},
+            "uuid": {"url":"https://mcp.example.test/s/0f8fad5b-d9cb-469f-a165-70867728950e/mcp"},
+            "named": {"url":"https://mcp.example.test/api_key/abc/mcp"},
+            "matrix": {"url":"https://mcp.example.test/mcp;token=abc"},
+            "query": {"url":"https://mcp.example.test/mcp?page=1;sid=abc"},
+            "plain": {"url":"https://mcp.example.test/v1/mcp?page=2"}
+        }});
+        let proposals = parse(ImportSource::Cursor, &text.to_string()).unwrap();
+        for proposal in &proposals {
+            // A warning for review, not a refusal.
+            assert!(proposal.problems.is_empty(), "{}", proposal.definition.name);
+            let warned = !proposal.warnings.is_empty();
+            assert_eq!(
+                warned,
+                proposal.definition.name != "plain",
+                "{}",
+                proposal.definition.name
+            );
+            assert_eq!(
+                serde_json::to_value(proposal.view()).unwrap()["warnings"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                proposal.warnings.len()
+            );
         }
     }
 

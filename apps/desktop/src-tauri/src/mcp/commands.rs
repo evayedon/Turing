@@ -257,7 +257,7 @@ pub(crate) async fn mcp_server_save(
             workspace_access: input.workspace_access,
         };
         def.validate()?;
-        if !NativeMcpApprover(&context.window).save(&def, false, &workspace.display_path) {
+        if !NativeMcpApprover(&context.window).save(&def, None, &workspace.display_path) {
             return Err(McpError::ApprovalDeclined);
         }
         let _changes = DEFINITION_CHANGES.lock().map_err(|_| McpError::Io)?;
@@ -629,7 +629,11 @@ pub(crate) async fn mcp_import_approve(
         }
         let def = proposal.definition;
         def.validate()?;
-        if !NativeMcpApprover(&context.window).save(&def, true, &workspace.display_path) {
+        if !NativeMcpApprover(&context.window).save(
+            &def,
+            Some(&proposal.warnings),
+            &workspace.display_path,
+        ) {
             return Err(McpError::ApprovalDeclined);
         }
         let _changes = DEFINITION_CHANGES.lock().map_err(|_| McpError::Io)?;

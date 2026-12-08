@@ -27,15 +27,26 @@ impl NativeMcpApprover<'_> {
             .blocking_show()
     }
 
-    pub(crate) fn save(&self, def: &ServerDefinition, imported: bool, workspace: &str) -> bool {
+    /// `imported` holds the import's review warnings, `None` for a server added by hand.
+    pub(crate) fn save(
+        &self,
+        def: &ServerDefinition,
+        imported: Option<&[String]>,
+        workspace: &str,
+    ) -> bool {
+        let mut text = Self::definition_summary(def, workspace);
+        for warning in imported.unwrap_or_default() {
+            text.push_str("\n\nWarning: ");
+            text.push_str(warning);
+        }
         self.confirm(
-            if imported {
+            if imported.is_some() {
                 "Import this MCP server?"
             } else {
                 "Save this MCP server?"
             },
-            &Self::definition_summary(def, workspace),
-            if imported {
+            &text,
+            if imported.is_some() {
                 "Import server"
             } else {
                 "Save server"

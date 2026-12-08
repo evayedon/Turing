@@ -982,7 +982,8 @@
         }
       ],
       "unset": [],
-      "problems": []
+      "problems": [],
+      "warnings": []
     }
   }
 }
