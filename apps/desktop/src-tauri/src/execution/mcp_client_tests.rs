@@ -58,7 +58,7 @@ impl McpApprover for Approving {
     }
 }
 
-struct Declining(AtomicUsize);
+pub(super) struct Declining(pub(super) AtomicUsize);
 
 impl McpApprover for Declining {
     fn unsandboxed_start(&self, _def: &ServerDefinition, _reason: &str) -> bool {

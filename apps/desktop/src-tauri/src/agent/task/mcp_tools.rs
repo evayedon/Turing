@@ -24,28 +24,47 @@ impl Task<'_> {
             .flatten()
             .ok_or(ToolRefusal::InvalidArguments)?;
         let canonical = canonical_json(&Value::Object(arguments.clone()));
+        let interrupted = |task: &Self, view: &McpToolView| {
+            let _ = task.log_mcp(view, view.rule, &canonical, 0, McpCallView::Interrupted);
+            ToolRefusal::Interrupted
+        };
+        let mcp = self.ctx.mcp;
         // An Off tool is denied without starting its server; a change never loosens Off.
         if view.rule != ToolRule::Off {
-            if let Some(current) = self.ctx.mcp.changed(view.server_id).await {
-                self.apply_mcp_changes(view.server_id, &current)?;
+            // Starting the server honours cancellation and the task's time limit.
+            match ask::interruptible(mcp.changed(view.server_id), &|| self.check()).await {
+                Err(_) => return Err(interrupted(self, &view)),
+                Ok(Err(error)) => {
+                    let refused = refusal(error);
+                    if refused == ToolRefusal::Interrupted {
+                        return Err(interrupted(self, &view));
+                    }
+                    let failed = McpCallView::Failed {
+                        code: refused.reason_code(),
+                    };
+                    self.log_mcp(&view, view.rule, &canonical, 0, failed)?;
+                    return Err(refused);
+                }
+                Ok(Ok(Some(current))) => self.apply_mcp_changes(view.server_id, &current)?,
+                Ok(Ok(None)) => {}
             }
         }
         let view = self.mcp.lookup(&view.function).cloned().unwrap_or(view);
         if self.mcp_gone.contains(&view.function) {
             let code = ToolRefusal::McpUnavailable.reason_code();
-            self.log_mcp(
-                &view,
-                view.rule,
-                &canonical,
-                0,
-                McpCallView::Failed { code },
-            )?;
+            let failed = McpCallView::Failed { code };
+            self.log_mcp(&view, view.rule, &canonical, 0, failed)?;
             return Err(ToolRefusal::McpUnavailable);
         }
         // B1 from the live session, not the snapshot: an unsandboxed local server asks.
         let mut rule = view.rule;
-        if rule == ToolRule::Allow && self.ctx.mcp.local_unsandboxed(view.server_id).await {
-            rule = ToolRule::Ask;
+        if rule == ToolRule::Allow {
+            match ask::interruptible(mcp.local_unsandboxed(view.server_id), &|| self.check()).await
+            {
+                Err(_) => return Err(interrupted(self, &view)),
+                Ok(true) => rule = ToolRule::Ask,
+                Ok(false) => {}
+            }
         }
         let action = Action::McpCall {
             server: &view.server,
@@ -56,7 +75,7 @@ impl Task<'_> {
         };
         if let Err(refused) = self.authorize(phase, &action, || dialog_summary(&view, &arguments)) {
             let outcome = match refused {
-                ToolRefusal::Interrupted => return Err(refused),
+                ToolRefusal::Interrupted => McpCallView::Interrupted,
                 ToolRefusal::Policy(_) => McpCallView::Denied,
                 ToolRefusal::ApprovalDeclined => McpCallView::Declined,
                 _ => McpCallView::Failed {
@@ -73,7 +92,7 @@ impl Task<'_> {
             self.ctx.workspace_id,
         );
         let deadline = self.started + Duration::from_secs(self.limits.wall_clock_secs);
-        let interrupted = move || {
+        let stop = move || {
             host.cancelled()
                 || Instant::now() >= deadline
                 || workspace
@@ -81,32 +100,50 @@ impl Task<'_> {
                     .map_or(true, |registry| registry.language_root(owner, id).is_err())
         };
         let timeout = Duration::from_secs(self.limits.mcp_call_secs);
-        let mcp = self.ctx.mcp;
+        // The host re-checks the tool's identity right before sending: an approval (or Allow)
+        // never covers a version that appeared after the decision.
         let called = ask::interruptible(
-            mcp.call(view.server_id, &view.tool, arguments, timeout, &interrupted),
+            mcp.call(
+                view.server_id,
+                &view.tool,
+                &view.identity,
+                arguments,
+                timeout,
+                &stop,
+            ),
             &|| self.check(),
         )
         .await;
+        let sent = canonical.len();
         let outcome = match called {
             // Cancelled, out of time or the workspace closed: the loop ends the task.
-            Err(_) | Ok(Err(McpError::Cancelled)) => return Err(ToolRefusal::Interrupted),
+            Err(_) | Ok(Err(McpError::Cancelled)) => {
+                self.log_mcp(&view, rule, &canonical, sent, McpCallView::Interrupted)?;
+                return Err(ToolRefusal::Interrupted);
+            }
             Ok(Err(error)) => {
                 let refused = refusal(error);
                 let code = refused.reason_code();
                 let failed = McpCallView::Failed { code };
-                self.log_mcp(&view, rule, &canonical, canonical.len(), failed)?;
+                self.log_mcp(&view, rule, &canonical, sent_before(error, sent), failed)?;
                 return Err(refused);
             }
             Ok(Ok(outcome)) => outcome,
         };
+        // Bounded as raw text before JSON escaping, so a large result is cut, never refused.
+        let (text, truncated) = if outcome.truncated {
+            (outcome.text, true)
+        } else {
+            crate::mcp::client::bound(outcome.text)
+        };
         let ok = McpCallView::Ok {
             result_bytes: outcome.result_bytes,
-            truncated: outcome.truncated,
+            truncated,
             is_error: outcome.is_error,
-            summary: outcome.text.chars().take(SUMMARY_CHARS).collect(),
+            summary: text.chars().take(SUMMARY_CHARS).collect(),
         };
-        self.log_mcp(&view, rule, &canonical, canonical.len(), ok)?;
-        Ok(json!({"untrustedMcpResult": outcome.text, "isError": outcome.is_error}))
+        self.log_mcp(&view, rule, &canonical, sent, ok)?;
+        Ok(json!({"untrustedMcpResult": text, "isError": outcome.is_error}))
     }
 
     /// Applies a server's current tool list: a changed tool asks for the rest of the task, a
@@ -172,10 +209,21 @@ fn refusal(error: McpError) -> ToolRefusal {
     use McpError::*;
     match error {
         CallTimeout => ToolRefusal::McpTimeout,
+        ToolChanged => ToolRefusal::McpToolChanged,
         ServerFailed | StartFailed | InitTimeout | UnsandboxedDeclined | SecretMissing
         | CredentialStore | NotFound => ToolRefusal::McpUnavailable,
         Cancelled => ToolRefusal::Interrupted,
         _ => ToolRefusal::McpError,
+    }
+}
+
+/// What reached the server before `error`: nothing when it could not be started or the tool
+/// changed, otherwise the arguments.
+fn sent_before(error: McpError, sent: usize) -> usize {
+    use McpError::*;
+    match error {
+        CallTimeout | ServerFailed | ProtocolError | Cancelled => sent,
+        _ => 0,
     }
 }
 

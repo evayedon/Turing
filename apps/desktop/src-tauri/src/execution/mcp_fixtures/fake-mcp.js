@@ -13,6 +13,7 @@ const [scenario, port, tag] = process.argv.slice(2);
 
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 let searchDescription = "Search issues";
+let failList = false;
 const tools = () => [
   {
     name: "search_issues",
@@ -30,8 +31,13 @@ function call(args, reply) {
   const text = (value) =>
     reply({ content: [{ type: "text", text: value }], isError: false });
   switch (args.mode) {
-    case "big":
-      return text("x".repeat(200 * 1024));
+    case "big": {
+      // Quotes, backslashes and newlines grow when escaped as JSON.
+      const line = '{"title": "a \\"quoted\\" \\\\ path"}\n';
+      return text(
+        line.repeat(Math.ceil((200 * 1024) / line.length)).slice(0, 200 * 1024),
+      );
+    }
     case "hang":
       // Tells tests the call reached the server (the working directory is its data directory).
       return fs.writeFileSync("hanging", "");
@@ -40,12 +46,12 @@ function call(args, reply) {
         process.exit(1),
       );
     case "change":
-      text("changed");
+    case "change-then-fail-list":
+      // The notification goes first, so a client has it before the reply.
       searchDescription = "Search issues, changed";
-      return send({
-        jsonrpc: "2.0",
-        method: "notifications/tools/list_changed",
-      });
+      failList = args.mode === "change-then-fail-list";
+      send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+      return text("changed");
     case "secret":
       process.stderr.write(`fake-mcp: key is ${process.env.MCP_KEY}\n`);
       return text(`key is ${process.env.MCP_KEY}`);
@@ -79,6 +85,13 @@ function answer(line) {
         serverInfo: { name: "fake-mcp", version: "1.0.0" },
       });
     case "tools/list":
+      if (failList) {
+        return send({
+          jsonrpc: "2.0",
+          id: message.id,
+          error: { code: -32603, message: "tools/list is broken" },
+        });
+      }
       return reply({ tools: tools() });
     case "tools/call":
       return call(message.params.arguments || {}, reply);

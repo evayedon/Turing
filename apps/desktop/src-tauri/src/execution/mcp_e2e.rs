@@ -2,10 +2,10 @@
 //! `McpService` running `fake-mcp.js basic` (stdio) and `FakeHttpMcp`, and stubbed approvals.
 
 use super::mcp_client_tests::{
-    ended, wait_until, Approver, FakeHttpMcp, Harness, Liveness, Workspace,
+    ended, wait_until, Approver, Declining, FakeHttpMcp, Harness, Liveness, Workspace, DEADLINE,
 };
 use crate::agent::{
-    mcp::{McpHost, McpServerScope, McpServiceHost, McpToolView},
+    mcp::{McpHost, McpServerScope, McpServiceHost, McpToolView, UNVERIFIED},
     model::Endpoint,
     policy::AskReason,
     task::{
@@ -16,18 +16,20 @@ use crate::agent::{
 };
 use crate::ask::fake_server::Script;
 use crate::mcp::{
+    approval::McpApprover,
     secrets::{self, tests::Memory},
     store::{SecretKind, SecretName, ServerDefinition, Transport, WorkspaceAccess},
     tools::{self, ToolRule, ToolRuleEntry},
-    McpError, McpService, ServerState, INIT_TIMEOUT,
+    McpError, McpService, ServerState, CALL_TIMEOUT, INIT_TIMEOUT,
 };
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
     sync::{
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 use tauri::async_runtime::block_on;
 use uuid::Uuid;
@@ -35,7 +37,9 @@ use uuid::Uuid;
 /// The agent's developer: approves the task scope, the plan, and every MCP call whose
 /// arguments do not say "declined".
 #[derive(Default)]
-struct Panel {
+struct Panel<'a> {
+    /// Runs inside each approval dialog, before the answer.
+    on_action: Option<Box<dyn Fn() + Send + Sync + 'a>>,
     events: Mutex<Vec<Value>>,
     cancelled: AtomicBool,
     prompts: Mutex<Vec<String>>,
@@ -43,7 +47,7 @@ struct Panel {
     planned: Mutex<Vec<McpToolView>>,
 }
 
-impl Panel {
+impl Panel<'_> {
     fn events(&self) -> Vec<Value> {
         self.events.lock().unwrap().clone()
     }
@@ -57,7 +61,7 @@ impl Panel {
     }
 }
 
-impl Host for Panel {
+impl Host for Panel<'_> {
     fn emit(&self, event: AgentEvent) -> Result<(), AgentError> {
         let event = serde_json::to_value(event).unwrap();
         self.events.lock().unwrap().push(event);
@@ -80,7 +84,7 @@ impl Host for Panel {
     }
 }
 
-impl TaskApprover for Panel {
+impl TaskApprover for Panel<'_> {
     fn task_scope(&self, cloud: Option<&CloudScope>, mcp: &[McpServerScope]) -> bool {
         assert!(cloud.is_none());
         *self.scoped.lock().unwrap() = mcp.to_vec();
@@ -102,6 +106,9 @@ impl TaskApprover for Panel {
     fn action(&self, reason: AskReason, summary: &str) -> bool {
         assert_eq!(reason, AskReason::McpCall, "{summary}");
         self.prompts.lock().unwrap().push(summary.into());
+        if let Some(hook) = &self.on_action {
+            hook();
+        }
         !summary.contains("declined")
     }
     fn overwrite_after_agent(&self, path: &str) -> bool {
@@ -162,13 +169,26 @@ struct Run<'a> {
     harness: &'a Harness,
     workspace: &'a Workspace,
     service: &'a McpService,
+    approver: &'a dyn McpApprover,
+    init_timeout: Duration,
 }
 
-impl Run<'_> {
+impl<'a> Run<'a> {
+    fn new(harness: &'a Harness, workspace: &'a Workspace, service: &'a McpService) -> Self {
+        Self {
+            harness,
+            workspace,
+            service,
+            approver: &Approver,
+            init_timeout: INIT_TIMEOUT,
+        }
+    }
+
     fn host(&self) -> McpServiceHost<'_> {
         McpServiceHost::new(
             self.service,
-            self.harness.ctx(self.workspace, &Approver, INIT_TIMEOUT),
+            self.harness
+                .ctx(self.workspace, self.approver, self.init_timeout),
         )
     }
 
@@ -184,7 +204,7 @@ impl Run<'_> {
             .clone()
     }
 
-    fn run(&self, panel: &Panel, script: Vec<Value>) -> (Result<(), AgentError>, Vec<String>) {
+    fn run(&self, panel: &Panel<'_>, script: Vec<Value>) -> (Result<(), AgentError>, Vec<String>) {
         let script = Script::new(script);
         let app_data = tempfile::tempdir().unwrap();
         let task = Uuid::new_v4();
@@ -212,7 +232,7 @@ impl Run<'_> {
 }
 
 /// `(server, tool, status or failure code)` of each timeline entry.
-fn timeline(panel: &Panel) -> Vec<(String, String, String)> {
+fn timeline(panel: &Panel<'_>) -> Vec<(String, String, String)> {
     panel
         .mcp_calls()
         .iter()
@@ -231,7 +251,7 @@ fn timeline(panel: &Panel) -> Vec<(String, String, String)> {
         .collect()
 }
 
-fn refused(panel: &Panel) -> Vec<String> {
+fn refused(panel: &Panel<'_>) -> Vec<String> {
     panel
         .events()
         .iter()
@@ -240,7 +260,7 @@ fn refused(panel: &Panel) -> Vec<String> {
         .collect()
 }
 
-fn review_reason(panel: &Panel) -> Value {
+fn review_reason(panel: &Panel<'_>) -> Value {
     let events = panel.events();
     events
         .iter()
@@ -285,11 +305,7 @@ fn discovery_allow_ask_deny_change_bound_timeout_crash_cancel() {
         &remote,
         &[("echo", ToolRule::Allow), ("write", ToolRule::Off)],
     );
-    let run = Run {
-        harness: &harness,
-        workspace: &workspace,
-        service: &service,
-    };
+    let run = Run::new(&harness, &workspace, &service);
     let (search, create, echo, write) = (
         run.function("search_issues"),
         run.function("create_issue"),
@@ -379,10 +395,12 @@ fn discovery_allow_ask_deny_change_bound_timeout_crash_cancel() {
         ]
     );
     let calls = panel.mcp_calls();
-    for entry in &calls {
+    for (index, entry) in calls.iter().enumerate() {
         let sent = entry["sentBytes"].as_u64().unwrap() as usize;
+        // Nothing reaches a denied or declined call, or the crashed server's next one.
         match entry["outcome"]["status"].as_str().unwrap() {
             "denied" | "declined" => assert_eq!(sent, 0),
+            _ if index == calls.len() - 1 => assert_eq!(sent, 0),
             _ => assert_eq!(sent, entry["arguments"].as_str().unwrap().len()),
         }
     }
@@ -416,7 +434,7 @@ fn discovery_allow_ask_deny_change_bound_timeout_crash_cancel() {
                 "Tool: search_issues",
                 "Tool: create_issue",
                 "Tool: create_issue",
-                "Tool: search_issues",
+                // The crashed server's last call is unavailable before any dialog.
             ]
         );
     }
@@ -466,11 +484,7 @@ fn cancelling_during_an_mcp_call_stops_the_task() {
     let service = McpService::default();
     let def = harness.server(&["basic"]);
     allowed_search(&harness, &workspace, &service, &def);
-    let run = Run {
-        harness: &harness,
-        workspace: &workspace,
-        service: &service,
-    };
+    let run = Run::new(&harness, &workspace, &service);
     let search = run.function("search_issues");
     let panel = Panel::default();
     let data = harness.data(def.id);
@@ -489,7 +503,10 @@ fn cancelling_during_an_mcp_call_stops_the_task() {
     wait_until("notifications/cancelled", || {
         data.join("cancelled").exists()
     });
-    assert!(panel.mcp_calls().is_empty());
+    let calls = panel.mcp_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["outcome"], json!({"status":"interrupted"}));
+    assert_eq!(calls[0]["sentBytes"], r#"{"mode":"hang"}"#.len());
     service.stop_all();
 }
 
@@ -502,11 +519,7 @@ fn closing_the_workspace_mid_call_stops_the_server_and_ends_the_call() {
     let def = harness.server(&["basic", &liveness.port(), "server"]);
     allowed_search(&harness, &workspace, &service, &def);
     let (_, stream) = liveness.accept_live();
-    let run = Run {
-        harness: &harness,
-        workspace: &workspace,
-        service: &service,
-    };
+    let run = Run::new(&harness, &workspace, &service);
     let search = run.function("search_issues");
     let panel = Panel::default();
     let data = harness.data(def.id);
@@ -550,11 +563,7 @@ fn secret_values_are_redacted_from_results_errors_and_stderr() {
     def.secrets.push(name.clone());
     secrets::set(memory.as_ref(), def.id, &name, secret).unwrap();
     allowed_search(&harness, &workspace, &service, &def);
-    let run = Run {
-        harness: &harness,
-        workspace: &workspace,
-        service: &service,
-    };
+    let run = Run::new(&harness, &workspace, &service);
     let search = run.function("search_issues");
     let panel = Panel::default();
     let (result, requests) = run.run(
@@ -587,5 +596,263 @@ fn secret_values_are_redacted_from_results_errors_and_stderr() {
     });
     let tail = connection.stderr_tail();
     assert!(tail.iter().all(|line| !line.contains(secret)), "{tail:?}");
+    service.stop_all();
+}
+
+fn arguments(value: Value) -> serde_json::Map<String, Value> {
+    value.as_object().unwrap().clone()
+}
+
+fn never() -> bool {
+    false
+}
+
+#[test]
+fn a_change_just_before_an_allowed_call_refuses_it() {
+    let harness = Harness::new();
+    let workspace = Workspace::open("main");
+    let service = McpService::default();
+    let def = harness.server(&["basic"]);
+    allowed_search(&harness, &workspace, &service, &def);
+    let run = Run::new(&harness, &workspace, &service);
+    let host = run.host();
+    let toolset = host.toolset();
+    let old = &toolset
+        .lookup(&run.function("search_issues"))
+        .unwrap()
+        .identity;
+    let call = |identity: &str, mode: &str| {
+        block_on(host.call(
+            def.id,
+            "search_issues",
+            identity,
+            arguments(json!({ "mode": mode })),
+            CALL_TIMEOUT,
+            &never,
+        ))
+    };
+    // The server changes the tool right after this call; nothing re-checked in between.
+    call(old, "change").unwrap();
+    assert_eq!(call(old, "plain").err(), Some(McpError::ToolChanged));
+    // The task's next check reports the new version, which then runs.
+    let current = block_on(host.changed(def.id)).unwrap().unwrap();
+    let new = &current
+        .iter()
+        .find(|(tool, _)| tool == "search_issues")
+        .unwrap()
+        .1;
+    assert_ne!(new, old);
+    assert!(call(new, "plain").is_ok());
+    service.stop_all();
+}
+
+#[test]
+fn a_tool_list_that_fails_after_a_change_leaves_every_tool_unverified() {
+    let harness = Harness::new();
+    let workspace = Workspace::open("main");
+    let service = McpService::default();
+    let def = harness.server(&["basic"]);
+    allowed_search(&harness, &workspace, &service, &def);
+    let run = Run::new(&harness, &workspace, &service);
+    let host = run.host();
+    let toolset = host.toolset();
+    let identity = |tool: &str| {
+        toolset
+            .lookup(&run.function(tool))
+            .unwrap()
+            .identity
+            .clone()
+    };
+    let call = |tool: &str, identity: &str| {
+        block_on(host.call(
+            def.id,
+            tool,
+            identity,
+            arguments(json!({ "mode": "change-then-fail-list" })),
+            CALL_TIMEOUT,
+            &never,
+        ))
+    };
+    call("search_issues", &identity("search_issues")).unwrap();
+    // The stale cache would still say create_issue is unchanged; it is not trusted.
+    let mut current = block_on(host.changed(def.id)).unwrap().unwrap();
+    current.sort();
+    assert_eq!(
+        current,
+        [
+            ("create_issue".to_owned(), UNVERIFIED.to_owned()),
+            ("search_issues".to_owned(), UNVERIFIED.to_owned()),
+        ]
+    );
+    assert_eq!(block_on(host.changed(def.id)), Ok(None));
+    assert_eq!(
+        call("create_issue", &identity("create_issue")).err(),
+        Some(McpError::ToolChanged)
+    );
+    // The task asks before every such call; the host then sends it.
+    assert!(call("create_issue", UNVERIFIED).is_ok());
+    service.stop_all();
+}
+
+#[test]
+fn a_change_while_the_dialog_is_open_refuses_the_approved_call() {
+    let harness = Harness::new();
+    let workspace = Workspace::open("main");
+    let service = McpService::default();
+    let def = harness.server(&["basic"]);
+    harness.store.save_definition(&def).unwrap();
+    let ctx = harness.ctx(&workspace, &Approver, INIT_TIMEOUT);
+    block_on(service.discover(&ctx, &def)).unwrap();
+    enable(
+        &harness,
+        &workspace,
+        &def,
+        &[("search_issues", ToolRule::Ask)],
+    );
+    let run = Run::new(&harness, &workspace, &service);
+    let search = run.function("search_issues");
+    let first = AtomicBool::new(true);
+    let panel = Panel {
+        // While the first dialog is open, the server changes the tool.
+        on_action: Some(Box::new(|| {
+            if first.swap(false, SeqCst) {
+                std::thread::scope(|threads| {
+                    threads
+                        .spawn(|| {
+                            let ctx = harness.ctx(&workspace, &Approver, INIT_TIMEOUT);
+                            let connection = block_on(service.connection(&ctx, &def)).unwrap();
+                            block_on(connection.call_tool(
+                                "search_issues",
+                                arguments(json!({ "mode": "change" })),
+                                CALL_TIMEOUT,
+                                &never,
+                            ))
+                            .unwrap();
+                        })
+                        .join()
+                        .unwrap();
+                });
+            }
+        })),
+        ..Panel::default()
+    };
+    let (result, _) = run.run(
+        &panel,
+        vec![
+            plan(),
+            call(&search, json!({"query":"a"})),
+            call(&search, json!({"query":"b"})),
+            finish(),
+        ],
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(refused(&panel), ["TOOL_CHANGED"]);
+    let calls = panel.mcp_calls();
+    assert_eq!(
+        calls[0]["outcome"],
+        json!({"status":"failed","code":"TOOL_CHANGED"})
+    );
+    assert_eq!(calls[0]["sentBytes"], 0);
+    assert_eq!(calls[1]["outcome"]["status"], "ok");
+    // The new version was reported and approved on its own.
+    assert_eq!(panel.prompts.lock().unwrap().len(), 2);
+    let changed = panel
+        .events()
+        .into_iter()
+        .filter(|e| e["kind"] == "mcpToolChanged")
+        .count();
+    assert_eq!(changed, 1);
+    service.stop_all();
+}
+
+#[test]
+fn a_declined_server_start_is_not_asked_again_in_the_task() {
+    let harness = Harness::new();
+    let workspace = Workspace::open("main");
+    let def = harness.server(&["basic"]);
+    harness.store.save_definition(&def).unwrap();
+    let discovering = McpService::default();
+    let ctx = harness.ctx(&workspace, &Approver, INIT_TIMEOUT);
+    block_on(discovering.discover(&ctx, &def)).unwrap();
+    discovering.stop_all();
+    enable(
+        &harness,
+        &workspace,
+        &def,
+        &[
+            ("search_issues", ToolRule::Ask),
+            ("create_issue", ToolRule::Ask),
+        ],
+    );
+    // This task's start finds no sandbox and asks; the developer declines.
+    let service = McpService::forcing_unsandboxed();
+    let declining = Declining(AtomicUsize::new(0));
+    let run = Run {
+        approver: &declining,
+        ..Run::new(&harness, &workspace, &service)
+    };
+    let (search, create) = (run.function("search_issues"), run.function("create_issue"));
+    let panel = Panel::default();
+    let (result, _) = run.run(
+        &panel,
+        vec![
+            plan(),
+            call(&search, json!({})),
+            call(&create, json!({})),
+            call(&search, json!({})),
+            finish(),
+        ],
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(declining.0.load(SeqCst), 1);
+    assert!(panel.prompts.lock().unwrap().is_empty());
+    assert_eq!(refused(&panel), ["MCP_UNAVAILABLE"; 3]);
+    service.stop_all();
+}
+
+#[test]
+fn cancelling_while_a_server_starts_stops_the_task() {
+    let harness = Harness::new();
+    let workspace = Workspace::open("main");
+    let mut def = harness.server(&["basic"]);
+    harness.store.save_definition(&def).unwrap();
+    let discovering = McpService::default();
+    let ctx = harness.ctx(&workspace, &Approver, INIT_TIMEOUT);
+    block_on(discovering.discover(&ctx, &def)).unwrap();
+    discovering.stop_all();
+    enable(
+        &harness,
+        &workspace,
+        &def,
+        &[("search_issues", ToolRule::Allow)],
+    );
+    // Same server, now never answering `initialize`.
+    if let Transport::Stdio { args, .. } = &mut def.transport {
+        args[1] = "never-init".into();
+    }
+    harness.store.save_definition(&def).unwrap();
+    let service = McpService::default();
+    let run = Run {
+        init_timeout: DEADLINE * 2,
+        ..Run::new(&harness, &workspace, &service)
+    };
+    let search = run.function("search_issues");
+    let panel = Panel::default();
+    let started = Instant::now();
+    let (result, _) = std::thread::scope(|threads| {
+        threads.spawn(|| {
+            wait_until("the server start", || {
+                service.state(&workspace.id, def.id) == ServerState::Starting
+            });
+            panel.cancelled.store(true, SeqCst);
+        });
+        run.run(&panel, vec![plan(), call(&search, json!({}))])
+    });
+    assert!(started.elapsed() < DEADLINE, "the start ignored the cancel");
+    assert_eq!(result, Ok(()));
+    assert_eq!(review_reason(&panel), json!({"kind":"cancelled"}));
+    let calls = panel.mcp_calls();
+    assert_eq!(calls[0]["outcome"], json!({"status":"interrupted"}));
+    assert_eq!(calls[0]["sentBytes"], 0);
     service.stop_all();
 }

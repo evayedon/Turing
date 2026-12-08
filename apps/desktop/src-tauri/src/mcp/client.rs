@@ -327,7 +327,7 @@ fn result_text(result: &CallToolResult) -> String {
     parts.join("\n")
 }
 
-fn bound(text: String) -> (String, bool) {
+pub(crate) fn bound(text: String) -> (String, bool) {
     if text.len() <= MAX_RESULT_BYTES {
         return (text, false);
     }

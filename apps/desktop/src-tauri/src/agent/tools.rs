@@ -233,6 +233,8 @@ pub(crate) enum ToolRefusal {
     McpUnavailable,
     McpTimeout,
     McpError,
+    /// The tool's version changed after the decision; nothing was sent.
+    McpToolChanged,
 }
 
 impl ToolRefusal {
@@ -263,6 +265,7 @@ impl ToolRefusal {
             Self::McpUnavailable => "MCP_UNAVAILABLE",
             Self::McpTimeout => "MCP_TIMEOUT",
             Self::McpError => "MCP_ERROR",
+            Self::McpToolChanged => "TOOL_CHANGED",
         }
     }
 }

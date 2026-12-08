@@ -258,7 +258,9 @@ impl McpService {
 
     /// Lists the server's tools, caches them with the sandbox state, and resets new or
     /// changed tools in this workspace to Ask.
-    async fn recheck(
+    /// Re-lists the tools of `connection` (this caller's own session, never restarted here),
+    /// caching them and resetting changed ones to Ask.
+    pub(crate) async fn recheck(
         &self,
         ctx: &StartContext<'_>,
         def: &ServerDefinition,

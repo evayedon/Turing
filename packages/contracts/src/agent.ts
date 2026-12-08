@@ -61,7 +61,9 @@ export type AgentMcpCallOutcome =
     }
   | { status: "denied" }
   | { status: "declined" }
-  | { status: "failed"; code: AgentRefusalCode };
+  | { status: "failed"; code: AgentRefusalCode }
+  /** Cancelled, out of time or the workspace closed around the call. */
+  | { status: "interrupted" };
 
 interface AgentChangePath {
   relativePath: string;
@@ -247,4 +249,5 @@ export type AgentRefusalCode =
   | "MCP_TOOL_OFF"
   | "MCP_UNAVAILABLE"
   | "MCP_TIMEOUT"
-  | "MCP_ERROR";
+  | "MCP_ERROR"
+  | "TOOL_CHANGED";

@@ -11,7 +11,7 @@ use crate::mcp::{
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex},
@@ -139,23 +139,33 @@ pub(crate) fn function_name(index: usize, tool: &str) -> String {
     name
 }
 
+/// The identity a tool gets once its server's tool list could not be re-read after a change:
+/// the task treats the tool as changed (Ask at most) and calls it without an identity check.
+pub(crate) const UNVERIFIED: &str = "";
+
 pub(crate) type McpFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+type ChangedTools = Result<Option<Vec<(String, String)>>, McpError>;
 
 pub(crate) trait McpHost: Send + Sync {
     /// The tools of servers enabled in this workspace with their effective rules, read from
     /// the cache once at task start: tools enabled later are unavailable to the task.
     fn toolset(&self) -> McpToolset;
+    /// Calls `tool` if its current version is still `identity` (checked right before sending;
+    /// otherwise `ToolChanged`).
+    #[allow(clippy::too_many_arguments)]
     fn call<'a>(
         &'a self,
         server: Uuid,
         tool: &'a str,
+        identity: &'a str,
         arguments: Map<String, Value>,
         timeout: Duration,
         interrupted: &'a (dyn Fn() -> bool + Sync),
     ) -> McpFuture<'a, Result<CallOutcome, McpError>>;
     /// The server's current `(tool, identity)` list when a tool of the snapshot changed or
-    /// went away since the task started (or since the last report); each change once.
-    fn changed<'a>(&'a self, server: Uuid) -> McpFuture<'a, Option<Vec<(String, String)>>>;
+    /// went away since the task started (or since the last report); each change once. An
+    /// error means the server cannot be reached in this task.
+    fn changed<'a>(&'a self, server: Uuid) -> McpFuture<'a, ChangedTools>;
     /// B1, decided at call time from the live session: a local server not running sandboxed.
     fn local_unsandboxed<'a>(&'a self, server: Uuid) -> McpFuture<'a, bool>;
 }
@@ -171,28 +181,35 @@ impl McpHost for NoMcp {
         &'a self,
         _: Uuid,
         _: &'a str,
+        _: &'a str,
         _: Map<String, Value>,
         _: Duration,
         _: &'a (dyn Fn() -> bool + Sync),
     ) -> McpFuture<'a, Result<CallOutcome, McpError>> {
         Box::pin(std::future::ready(Err(McpError::NotFound)))
     }
-    fn changed<'a>(&'a self, _: Uuid) -> McpFuture<'a, Option<Vec<(String, String)>>> {
-        Box::pin(std::future::ready(None))
+    fn changed<'a>(&'a self, _: Uuid) -> McpFuture<'a, ChangedTools> {
+        Box::pin(std::future::ready(Err(McpError::NotFound)))
     }
     fn local_unsandboxed<'a>(&'a self, _: Uuid) -> McpFuture<'a, bool> {
         Box::pin(std::future::ready(true))
     }
 }
 
-/// The window's `McpService` for one task. A server's first connection is kept for the whole
-/// task: a server that fails is not restarted until the next task.
+/// The window's `McpService` for one task. A server is started at most once per task: its
+/// first connection is kept, and a failed or declined start is remembered, so a server that
+/// fails (or that the developer refused to start) stays unavailable until the next task.
 pub(crate) struct McpServiceHost<'a> {
     service: &'a McpService,
     ctx: StartContext<'a>,
     /// `(server, tool) -> identity` as of the snapshot or the last reported change.
     snapshot: Mutex<HashMap<(Uuid, String), String>>,
     connections: Mutex<HashMap<Uuid, Arc<Connection>>>,
+    failed: Mutex<HashMap<Uuid, McpError>>,
+    /// Servers whose tool list changed and could not be re-read: every tool is unverified.
+    unverified: Mutex<HashSet<Uuid>>,
+    /// Orders a re-read of the tool list with the identity check that precedes a call.
+    discovery: tokio::sync::Mutex<()>,
 }
 
 impl<'a> McpServiceHost<'a> {
@@ -202,6 +219,9 @@ impl<'a> McpServiceHost<'a> {
             ctx,
             snapshot: Mutex::default(),
             connections: Mutex::default(),
+            failed: Mutex::default(),
+            unverified: Mutex::default(),
+            discovery: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -215,6 +235,9 @@ impl<'a> McpServiceHost<'a> {
     }
 
     async fn session(&self, server: Uuid) -> Result<Arc<Connection>, McpError> {
+        if let Some(error) = lock(&self.failed).get(&server) {
+            return Err(*error);
+        }
         if let Some(connection) = lock(&self.connections).get(&server) {
             return if connection.alive() {
                 Ok(Arc::clone(connection))
@@ -222,10 +245,39 @@ impl<'a> McpServiceHost<'a> {
                 Err(McpError::ServerFailed)
             };
         }
-        let def = self.definition(server)?;
-        let connection = self.service.connection(&self.ctx, &def).await?;
-        lock(&self.connections).insert(server, Arc::clone(&connection));
-        Ok(connection)
+        let started = match self.definition(server) {
+            Ok(def) => self.service.connection(&self.ctx, &def).await,
+            Err(error) => Err(error),
+        };
+        match started {
+            Ok(connection) => {
+                lock(&self.connections).insert(server, Arc::clone(&connection));
+                Ok(connection)
+            }
+            Err(error) => {
+                lock(&self.failed).insert(server, error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Re-reads the tool list if the server said it changed. Call with `discovery` held.
+    async fn refresh(&self, server: Uuid, connection: &Connection) {
+        if !connection.take_list_changed() {
+            return;
+        }
+        let reread = match self.definition(server) {
+            Ok(def) => self
+                .service
+                .recheck(&self.ctx, &def, connection)
+                .await
+                .is_ok(),
+            Err(_) => false,
+        };
+        if !reread {
+            // The cache is stale now: never trust it again for this server in this task.
+            lock(&self.unverified).insert(server);
+        }
     }
 
     fn workspace_key(&self) -> Option<String> {
@@ -269,33 +321,57 @@ impl McpHost for McpServiceHost<'_> {
         &'a self,
         server: Uuid,
         tool: &'a str,
+        identity: &'a str,
         arguments: Map<String, Value>,
         timeout: Duration,
         interrupted: &'a (dyn Fn() -> bool + Sync),
     ) -> McpFuture<'a, Result<CallOutcome, McpError>> {
         Box::pin(async move {
             let connection = self.session(server).await?;
+            {
+                let _ordered = self.discovery.lock().await;
+                self.refresh(server, &connection).await;
+                // A tool already treated as unverified runs only under an Ask approval.
+                if identity != UNVERIFIED {
+                    let current = tools::cached(self.ctx.store, server)
+                        .tools
+                        .into_iter()
+                        .find(|cached| cached.name == tool)
+                        .map(|cached| cached.identity);
+                    if lock(&self.unverified).contains(&server)
+                        || current.as_deref() != Some(identity)
+                    {
+                        return Err(McpError::ToolChanged);
+                    }
+                }
+            }
             connection
                 .call_tool(tool, arguments, timeout, interrupted)
                 .await
         })
     }
 
-    fn changed<'a>(&'a self, server: Uuid) -> McpFuture<'a, Option<Vec<(String, String)>>> {
+    fn changed<'a>(&'a self, server: Uuid) -> McpFuture<'a, ChangedTools> {
         Box::pin(async move {
             // A fresh start rechecks the cached tools (and resets changed ones to Ask).
-            let connection = self.session(server).await.ok()?;
-            if connection.take_list_changed() {
-                let def = self.definition(server).ok()?;
-                // Persists the reset to Ask; on failure the cache read below still decides.
-                let _ = self.service.discover(&self.ctx, &def).await;
-            }
-            let current: Vec<(String, String)> = tools::cached(self.ctx.store, server)
-                .tools
-                .into_iter()
-                .map(|tool| (tool.name, tool.identity))
-                .collect();
+            let connection = self.session(server).await?;
+            let _ordered = self.discovery.lock().await;
+            self.refresh(server, &connection).await;
+            let unverified = lock(&self.unverified).contains(&server);
             let mut snapshot = lock(&self.snapshot);
+            let current: Vec<(String, String)> = if unverified {
+                snapshot
+                    .keys()
+                    .filter(|(id, _)| *id == server)
+                    .map(|(_, name)| (name.clone(), UNVERIFIED.to_owned()))
+                    .collect()
+            } else {
+                tools::cached(self.ctx.store, server)
+                    .tools
+                    .into_iter()
+                    .map(|tool| (tool.name, tool.identity))
+                    .collect()
+            };
             let mut differs = false;
             snapshot.retain(|(id, name), identity| {
                 if *id != server {
@@ -314,7 +390,7 @@ impl McpHost for McpServiceHost<'_> {
                     }
                 }
             });
-            differs.then_some(current)
+            Ok(differs.then_some(current))
         })
     }
 

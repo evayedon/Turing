@@ -414,6 +414,7 @@ const agentRefusals = every<AgentRefusalCode>()([
   "MCP_UNAVAILABLE",
   "MCP_TIMEOUT",
   "MCP_ERROR",
+  "TOOL_CHANGED",
 ]);
 const agentEventShapes = {
   verifying: shape<Extract<AgentEvent, { kind: "verifying" }>>()({

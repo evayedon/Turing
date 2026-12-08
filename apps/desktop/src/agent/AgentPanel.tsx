@@ -459,8 +459,8 @@ function Timeline({
       case "mcpToolChanged":
         rows.push(
           <li key={i}>
-            {event.server} changed {event.tool} during this task. It now asks
-            before each call, or is unavailable if removed.
+            {event.server} changed {event.tool} during this task. It no longer
+            runs without your approval for the rest of the task.
           </li>,
         );
         break;
@@ -498,6 +498,8 @@ function mcpOutcome(
       return "declined";
     case "failed":
       return outcome.code.toLowerCase().replaceAll("_", " ");
+    case "interrupted":
+      return "interrupted";
   }
 }
 

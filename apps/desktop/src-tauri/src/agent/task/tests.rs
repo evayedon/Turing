@@ -1389,8 +1389,9 @@ mod mcp {
     };
     use serde_json::Map;
 
-    type Call = (Uuid, String, Map<String, Value>, Duration);
-    type Change = Option<Vec<(String, String)>>;
+    /// `(server, tool, identity, arguments, timeout)`.
+    type Call = (Uuid, String, String, Map<String, Value>, Duration);
+    type Change = Result<Option<Vec<(String, String)>>, McpError>;
 
     /// A scripted MCP host with a local server `Issues` and a remote server `Docs`.
     struct StubMcp {
@@ -1399,6 +1400,8 @@ mod mcp {
         changes: Mutex<VecDeque<Change>>,
         calls: Mutex<Vec<Call>>,
         unsandboxed: bool,
+        /// Set during a call, which then ends as `Cancelled` (as a real cancel does).
+        cancel_during_call: Option<Arc<AtomicBool>>,
     }
 
     fn identity(tool: &str) -> String {
@@ -1445,6 +1448,7 @@ mod mcp {
                 changes: Mutex::default(),
                 calls: Mutex::default(),
                 unsandboxed: false,
+                cancel_during_call: None,
             }
         }
 
@@ -1481,20 +1485,28 @@ mod mcp {
             &'a self,
             server: Uuid,
             tool: &'a str,
+            identity: &'a str,
             arguments: Map<String, Value>,
             timeout: Duration,
             _: &'a (dyn Fn() -> bool + Sync),
         ) -> McpFuture<'a, Result<CallOutcome, McpError>> {
             let echo = Value::Object(arguments.clone()).to_string();
-            self.calls
-                .lock()
-                .unwrap()
-                .push((server, tool.into(), arguments, timeout));
+            self.calls.lock().unwrap().push((
+                server,
+                tool.into(),
+                identity.into(),
+                arguments,
+                timeout,
+            ));
+            if let Some(cancel) = &self.cancel_during_call {
+                cancel.store(true, Relaxed);
+                return Box::pin(std::future::ready(Err(McpError::Cancelled)));
+            }
             let outcome = self.outcomes.lock().unwrap().pop_front();
             Box::pin(std::future::ready(outcome.unwrap_or_else(|| text(echo))))
         }
-        fn changed<'a>(&'a self, _: Uuid) -> McpFuture<'a, Option<Vec<(String, String)>>> {
-            let change = self.changes.lock().unwrap().pop_front().flatten();
+        fn changed<'a>(&'a self, _: Uuid) -> McpFuture<'a, Change> {
+            let change = self.changes.lock().unwrap().pop_front().unwrap_or(Ok(None));
             Box::pin(std::future::ready(change))
         }
         fn local_unsandboxed<'a>(&'a self, server: Uuid) -> McpFuture<'a, bool> {
@@ -1597,7 +1609,9 @@ mod mcp {
         let calls = mcp.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].1, "search");
-        assert_eq!(Value::Object(calls[0].2.clone()), json!({"q":"x","n":1}));
+        // The call carries the tool version the approval covered.
+        assert_eq!(calls[0].2, identity("search"));
+        assert_eq!(Value::Object(calls[0].3.clone()), json!({"q":"x","n":1}));
 
         // Long arguments are bounded in the dialog, which says the approval covers all of them.
         let stub = declined();
@@ -1758,7 +1772,7 @@ mod mcp {
         assert_eq!(mcp_calls(&events)[1]["outcome"]["status"], "ok");
         assert_eq!(requests.len(), 3);
         assert_eq!(
-            mcp.calls().iter().map(|call| call.3).collect::<Vec<_>>(),
+            mcp.calls().iter().map(|call| call.4).collect::<Vec<_>>(),
             [Duration::from_secs(60); 2]
         );
         assert_review(
@@ -1777,11 +1791,11 @@ mod mcp {
             ("Issues", "other", ToolRule::Allow),
         ])
         .changes(vec![
-            None,
-            Some(vec![
+            Ok(None),
+            Ok(Some(vec![
                 ("search".into(), "v2".into()),
                 ("other".into(), identity("other")),
-            ]),
+            ])),
         ]);
         let script = planning(vec![
             one("m0_search", json!({})),
@@ -1804,7 +1818,16 @@ mod mcp {
             .map(|e| e["rule"].clone())
             .collect();
         assert_eq!(rules, ["allow", "ask", "ask", "allow"]);
-        assert_eq!(mcp.calls().len(), 4);
+        let identities: Vec<_> = mcp.calls().into_iter().map(|call| call.2).collect();
+        assert_eq!(
+            identities,
+            [
+                identity("search"),
+                "v2".into(),
+                "v2".into(),
+                identity("other")
+            ]
+        );
     }
 
     #[test]
@@ -1815,7 +1838,7 @@ mod mcp {
             ..declined()
         };
         let mcp = StubMcp::new(&[("Issues", "search", ToolRule::Allow)])
-            .changes(vec![Some(vec![("search".into(), "v2".into())])]);
+            .changes(vec![Ok(Some(vec![("search".into(), "v2".into())]))]);
         let _ = fixture.run_mcp(planning(vec![one("m0_search", json!({}))]), &stub, &mcp);
         assert_eq!(stub.prompts(), [AskReason::McpCall]);
         assert!(mcp.calls().is_empty());
@@ -1829,8 +1852,8 @@ mod mcp {
         let fixture = Fixture::new(&[]);
         let stub = declined();
         // Named like a built-in tool: it must never be routed to it.
-        let mcp =
-            StubMcp::new(&[("Issues", "read_file", ToolRule::Allow)]).changes(vec![Some(vec![])]);
+        let mcp = StubMcp::new(&[("Issues", "read_file", ToolRule::Allow)])
+            .changes(vec![Ok(Some(vec![]))]);
         let (_, requests) = fixture.run_mcp(
             planning(vec![
                 one("m0_read_file", json!({"path":"a"})),
@@ -1927,5 +1950,107 @@ mod mcp {
             .collect();
         assert_eq!(failed, cases.map(|(_, code)| code));
         assert_eq!(mcp.calls().len(), cases.len());
+    }
+
+    #[test]
+    fn an_unreachable_server_is_unavailable_without_a_dialog() {
+        let fixture = Fixture::new(&[]);
+        let stub = declined();
+        let mcp = StubMcp::new(&[("Issues", "search", ToolRule::Ask)]).changes(vec![
+            Err(McpError::UnsandboxedDeclined),
+            Err(McpError::UnsandboxedDeclined),
+        ]);
+        let _ = fixture.run_mcp(
+            planning(vec![
+                one("m0_search", json!({})),
+                one("m0_search", json!({})),
+            ]),
+            &stub,
+            &mcp,
+        );
+        assert!(stub.prompts().is_empty());
+        assert!(mcp.calls().is_empty());
+        let events = stub.events();
+        assert_eq!(refused(&events), ["MCP_UNAVAILABLE"; 2]);
+        for entry in mcp_calls(&events) {
+            assert_eq!(entry["sentBytes"], 0);
+            assert_eq!(entry["outcome"]["code"], "MCP_UNAVAILABLE");
+        }
+    }
+
+    #[test]
+    fn a_tool_that_changed_before_sending_is_refused_and_logged() {
+        let fixture = Fixture::new(&[]);
+        let stub = declined();
+        let mcp = StubMcp::new(&[("Issues", "search", ToolRule::Allow)])
+            .outcomes(vec![Err(McpError::ToolChanged)]);
+        let (_, requests) = fixture.run_mcp(
+            planning(vec![one("m0_search", json!({"q":"x"}))]),
+            &stub,
+            &mcp,
+        );
+        let events = stub.events();
+        assert_eq!(refused(&events), ["TOOL_CHANGED"]);
+        let entry = &mcp_calls(&events)[0];
+        assert_eq!(
+            entry["outcome"],
+            json!({"status":"failed","code":"TOOL_CHANGED"})
+        );
+        assert_eq!(entry["sentBytes"], 0);
+        assert_eq!(
+            tool_messages(&requests),
+            [json!({"refused":"TOOL_CHANGED"})]
+        );
+    }
+
+    #[test]
+    fn an_interrupted_call_is_logged_with_what_was_sent() {
+        let fixture = Fixture::new(&[]);
+        let stub = Stub::default();
+        let mut mcp = StubMcp::new(&[("Issues", "search", ToolRule::Allow)]);
+        mcp.cancel_during_call = Some(Arc::clone(&stub.cancelled));
+        let (result, _) = fixture.run_mcp(
+            vec![plan(None), one("m0_search", json!({"q":"x"}))],
+            &stub,
+            &mcp,
+        );
+        assert_eq!(result, Ok(()));
+        let events = stub.events();
+        let entry = &mcp_calls(&events)[0];
+        assert_eq!(entry["outcome"], json!({"status":"interrupted"}));
+        assert_eq!(entry["sentBytes"], r#"{"q":"x"}"#.len());
+        assert_eq!(review(&events)["reason"], json!({"kind":"cancelled"}));
+    }
+
+    #[test]
+    fn large_json_and_multiline_results_are_cut_as_text_never_refused() {
+        let fixture = Fixture::new(&[]);
+        let stub = declined();
+        // Escaping roughly doubles this: quotes, backslashes and newlines.
+        let line = "{\"a\": \"\\\"q\\\"\"}\n";
+        let exact = line.repeat(MAX_RESULT_BYTES / line.len());
+        let long = format!("{}é", line.repeat(MAX_RESULT_BYTES / line.len() + 10));
+        let mcp = StubMcp::new(&[("Docs", "echo", ToolRule::Allow)])
+            .outcomes(vec![text(exact.clone()), text(long.clone())]);
+        let (_, requests) = fixture.run_mcp(
+            planning(vec![one("m0_echo", json!({})), one("m0_echo", json!({}))]),
+            &stub,
+            &mcp,
+        );
+        let messages = tool_messages(&requests);
+        assert_eq!(messages[0]["untrustedMcpResult"], exact.as_str());
+        let kept = long.floor_char_boundary(MAX_RESULT_BYTES);
+        let expected = format!(
+            "{}\n[Turing truncated this result: {} bytes omitted]",
+            &long[..kept],
+            long.len() - kept
+        );
+        assert_eq!(messages[1]["untrustedMcpResult"], expected.as_str());
+        assert!(!requests
+            .iter()
+            .any(|request| request.contains("RESULT_TOO_LARGE")));
+        let events = stub.events();
+        assert_eq!(mcp_calls(&events)[0]["outcome"]["truncated"], false);
+        assert_eq!(mcp_calls(&events)[1]["outcome"]["truncated"], true);
     }
 }

@@ -719,6 +719,7 @@
       { "kind": "refused", "tool": "write_file", "reason": "MCP_UNAVAILABLE" },
       { "kind": "refused", "tool": "write_file", "reason": "MCP_TIMEOUT" },
       { "kind": "refused", "tool": "write_file", "reason": "MCP_ERROR" },
+      { "kind": "refused", "tool": "write_file", "reason": "TOOL_CHANGED" },
       {
         "kind": "mcpCall",
         "server": "Issues",
@@ -760,6 +761,15 @@
         "arguments": "{\"query\":\"bug\"}",
         "sentBytes": 15,
         "outcome": { "status": "failed", "code": "MCP_TIMEOUT" }
+      },
+      {
+        "kind": "mcpCall",
+        "server": "Issues",
+        "tool": "search_issues",
+        "rule": "ask",
+        "arguments": "{\"query\":\"bug\"}",
+        "sentBytes": 15,
+        "outcome": { "status": "interrupted" }
       },
       { "kind": "mcpToolChanged", "server": "Issues", "tool": "search_issues" },
       {

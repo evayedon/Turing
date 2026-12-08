@@ -425,8 +425,10 @@ impl Task<'_> {
                 }
                 self.tool_calls += 1;
                 let mcp = self.mcp.lookup(&call.name).cloned();
+                // An MCP result was already cut to `MAX_RESULT_BYTES` of raw text with a marker;
+                // its escaped JSON may be larger and is never refused for size.
                 let cap = if mcp.is_some() {
-                    crate::mcp::MAX_RESULT_BYTES + 1024
+                    usize::MAX
                 } else {
                     RESULT_BYTES
                 };

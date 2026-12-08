@@ -152,6 +152,8 @@ pub(crate) enum McpCallView {
     Failed {
         code: &'static str,
     },
+    /// The task was cancelled, ran out of time or lost its workspace around this call.
+    Interrupted,
 }
 
 #[derive(Serialize, Clone)]
@@ -429,6 +431,7 @@ mod contract_tests {
                 ToolRefusal::McpUnavailable,
                 ToolRefusal::McpTimeout,
                 ToolRefusal::McpError,
+                ToolRefusal::McpToolChanged,
             ]
             .map(|refusal| AgentEvent::Refused {
                 tool: "write_file".into(),
@@ -448,6 +451,7 @@ mod contract_tests {
                 McpCallView::Failed {
                     code: "MCP_TIMEOUT",
                 },
+                McpCallView::Interrupted,
             ]
             .map(|outcome| AgentEvent::McpCall {
                 server: "Issues".into(),

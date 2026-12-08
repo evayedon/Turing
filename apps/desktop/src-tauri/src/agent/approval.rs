@@ -101,10 +101,10 @@ impl McpApprover for NativeApprover {
 
 impl Approver for NativeApprover {
     fn task_scope(&self, cloud: Option<&CloudScope>, mcp: &[McpServerScope]) -> bool {
-        let title = if cloud.is_some() {
-            "Let this agent task use OpenRouter?"
-        } else {
-            "Let this agent task use MCP servers?"
+        let title = match (cloud.is_some(), mcp.is_empty()) {
+            (true, true) => "Let this agent task use OpenRouter?",
+            (true, false) => "Let this agent task use OpenRouter and MCP servers?",
+            _ => "Let this agent task use MCP servers?",
         };
         self.dialog(
             title,
@@ -201,9 +201,10 @@ fn scope_text(cloud: Option<&CloudScope>, mcp: &[McpServerScope]) -> String {
         parts.push(cloud_text(scope));
     }
     if !mcp.is_empty() {
+        // Every server is named: consent comes before anything else can list them. There are
+        // at most `mcp::MAX_SERVERS`.
         let servers = mcp
             .iter()
-            .take(MCP_LINES)
             .map(|server| {
                 let kind = if server.remote { "remote" } else { "local" };
                 format!(
@@ -215,8 +216,7 @@ fn scope_text(cloud: Option<&CloudScope>, mcp: &[McpServerScope]) -> String {
             .collect::<Vec<_>>()
             .join("\n");
         parts.push(format!(
-            "MCP servers this task may call\n{servers}{}\n\nEvery MCP server has network access. Arguments the agent sends, which may include workspace code, go to that server.",
-            more(mcp.len())
+            "MCP servers this task may call\n{servers}\n\nEvery MCP server has network access. Arguments the agent sends, which may include workspace code, go to that server."
         ));
     }
     parts.join("\n\n")
