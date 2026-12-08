@@ -1,4 +1,4 @@
-export type SidebarView = "explorer" | "search" | "git";
+export type SidebarView = "explorer" | "search" | "git" | "extensions";
 
 export type {
   DirectoryEntry,
@@ -79,3 +79,5 @@ export type {
 
 export * from "./agent";
 export type { McpToolView, ToolRule } from "./mcp";
+
+export type * from "./extensions";

@@ -839,5 +839,65 @@
         "report": null
       }
     ]
+  },
+  "extensions": {
+    "errors": [
+      "INVALID_MANIFEST",
+      "UNSUPPORTED_VERSION",
+      "UNKNOWN_COMMAND",
+      "UNKNOWN_TOKEN",
+      "CONTRAST_TOO_LOW",
+      "INVALID_SOURCE",
+      "UNSAFE_ENTRY",
+      "TOO_LARGE",
+      "NOT_FOUND",
+      "APPROVAL_DECLINED",
+      "IO"
+    ],
+    "commands": [
+      "selectAll",
+      "find",
+      "symbol",
+      "goFile",
+      "goLine",
+      "splitEditor",
+      "focusNextGroup",
+      "focusPreviousGroup",
+      "explorer",
+      "search",
+      "sidebar",
+      "dock",
+      "output",
+      "problems",
+      "palette",
+      "settings",
+      "sourceControl",
+      "assistant",
+      "nextProblem",
+      "previousProblem",
+      "shortcuts",
+      "about"
+    ],
+    "languages": [
+      "c",
+      "cpp",
+      "csharp",
+      "css",
+      "go",
+      "html",
+      "java",
+      "javascript",
+      "jsx",
+      "json",
+      "markdown",
+      "plaintext",
+      "python",
+      "rust",
+      "shell",
+      "sql",
+      "typescript",
+      "tsx",
+      "yaml"
+    ]
   }
 }

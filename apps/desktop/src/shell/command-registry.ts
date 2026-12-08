@@ -462,9 +462,15 @@ export function describeCommands(
 }
 
 /** Palette rows, in menu order, sharing availability with the menus. */
-export function paletteEntries(commands: CommandViews) {
-  return commandIds.map((id) => {
-    const { label, enabled, visible, hint } = commands[id];
+export function paletteEntries(
+  commands: CommandViews,
+  extras: { command: CommandId; label: string }[] = [],
+) {
+  return [
+    ...commandIds.map((id) => ({ id, label: commands[id].label })),
+    ...extras.map(({ command, label }) => ({ id: command, label })),
+  ].map(({ id, label }) => {
+    const { enabled, visible, hint } = commands[id];
     return { id, label, hint, disabled: !enabled, hidden: !visible };
   });
 }

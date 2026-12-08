@@ -2,6 +2,7 @@ use crate::{
     agent::service::AgentService,
     ask::AskService,
     execution::ExecutionService,
+    extensions::ExtensionService,
     language::LanguageService,
     mcp::McpService,
     terminal::TerminalService,
@@ -28,6 +29,7 @@ pub struct Resources {
     pub terminal: TerminalService,
     pub language: LanguageService,
     pub mcp: McpService,
+    pub extensions: ExtensionService,
 }
 
 impl Resources {
@@ -41,6 +43,7 @@ impl Resources {
             terminal: TerminalService::default(),
             language: LanguageService::default(),
             mcp: McpService::default(),
+            extensions: ExtensionService::default(),
         }
     }
 
@@ -51,6 +54,7 @@ impl Resources {
         self.agent.detach();
         self.language.revoke(false);
         self.mcp.stop_all();
+        self.extensions.clear_preview();
         self.terminal.close_all();
         self.workspace.page_reloaded();
     }
@@ -60,6 +64,7 @@ impl Resources {
         self.agent.detach();
         self.language.revoke(true);
         self.mcp.stop_all();
+        self.extensions.clear_preview();
         self.execution.shutdown();
         self.terminal.shutdown();
         self.workspace.shutdown();

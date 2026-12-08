@@ -45,7 +45,8 @@
             "allow-turing-windows",
             "allow-draft-recovery",
             "allow-ask",
-            "allow-agent"
+            "allow-agent",
+            "allow-extensions"
           ]
         },
         {

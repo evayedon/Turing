@@ -1,3 +1,5 @@
+import { useExtensionContributions } from "../extensions/use-extension-contributions";
+import { ExtensionsPanel } from "../extensions/ExtensionsPanel";
 import { AgentRecoveryPrompt } from "../agent/AgentRecoveryPrompt";
 import { isLargeDocument } from "../editor/performance-budget";
 import { canMoveDocumentToNextGroup } from "../editor/editor-groups";
@@ -147,6 +149,13 @@ const NO_PROBLEMS: Problem[] = [];
 
 export function Workbench() {
   const explorer = useExplorer();
+  const {
+    refresh: refreshExtensions,
+    paletteExtras,
+    themes,
+    theme,
+    selectTheme,
+  } = useExtensionContributions(explorer.native);
   const editor = useEditor(
     explorer.workspace?.id,
     explorer.native,
@@ -573,7 +582,7 @@ export function Workbench() {
     id: CommandId,
     source: "menu" | "palette" | "control" = "control",
   ) => dispatch(commandContext, id, { source });
-  const paletteActions = paletteEntries(commands);
+  const paletteActions = paletteEntries(commands, paletteExtras);
   const quickFiles = useQuickFiles(
     popup === "files" ? explorer.workspace?.id : undefined,
     popup === "files",
@@ -781,6 +790,23 @@ export function Workbench() {
                   workspaceId={explorer.workspace?.id}
                   editorBusy={editor.busy}
                   open={editor.open}
+                />
+              </Panel>
+            ) : sidebar === "extensions" ? (
+              <Panel
+                id="workbench-sidebar"
+                title="Extensions"
+                className="sidebar"
+                hidden={layout.collapsing === "sidebar"}
+                expanded={expandedSide === "sidebar"}
+                toggleExpanded={() => layout.toggleExpanded("sidebar")}
+              >
+                <ExtensionsPanel
+                  native={explorer.native}
+                  changed={refreshExtensions}
+                  themes={themes}
+                  theme={theme}
+                  selectTheme={selectTheme}
                 />
               </Panel>
             ) : (

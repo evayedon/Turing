@@ -1,0 +1,73 @@
+// @vitest-environment jsdom
+import { cleanup, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, expect, it, vi } from "vitest";
+import { ExtensionsPanel } from "./ExtensionsPanel";
+import { extensions } from "./extensions-ipc";
+
+vi.mock("./extensions-ipc", () => ({
+  extensions: {
+    list: vi.fn(),
+    pick: vi.fn(),
+    install: vi.fn(),
+  },
+}));
+
+afterEach(() => {
+  cleanup();
+  vi.resetAllMocks();
+});
+
+it("reviews manifest capabilities before it requests native approval", async () => {
+  const installed = {
+    id: "demo.tools",
+    displayName: "Demo Tools",
+    version: "1.0.0",
+    enabled: true,
+    capabilities: ["Commands (1)"],
+  };
+  vi.mocked(extensions.list)
+    .mockResolvedValueOnce([])
+    .mockResolvedValueOnce([installed]);
+  vi.mocked(extensions.pick).mockResolvedValueOnce({
+    previewId: "preview",
+    updateOf: null,
+    changed: [],
+    manifest: {
+      manifestVersion: 1,
+      id: installed.id,
+      displayName: installed.displayName,
+      version: installed.version,
+      capabilities: {
+        commands: [{ title: "Find text", command: "find" }],
+        themes: null,
+        snippets: null,
+      },
+    },
+  });
+  vi.mocked(extensions.install).mockResolvedValueOnce(installed);
+  const changed = vi.fn();
+  const user = userEvent.setup();
+  render(
+    <ExtensionsPanel
+      native
+      changed={changed}
+      themes={[]}
+      theme=""
+      selectTheme={vi.fn()}
+    />,
+  );
+
+  await screen.findByText("No extensions installed.");
+  await user.click(
+    screen.getByRole("button", { name: "Install from folder…" }),
+  );
+  expect(await screen.findByText("Find text")).toBeTruthy();
+  expect(extensions.install).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Review and install…" }));
+  expect(
+    await screen.findByRole("button", { name: "Disable Demo Tools" }),
+  ).toBeTruthy();
+  expect(extensions.install).toHaveBeenCalledWith("preview");
+  expect(changed).toHaveBeenCalledOnce();
+});

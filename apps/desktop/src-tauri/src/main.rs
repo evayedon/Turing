@@ -7,10 +7,13 @@ mod commands;
 mod contract_fixtures;
 mod drafts;
 mod execution;
+mod extensions;
 mod git;
 mod language;
 #[cfg_attr(not(test), allow(dead_code))]
 mod mcp;
+#[cfg(test)]
+mod permission_tests;
 #[cfg(feature = "smoke")]
 mod smoke;
 mod terminal;
@@ -58,6 +61,12 @@ fn main() {
             agent::service::agent_dirty_files,
             agent::service::agent_review_file,
             agent::service::agent_recovery,
+            extensions::extensions_list,
+            extensions::extensions_pick,
+            extensions::extensions_install,
+            extensions::extensions_set_enabled,
+            extensions::extensions_remove,
+            extensions::extensions_contributions,
             ask::ask_run,
             ask::ask_index,
             ask::ask_cancel,

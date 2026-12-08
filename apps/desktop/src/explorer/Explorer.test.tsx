@@ -15,6 +15,12 @@ import { Workbench } from "../shell/Workbench";
 import { useLayout } from "../state/layout";
 import { pollWorkspaceChanges } from "./watch-ipc";
 
+vi.mock("../extensions/extensions-ipc", () => ({
+  extensions: {
+    contributions: async () => ({ commands: [], themes: [], snippets: [] }),
+  },
+}));
+
 vi.mock("../editor/draft-ipc", () => import("../test/mock-draft-ipc"));
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),

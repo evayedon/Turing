@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-extensions"
+description = "Review, install and manage declarative extensions from the workbench."
+commands.allow = ["extensions_list", "extensions_pick", "extensions_install", "extensions_set_enabled", "extensions_remove", "extensions_contributions"]

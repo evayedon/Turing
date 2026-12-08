@@ -29,6 +29,12 @@ const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   create: vi.fn(),
 }));
+vi.mock("../extensions/extensions-ipc", () => ({
+  extensions: {
+    contributions: async () => ({ commands: [], themes: [], snippets: [] }),
+  },
+}));
+
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: mocks.invoke,
   isTauri: () => true,

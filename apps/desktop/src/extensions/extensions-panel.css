@@ -1,0 +1,64 @@
+.extensions-panel {
+  display: grid;
+  gap: var(--nebula-s3);
+  padding: var(--nebula-s3);
+  font-size: var(--nebula-sm);
+  overflow-wrap: anywhere;
+}
+.extension-pick,
+.extension-name,
+.extension-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--nebula-s2);
+}
+.extension-actions {
+  flex-wrap: wrap;
+}
+.extension-name svg {
+  color: var(--nebula-accent);
+}
+.extensions-panel p,
+.extension-preview h3 {
+  margin: 0;
+}
+.extension-list {
+  display: grid;
+  gap: var(--nebula-s3);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.extension-list > li,
+.extension-preview {
+  display: grid;
+  gap: var(--nebula-s2);
+  padding: var(--nebula-s3);
+  border: 1px solid var(--nebula-border);
+  border-radius: var(--nebula-radius);
+  background: var(--nebula-raised);
+}
+.extension-name p,
+.extension-list > li > p,
+.extension-preview p {
+  color: var(--nebula-muted);
+}
+.extension-preview ul {
+  margin: 0;
+  padding-inline-start: var(--nebula-s4);
+}
+.extension-preview ul:empty {
+  display: none;
+}
+.extension-theme {
+  display: grid;
+  gap: var(--nebula-s1);
+}
+.extension-theme select {
+  min-width: 0;
+  color: var(--nebula-text);
+  background: var(--nebula-raised);
+  border: 1px solid var(--nebula-border);
+  border-radius: var(--nebula-radius);
+  padding: var(--nebula-s1);
+}
