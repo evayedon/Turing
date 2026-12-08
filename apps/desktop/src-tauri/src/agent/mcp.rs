@@ -239,6 +239,14 @@ impl<'a> McpServiceHost<'a> {
             self.service.stop_workspace(self.ctx.workspace_id);
             return Err(McpError::WorkspaceDenied);
         }
+        // Read at every start and call: a server disabled mid-task is unavailable to it.
+        let enabled = self
+            .workspace_key()
+            .and_then(|key| self.ctx.store.workspace(&key).ok())
+            .is_some_and(|workspace| workspace.servers.get(&server).is_some_and(|s| s.enabled));
+        if !enabled {
+            return Err(McpError::NotFound);
+        }
         if let Some(error) = lock(&self.failed).get(&server) {
             return Err(*error);
         }

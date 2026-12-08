@@ -40,6 +40,8 @@ use uuid::Uuid;
 struct Panel<'a> {
     /// Runs inside each approval dialog, before the answer.
     on_action: Option<Box<dyn Fn() + Send + Sync + 'a>>,
+    /// Runs when the plan is approved.
+    on_plan: Option<Box<dyn Fn() + Send + Sync + 'a>>,
     events: Mutex<Vec<Value>>,
     cancelled: AtomicBool,
     prompts: Mutex<Vec<String>>,
@@ -103,6 +105,9 @@ impl TaskApprover for Panel<'_> {
         mcp: &[McpToolView],
     ) -> bool {
         *self.planned.lock().unwrap() = mcp.to_vec();
+        if let Some(hook) = &self.on_plan {
+            hook();
+        }
         true
     }
     fn action(&self, reason: AskReason, summary: &str) -> bool {
@@ -134,6 +139,24 @@ fn plan() -> Value {
 
 fn finish() -> Value {
     call("finish", json!({"summary":"Done"}))
+}
+
+/// Sets `def`'s enabled flag in the workspace, as the panel's toggle does in the store.
+fn set_enabled(harness: &Harness, workspace: &Workspace, def: &ServerDefinition, enabled: bool) {
+    let key = crate::drafts::approved(
+        &workspace.service.registry().unwrap(),
+        &workspace.owner,
+        &workspace.id,
+    )
+    .unwrap()
+    .0;
+    harness
+        .store
+        .update_workspace(&key, |stored| {
+            stored.servers.entry(def.id).or_default().enabled = enabled;
+            Ok(())
+        })
+        .unwrap();
 }
 
 /// Enables `def` in the workspace with `rules`, bound to the discovered tool versions.
@@ -939,6 +962,98 @@ fn cancelling_while_a_server_starts_stops_the_task() {
     assert_eq!(review_reason(&panel), json!({"kind":"cancelled"}));
     let calls = panel.mcp_calls();
     assert_eq!(calls[0]["outcome"], json!({"status":"interrupted"}));
+    assert_eq!(calls[0]["sentBytes"], 0);
+    service.stop_all();
+}
+
+#[test]
+fn a_server_disabled_after_the_plan_is_not_started_by_the_task() {
+    let harness = Harness::new();
+    let workspace = Workspace::open("main");
+    let def = harness.server(&["basic"]);
+    harness.store.save_definition(&def).unwrap();
+    let discovering = McpService::default();
+    let ctx = harness.ctx(&workspace, &Approver, INIT_TIMEOUT);
+    block_on(discovering.discover(&ctx, &def)).unwrap();
+    discovering.stop_all();
+    enable(
+        &harness,
+        &workspace,
+        &def,
+        &[
+            ("search_issues", ToolRule::Allow),
+            ("create_issue", ToolRule::Ask),
+        ],
+    );
+    let service = McpService::default();
+    let run = Run::new(&harness, &workspace, &service);
+    let (search, create) = (run.function("search_issues"), run.function("create_issue"));
+    let panel = Panel {
+        on_plan: Some(Box::new(|| set_enabled(&harness, &workspace, &def, false))),
+        ..Panel::default()
+    };
+    let (result, _) = run.run(
+        &panel,
+        vec![
+            plan(),
+            call(&search, json!({})),
+            call(&create, json!({})),
+            finish(),
+        ],
+    );
+    assert_eq!(result, Ok(()));
+    assert!(panel.prompts.lock().unwrap().is_empty());
+    assert_eq!(refused(&panel), ["MCP_UNAVAILABLE"; 2]);
+    assert_eq!(
+        timeline(&panel),
+        [
+            (
+                "Fake".into(),
+                "search_issues".into(),
+                "MCP_UNAVAILABLE".into()
+            ),
+            (
+                "Fake".into(),
+                "create_issue".into(),
+                "MCP_UNAVAILABLE".into()
+            ),
+        ]
+    );
+    assert!(panel.mcp_calls().iter().all(|c| c["sentBytes"] == 0));
+    assert_eq!(service.state(&workspace.id, def.id), ServerState::Stopped);
+    service.stop_all();
+}
+
+#[test]
+fn a_server_disabled_while_the_dialog_is_open_gets_no_call() {
+    let harness = Harness::new();
+    let workspace = Workspace::open("main");
+    let def = harness.server(&["basic"]);
+    harness.store.save_definition(&def).unwrap();
+    let discovering = McpService::default();
+    let ctx = harness.ctx(&workspace, &Approver, INIT_TIMEOUT);
+    block_on(discovering.discover(&ctx, &def)).unwrap();
+    discovering.stop_all();
+    enable(
+        &harness,
+        &workspace,
+        &def,
+        &[("search_issues", ToolRule::Ask)],
+    );
+    let service = McpService::default();
+    let run = Run::new(&harness, &workspace, &service);
+    let search = run.function("search_issues");
+    let panel = Panel {
+        on_action: Some(Box::new(|| set_enabled(&harness, &workspace, &def, false))),
+        ..Panel::default()
+    };
+    let (result, _) = run.run(&panel, vec![plan(), call(&search, json!({})), finish()]);
+    assert_eq!(result, Ok(()));
+    assert_eq!(panel.prompts.lock().unwrap().len(), 1);
+    assert_eq!(refused(&panel), ["MCP_UNAVAILABLE"]);
+    let calls = panel.mcp_calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["outcome"]["code"], "MCP_UNAVAILABLE");
     assert_eq!(calls[0]["sentBytes"], 0);
     service.stop_all();
 }
