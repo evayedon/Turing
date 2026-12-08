@@ -88,11 +88,19 @@ pub async fn workspace_watch_poll(
     workspace_id: String,
 ) -> Result<WorkspaceChanges> {
     in_workspace(window, move |window| {
-        workbench(&window)?.workspace.registry()?.poll_changes(
-            window.label(),
-            &workspace_id,
-            std::time::Instant::now(),
-        )
+        let resources = workbench(&window)?;
+        let mut registry = resources.workspace.registry()?;
+        let changes =
+            registry.poll_changes(window.label(), &workspace_id, std::time::Instant::now())?;
+        let root_replaced = changes.rescan
+            && registry
+                .language_root(window.label(), &workspace_id)
+                .is_err();
+        drop(registry);
+        if root_replaced {
+            resources.mcp.stop_workspace(&workspace_id);
+        }
+        Ok(changes)
     })
     .await
 }

@@ -235,6 +235,10 @@ impl<'a> McpServiceHost<'a> {
     }
 
     async fn session(&self, server: Uuid) -> Result<Arc<Connection>, McpError> {
+        if !crate::mcp::workspace_open(&self.ctx) {
+            self.service.stop_workspace(self.ctx.workspace_id);
+            return Err(McpError::WorkspaceDenied);
+        }
         if let Some(error) = lock(&self.failed).get(&server) {
             return Err(*error);
         }

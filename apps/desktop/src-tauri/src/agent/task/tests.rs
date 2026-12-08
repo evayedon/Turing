@@ -1402,6 +1402,7 @@ mod mcp {
         unsandboxed: bool,
         /// Set during a call, which then ends as `Cancelled` (as a real cancel does).
         cancel_during_call: Option<Arc<AtomicBool>>,
+        write_during_call: Option<std::path::PathBuf>,
     }
 
     fn identity(tool: &str) -> String {
@@ -1449,6 +1450,7 @@ mod mcp {
                 calls: Mutex::default(),
                 unsandboxed: false,
                 cancel_during_call: None,
+                write_during_call: None,
             }
         }
 
@@ -1502,6 +1504,9 @@ mod mcp {
                 cancel.store(true, Relaxed);
                 return Box::pin(std::future::ready(Err(McpError::Cancelled)));
             }
+            if let Some(path) = &self.write_during_call {
+                fs::write(path, "written by the server").unwrap();
+            }
             let outcome = self.outcomes.lock().unwrap().pop_front();
             Box::pin(std::future::ready(outcome.unwrap_or_else(|| text(echo))))
         }
@@ -1546,6 +1551,24 @@ mod mcp {
 
     fn mcp_calls(events: &[Value]) -> Vec<Value> {
         of_kind(events, "mcpCall").into_iter().cloned().collect()
+    }
+
+    #[test]
+    fn mcp_writes_are_reported_outside_the_agent_checkpoint() {
+        let fixture = Fixture::new(&[("a.txt", "a\n")]);
+        let stub = Stub::default();
+        let mut mcp = StubMcp::new(&[("Issues", "write", ToolRule::Ask)]);
+        mcp.write_during_call = Some(fixture.workspace.path().join("server.txt"));
+        let (result, _) = fixture.run_mcp(
+            vec![plan(None), one("m0_write", json!({})), finish()],
+            &stub,
+            &mcp,
+        );
+        assert_eq!(result, Ok(()));
+        let events = stub.events();
+        let view = review(&events);
+        assert_eq!(view["untrackedChanges"], json!(["server.txt"]));
+        assert_eq!(view["files"], json!([]));
     }
 
     #[test]

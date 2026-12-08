@@ -176,7 +176,7 @@ impl ServerProcess {
                 Some(sandbox),
             ),
             Availability::Unavailable(reason) => {
-                if !approve_unsandboxed(reason) {
+                if profile.workspace.is_some() || !approve_unsandboxed(reason) {
                     return Err(ExecutionError::ProcessUnavailable);
                 }
                 let mut command = Command::new(program);
@@ -477,6 +477,141 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting: {what}");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn workspace_grants_enforce_read_write_and_secret_boundaries() {
+        use crate::execution::sandbox::WorkspaceGrant;
+        use crate::mcp::store::WorkspaceAccess;
+
+        for access in [WorkspaceAccess::Read, WorkspaceAccess::ReadWrite] {
+            let fixture = Fixture::new();
+            for name in ["src", ".aws", ".docker", ".git", ".husky"] {
+                fs::create_dir(fixture.workspace.join(name)).unwrap();
+            }
+            for name in [
+                "README",
+                ".env",
+                ".aws/config",
+                ".docker/config.json",
+                ".git/config",
+            ] {
+                fs::write(fixture.workspace.join(name), "test marker").unwrap();
+            }
+            fs::hard_link(
+                fixture.workspace.join(".env"),
+                fixture.workspace.join("alias"),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(".env", fixture.workspace.join("linked")).unwrap();
+            let script = r#"
+                const fs = require('fs');
+                const attempt = run => { try { run(); return true; } catch { return false; } };
+                const read = file => attempt(() => fs.readFileSync(file));
+                const write = file => attempt(() => fs.writeFileSync(file, 'change'));
+                const check = () => console.log(JSON.stringify({
+                    ordinary: read('README'),
+                    write: write('src/a.txt'),
+                    env: read('.env'),
+                    late: read('src/.env.local'),
+                    config: read('.docker/config.json'),
+                    aws: read('.aws/config'),
+                    git: read('.git/config'),
+                    alias: read('alias'),
+                    symlink: read('linked'),
+                    gitWrite: write('.git/new'),
+                    hookWrite: write('.husky/pre-commit'),
+                    secretWrite: write('.env'),
+                    linkSecret: attempt(() => fs.linkSync('.env', 'new-link')),
+                    renameConfig: attempt(() => fs.renameSync('.docker', 'renamed')),
+                }));
+                check();
+                require('readline').createInterface({input: process.stdin}).once('line', check);
+            "#;
+            let (_, args) = fixture.spec_parts(script, &[]);
+            let workspace = Dir::open_ambient_dir(&fixture.workspace, ambient_authority()).unwrap();
+            let mut process = ServerProcess::start(
+                SessionSpec {
+                    session_id: Uuid::new_v4(),
+                    program: &fixture.node,
+                    args: &args,
+                    cwd: &workspace,
+                    cwd_path: &fixture.workspace,
+                    profile: ServerProfile {
+                        workspace: Some(WorkspaceGrant {
+                            root: &fixture.workspace,
+                            directory: &workspace,
+                            access,
+                            use_as_cwd: true,
+                        }),
+                        ..fixture.profile()
+                    },
+                    env: &[],
+                    record_grant: &mut |_| Ok(()),
+                },
+                &|_| panic!("a grant must never offer unsandboxed execution"),
+            )
+            .unwrap();
+            let (mut stdin, out) = process.take_io();
+            let mut out = BufReader::new(out);
+            for turn in 0..2 {
+                if turn == 1 {
+                    fs::write(fixture.workspace.join("src/.env.local"), "late secret").unwrap();
+                    writeln!(stdin, "check again").unwrap();
+                    stdin.flush().unwrap();
+                }
+                let result: serde_json::Value =
+                    serde_json::from_str(&read_line(&mut out, &process)).unwrap();
+                assert_eq!(
+                    result,
+                    serde_json::json!({
+                        "ordinary": true, "write": access == WorkspaceAccess::ReadWrite,
+                        "env": false, "late": false, "config": false, "aws": false,
+                        "git": false, "alias": false, "symlink": false, "gitWrite": false,
+                        "hookWrite": false, "secretWrite": false, "linkSecret": false, "renameConfig": false
+                    })
+                );
+            }
+            process.stop(&[]).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn workspace_grant_rejects_a_replaced_registered_directory() {
+        use crate::{execution::sandbox::WorkspaceGrant, mcp::store::WorkspaceAccess};
+        let fixture = Fixture::new();
+        let approved = Dir::open_ambient_dir(&fixture.workspace, ambient_authority()).unwrap();
+        fs::rename(
+            &fixture.workspace,
+            fixture.workspace.with_file_name("moved"),
+        )
+        .unwrap();
+        fs::create_dir(&fixture.workspace).unwrap();
+        let (cwd, args) = fixture.spec_parts("", &[]);
+        let result = ServerProcess::start(
+            SessionSpec {
+                session_id: Uuid::new_v4(),
+                program: &fixture.node,
+                args: &args,
+                cwd: &cwd,
+                cwd_path: &fixture.data,
+                profile: ServerProfile {
+                    workspace: Some(WorkspaceGrant {
+                        root: &fixture.workspace,
+                        directory: &approved,
+                        access: WorkspaceAccess::Read,
+                        use_as_cwd: false,
+                    }),
+                    ..fixture.profile()
+                },
+                env: &[],
+                record_grant: &mut |_| Ok(()),
+            },
+            &|_| panic!("a workspace grant must never fall back to unsandboxed execution"),
+        );
+        assert!(matches!(result, Err(ExecutionError::ProcessUnavailable)));
     }
 
     #[test]

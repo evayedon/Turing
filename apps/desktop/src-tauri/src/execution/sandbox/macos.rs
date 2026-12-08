@@ -1,8 +1,14 @@
+use super::ServerProfile;
+use crate::mcp::store::WorkspaceAccess;
+use crate::workspace::ask::{
+    SECRET_CONFIGS, SECRET_DIRECTORIES, SECRET_NAMES, SECRET_PREFIXES, SECRET_SUBSTRINGS,
+    SECRET_SUFFIXES,
+};
 use cap_std::fs::{Dir, MetadataExt as _};
 use std::{
-    ffi::OsString,
+    ffi::{CString, OsString},
     fs,
-    os::unix::fs::MetadataExt as _,
+    os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _, process::CommandExt as _},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -92,15 +98,125 @@ pub(super) fn policies(
 
 /// An MCP server's policy: `data` as the writable root, network on, shared caches read-only.
 pub(super) fn server_policies(
-    data: &Path,
-    temp: &Path,
+    profile: &ServerProfile<'_>,
     home: Option<&Path>,
     program: &Path,
 ) -> impl Iterator<Item = Policy> {
-    policies(data, temp, home, program, true).map(|mut policy| {
+    let policy = (|| {
+        let mut policy = Policy::new(profile.data, profile.temp, home, program, true)?;
         policy.server = true;
-        policy
-    })
+        if let Some(grant) = &profile.workspace {
+            let root = grant.root.canonicalize().ok()?;
+            let metadata = grant.directory.dir_metadata().ok()?;
+            let id = (metadata.dev(), metadata.ino());
+            if grant.access == WorkspaceAccess::None
+                || !root.to_str().is_some_and(|path| {
+                    !path.contains(['"', '\\']) && !path.chars().any(char::is_control)
+                })
+                || directory_id(&root) != Some(id)
+                || policy.home.starts_with(&root)
+                || [&policy.workspace, &policy.temp]
+                    .iter()
+                    .any(|scope| scope.starts_with(&root) || root.starts_with(scope))
+            {
+                return None;
+            }
+            policy.grant = Some(Box::new(Grant {
+                root,
+                id,
+                access: grant.access,
+                use_as_cwd: grant.use_as_cwd,
+            }));
+        }
+        Some(policy)
+    })();
+    policy.into_iter()
+}
+
+struct Grant {
+    root: PathBuf,
+    id: (u64, u64),
+    access: WorkspaceAccess,
+    use_as_cwd: bool,
+}
+
+/// Seatbelt's regex dialect supports literal character classes. Use them for
+/// the same ASCII case folding as the Rust secret-name predicates.
+fn case_insensitive_literal(value: &str) -> String {
+    let mut pattern = String::new();
+    for character in value.chars() {
+        if character.is_ascii_alphabetic() {
+            pattern.extend([
+                '[',
+                character.to_ascii_lowercase(),
+                character.to_ascii_uppercase(),
+                ']',
+            ]);
+        } else {
+            pattern.push_str(&regex::escape(&character.to_string()));
+        }
+    }
+    pattern
+}
+
+fn secret_patterns() -> Vec<String> {
+    let exact = |name: &str| format!("/{name}(/|$)");
+    SECRET_NAMES
+        .iter()
+        .chain(SECRET_DIRECTORIES)
+        .copied()
+        .chain([".git"])
+        .map(|name| exact(&case_insensitive_literal(name)))
+        .chain(
+            SECRET_SUBSTRINGS
+                .iter()
+                .map(|part| exact(&format!("[^/]*{}[^/]*", case_insensitive_literal(part)))),
+        )
+        .chain(
+            SECRET_PREFIXES
+                .iter()
+                .map(|part| exact(&format!("{}[^/]*", case_insensitive_literal(part)))),
+        )
+        .chain(
+            SECRET_SUFFIXES
+                .iter()
+                .map(|part| exact(&format!("[^/]*{}", case_insensitive_literal(part)))),
+        )
+        .chain(SECRET_CONFIGS.iter().map(|(dir, file)| {
+            exact(&format!(
+                "{}/{}",
+                case_insensitive_literal(dir),
+                case_insensitive_literal(file)
+            ))
+        }))
+        .collect()
+}
+
+fn grant_rules(profile: &mut String, grant: &Grant) {
+    profile.push_str("(allow file-read* (subpath (param \"GRANTED_WORKSPACE\")))\n");
+    if grant.access == WorkspaceAccess::ReadWrite {
+        profile.push_str("(allow file-write* (subpath (param \"GRANTED_WORKSPACE\")))\n");
+    } else {
+        // The workspace might also lie within a read-only toolchain allowlist.
+        profile.push_str("(deny file-write* (subpath (param \"GRANTED_WORKSPACE\")))\n");
+    }
+    profile.push_str(
+        "(deny file-read* file-write* (require-all (subpath (param \"GRANTED_WORKSPACE\")) (regex",
+    );
+    let root = regex::escape(&grant.root.to_string_lossy());
+    for pattern in secret_patterns() {
+        profile.push_str(&format!(" #\"^{root}(/[^/]+)*{pattern}\""));
+    }
+    profile.push_str(")))\n");
+    // Renaming .docker or .kube would otherwise rename a credential to an allowed path.
+    profile
+        .push_str("(deny file-write* (require-all (subpath (param \"GRANTED_WORKSPACE\")) (regex");
+    for (directory, _) in SECRET_CONFIGS {
+        profile.push_str(&format!(" #\"/{}$\"", case_insensitive_literal(directory)));
+    }
+    profile.push_str(")))\n");
+    profile.push_str("(deny file-write* (literal (param \"GRANTED_WORKSPACE\")))\n");
+    profile.push_str(&PROTECTED.replace("\"WORKSPACE\"", "\"GRANTED_WORKSPACE\""));
 }
 
 pub(super) struct Policy {
@@ -115,6 +231,7 @@ pub(super) struct Policy {
     network: bool,
     /// Set for an MCP server, which never writes the shared caches.
     pub(super) server: bool,
+    grant: Option<Box<Grant>>,
 }
 
 impl Policy {
@@ -147,6 +264,7 @@ impl Policy {
             invocation: program.to_path_buf(),
             network,
             server: false,
+            grant: None,
         })
     }
 
@@ -162,8 +280,17 @@ impl Policy {
             .dir_metadata()
             .ok()
             .map(|metadata| (metadata.dev(), metadata.ino()));
+        let expected_cwd = self
+            .grant
+            .as_ref()
+            .filter(|grant| grant.use_as_cwd)
+            .map_or(self.workspace_id, |grant| grant.id);
         self.network == network
-            && handle_id == Some(self.workspace_id)
+            && handle_id == Some(expected_cwd)
+            && self
+                .grant
+                .as_ref()
+                .is_none_or(|grant| directory_id(&grant.root) == Some(grant.id))
             && directory_id(workspace) == Some(self.workspace_id)
             && directory_id(temp) == Some(self.temp_id)
             && self.invocation == program
@@ -238,6 +365,46 @@ impl Policy {
             }
             profile.push_str(")\n");
         }
+        if let Some(grant) = &self.grant {
+            if directory_id(&grant.root) != Some(grant.id) {
+                return Err(std::io::Error::other("approved MCP workspace was replaced"));
+            }
+            let protected = super::scan_root(&grant.root, &self.temp, true)?;
+            parameters.push(("GRANTED_WORKSPACE".to_owned(), grant.root.clone()));
+            grant_rules(&mut profile, grant);
+            // Existing aliases to secret or outside files must not bypass path rules.
+            for (index, path) in protected.shared.into_iter().enumerate() {
+                profile.push_str(&format!(
+                    "(deny file-read* file-write* (literal (param \"GRANT_LINK{index}\")))\n"
+                ));
+                parameters.push((format!("GRANT_LINK{index}"), path));
+            }
+            for (index, path) in protected.hooks.into_iter().enumerate() {
+                profile.push_str(&format!(
+                    "(deny file-write* (subpath (param \"GRANT_HOOK{index}\")))\n"
+                ));
+                parameters.push((format!("GRANT_HOOK{index}"), path));
+            }
+            let root = CString::new(grant.root.as_os_str().as_bytes())?;
+            let expected = grant.id;
+            // Check again in the child, after all profile construction and right before exec.
+            // Only async-signal-safe operations run in this closure.
+            unsafe {
+                command.pre_exec(move || {
+                    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+                    if libc::lstat(root.as_ptr(), metadata.as_mut_ptr()) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let metadata = metadata.assume_init();
+                    if metadata.st_mode & libc::S_IFMT != libc::S_IFDIR
+                        || (metadata.st_dev as u64, metadata.st_ino) != expected
+                    {
+                        return Err(std::io::Error::from_raw_os_error(libc::ESTALE));
+                    }
+                    Ok(())
+                });
+            }
+        }
         command.args(["-p", &profile]);
         for (name, path) in parameters {
             let mut parameter = OsString::from(name);
@@ -253,6 +420,53 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grant_patterns_cover_secret_names_and_git_metadata() {
+        let rules = regex::RegexSet::new(secret_patterns()).unwrap();
+        for path in [
+            ".env",
+            "nested/.ENV.local",
+            ".npmrc",
+            ".envrc",
+            ".pypirc",
+            ".netrc",
+            ".htpasswd",
+            "a/secret-key.txt",
+            "db-Password.yaml",
+            "credentials.json",
+            "private-data.txt",
+            "id_rsa.pub",
+            "nested/ID_ED25519",
+            "my.pem",
+            "x.KEY",
+            "x.p12",
+            "x.pfx",
+            "infra.tfstate",
+            "infra.tfstate.backup",
+            ".ssh/config",
+            ".aws/config",
+            ".gnupg/store",
+            "x/secrets/a.txt",
+            "x/credentials/a.txt",
+            "x/private/a.txt",
+            ".docker/config.json",
+            ".kube/config",
+        ] {
+            assert!(crate::agent::policy::secret_path(path), "{path}");
+            assert!(rules.is_match(&format!("/{path}")), "{path}");
+        }
+        for path in [
+            "README",
+            "a/config.json",
+            "src/test.ts",
+            ".docker/cache.json",
+            ".env-example",
+        ] {
+            assert!(!rules.is_match(&format!("/{path}")), "{path}");
+        }
+        assert!(rules.is_match("/nested/.Git/config"));
+    }
 
     #[test]
     fn profile_text_carries_no_paths() {

@@ -140,52 +140,52 @@ struct Scan<'a> {
     bytes: u64,
 }
 
+pub(crate) const SECRET_SUBSTRINGS: &[&str] = &["secret", "credential", "password", "private"];
+pub(crate) const SECRET_NAMES: &[&str] =
+    &[".env", ".envrc", ".npmrc", ".pypirc", ".netrc", ".htpasswd"];
+pub(crate) const SECRET_PREFIXES: &[&str] = &[".env.", "id_rsa", "id_ed25519"];
+pub(crate) const SECRET_SUFFIXES: &[&str] = &[
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".tfstate",
+    ".tfstate.backup",
+];
+pub(crate) const SECRET_CONFIGS: &[(&str, &str)] =
+    &[(".kube", "config"), (".docker", "config.json")];
+pub(crate) const SECRET_DIRECTORIES: &[&str] = &[
+    "secret",
+    "secrets",
+    "credentials",
+    "private",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+];
+
 /// Files that may hold credentials. Shared with the agent policy gate.
 pub(crate) fn secret_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    ["secret", "credential", "password", "private"]
-        .iter()
-        .any(|part| name.contains(part))
-        || matches!(
-            name.as_str(),
-            ".env" | ".envrc" | ".npmrc" | ".pypirc" | ".netrc" | ".htpasswd"
-        )
-        || name.starts_with(".env.")
-        || name.starts_with("id_rsa")
-        || name.starts_with("id_ed25519")
-        || [
-            ".pem",
-            ".key",
-            ".p12",
-            ".pfx",
-            ".tfstate",
-            ".tfstate.backup",
-        ]
-        .iter()
-        .any(|extension| name.ends_with(extension))
+    SECRET_SUBSTRINGS.iter().any(|part| name.contains(part))
+        || SECRET_NAMES.contains(&name.as_str())
+        || SECRET_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        || SECRET_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
 }
 
-/// Credential files known by their directory and name (`.kube/config`, `.docker/config.json`).
-/// Shared with the agent policy gate.
+/// Credential files known by their directory and name.
 pub(crate) fn secret_config(directory: &str, name: &str) -> bool {
-    [(".kube", "config"), (".docker", "config.json")]
+    SECRET_CONFIGS
         .iter()
         .any(|(dir, file)| directory.eq_ignore_ascii_case(dir) && name.eq_ignore_ascii_case(file))
 }
 
-/// Directories that may hold credentials. Shared with the agent policy gate.
 pub(crate) fn secret_directory(name: &str) -> bool {
-    [
-        "secret",
-        "secrets",
-        "credentials",
-        "private",
-        ".ssh",
-        ".aws",
-        ".gnupg",
-    ]
-    .iter()
-    .any(|part| name.eq_ignore_ascii_case(part))
+    SECRET_DIRECTORIES
+        .iter()
+        .any(|part| name.eq_ignore_ascii_case(part))
 }
 
 fn eligible(name: &str) -> bool {

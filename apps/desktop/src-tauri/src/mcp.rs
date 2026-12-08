@@ -12,7 +12,7 @@ pub(crate) mod url;
 
 use crate::{
     execution::{
-        sandbox::ServerProfile,
+        sandbox::{workspace_grant_support, ServerProfile, WorkspaceGrant},
         session::{resolve_server_program, ServerProcess, SessionSandbox, SessionSpec, StderrTail},
         ExecutionError,
     },
@@ -187,14 +187,18 @@ impl McpService {
             return Err(McpError::WorkspaceDenied);
         }
         def.validate()?;
-        // A configured grant must be enforced by the process policy before it is accepted.
-        // Until workspace-aware server profiles are wired up, refuse it on every platform.
-        if def.workspace_access != store::WorkspaceAccess::None {
+        if def.workspace_access != store::WorkspaceAccess::None
+            && workspace_grant_support().is_err()
+        {
             return Err(McpError::GrantUnavailable);
         }
         let key = (ctx.workspace_id.to_owned(), def.id);
         let gate = Arc::clone(lock(&self.starts).entry(key.clone()).or_default());
         let _start = gate.lock().await;
+        if !workspace_open(ctx) {
+            self.stop_workspace(ctx.workspace_id);
+            return Err(McpError::WorkspaceDenied);
+        }
         if let Some(Slot::Ready(session)) = lock(&self.slots).get(&key) {
             if session.connection.alive() {
                 return Ok(Arc::clone(&session.connection));
@@ -465,12 +469,7 @@ impl McpService {
                 })
             }
             Transport::Stdio { program, args, cwd } => {
-                // shortcut: a workspace working directory needs the Task 8 workspace grant;
-                // until then such a server does not start (fails closed).
-                if *cwd == CwdMode::Workspace {
-                    return Err(failed(McpError::StartFailed));
-                }
-                self.start_stdio(ctx, def, program, args, values(SecretKind::Env))
+                self.start_stdio(ctx, def, program, args, *cwd, values(SecretKind::Env))
                     .await
             }
         }
@@ -482,6 +481,7 @@ impl McpService {
         def: &ServerDefinition,
         program: &str,
         args: &[String],
+        cwd_mode: CwdMode,
         env: Vec<(String, String)>,
     ) -> Result<Session, (McpError, StderrTail)> {
         let failed = |error| (error, StderrTail::default());
@@ -491,8 +491,36 @@ impl McpService {
             .prefix("turing-mcp-")
             .tempdir()
             .map_err(|_| failed(McpError::Io))?;
-        let cwd = cap_std::fs::Dir::open_ambient_dir(&data, cap_std::ambient_authority())
+        let data_dir = cap_std::fs::Dir::open_ambient_dir(&data, cap_std::ambient_authority())
             .map_err(|_| failed(McpError::Io))?;
+        let workspace = if def.workspace_access != store::WorkspaceAccess::None {
+            let registry = ctx
+                .registry
+                .registry()
+                .map_err(|_| failed(McpError::WorkspaceDenied))?;
+            let root = registry
+                .language_root(ctx.owner, ctx.workspace_id)
+                .map_err(|_| failed(McpError::WorkspaceDenied))?
+                .to_owned();
+            let directory = registry
+                .terminal_directory(ctx.owner, ctx.workspace_id)
+                .map_err(|_| failed(McpError::WorkspaceDenied))?;
+            Some((root, directory))
+        } else {
+            None
+        };
+        let grant = workspace.as_ref().map(|(root, directory)| WorkspaceGrant {
+            root,
+            directory,
+            access: def.workspace_access,
+            use_as_cwd: cwd_mode == CwdMode::Workspace,
+        });
+        let (cwd, cwd_path) = grant
+            .as_ref()
+            .filter(|grant| grant.use_as_cwd)
+            .map_or((&data_dir, data.as_path()), |grant| {
+                (grant.directory, grant.root)
+            });
         let session_id = Uuid::new_v4();
         let mut log = GrantLog::create(&ctx.store.grants_dir(), session_id)
             .map_err(|_| failed(McpError::Io))?;
@@ -502,18 +530,18 @@ impl McpService {
             let approve = |reason: &'static str| {
                 let approved = ctx.approver.unsandboxed_start(def, reason);
                 declined.set(!approved);
-                approved
+                approved && workspace_open(ctx)
             };
             let spec = SessionSpec {
                 session_id,
                 program: &program,
                 args,
-                cwd: &cwd,
-                cwd_path: &data,
+                cwd,
+                cwd_path,
                 profile: ServerProfile {
                     data: &data,
                     temp: temp.path(),
-                    workspace: None,
+                    workspace: grant,
                 },
                 env: &env,
                 record_grant: &mut |path: &Path| log.record(path),
@@ -541,6 +569,9 @@ impl McpService {
             Err((ExecutionError::ProcessUnavailable, true)) => {
                 return Err(failed(abandon(log, McpError::UnsandboxedDeclined)));
             }
+            Err(_) if def.workspace_access != store::WorkspaceAccess::None => {
+                return Err(failed(abandon(log, McpError::GrantUnavailable)));
+            }
             Err(_) => return Err(failed(abandon(log, McpError::StartFailed))),
         };
         if let Some(pid) = process.pid() {
@@ -563,7 +594,7 @@ impl McpService {
     }
 }
 
-fn workspace_open(ctx: &StartContext<'_>) -> bool {
+pub(crate) fn workspace_open(ctx: &StartContext<'_>) -> bool {
     ctx.registry
         .registry()
         .is_ok_and(|registry| registry.authorize(ctx.owner, ctx.workspace_id).is_ok())

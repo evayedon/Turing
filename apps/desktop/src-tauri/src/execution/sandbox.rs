@@ -80,9 +80,26 @@ pub(crate) fn detect_for_program(
 pub(crate) struct ServerProfile<'a> {
     pub data: &'a Path,
     pub temp: &'a Path,
-    /// shortcut: a grant opens nothing yet (fails closed); Task 8 adds the macOS workspace rules.
-    #[allow(dead_code)]
-    pub workspace: Option<(&'a Path, crate::mcp::store::WorkspaceAccess)>,
+    pub workspace: Option<WorkspaceGrant<'a>>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) struct WorkspaceGrant<'a> {
+    pub root: &'a Path,
+    pub directory: &'a cap_std::fs::Dir,
+    pub access: crate::mcp::store::WorkspaceAccess,
+    pub use_as_cwd: bool,
+}
+
+pub(crate) fn workspace_grant_support() -> Result<(), &'static str> {
+    #[cfg(target_os = "macos")]
+    return Ok(());
+    #[cfg(target_os = "linux")]
+    return Err("Linux sandboxes cannot keep secret files hidden from a server");
+    #[cfg(windows)]
+    return Err("Windows permissions cannot keep secret files hidden from a server");
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    Err("MCP workspace grants are unavailable on this platform")
 }
 
 /// The AppContainer could not be set up for this server (for example, a link inside its data
@@ -127,6 +144,11 @@ pub(crate) fn detect_for_server(
     args: &[String],
     grants: TaskGrants<'_>,
 ) -> Availability {
+    if profile.workspace.is_some() {
+        if let Err(reason) = workspace_grant_support() {
+            return Availability::Unavailable(reason);
+        }
+    }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let _ = (grants.task_id, grants.record);
@@ -142,15 +164,23 @@ pub(crate) fn detect_for_server(
         let Ok(cwd) = cap_std::fs::Dir::open_ambient_dir(data, cap_std::ambient_authority()) else {
             return Availability::Unavailable(platform::UNAVAILABLE);
         };
+        let policies = || {
+            #[cfg(target_os = "macos")]
+            return platform::server_policies(profile, home, program);
+            #[cfg(target_os = "linux")]
+            return platform::server_policies(data, temp, home, program);
+        };
+        let cwd = profile
+            .workspace
+            .as_ref()
+            .filter(|grant| grant.use_as_cwd)
+            .map_or(&cwd, |grant| grant.directory);
         let check = |args: &[String]| {
-            platform::server_policies(data, temp, home, program).find_map(|policy| {
-                Sandbox::self_check(policy, &cwd, data, temp, program, true, args)
+            policies().find_map(|policy| {
+                Sandbox::self_check(policy, cwd, data, temp, program, true, args)
             })
         };
-        if platform::server_policies(data, temp, home, program)
-            .next()
-            .is_none()
-        {
+        if policies().next().is_none() {
             return Availability::Unavailable(platform::UNAVAILABLE);
         }
         match check(&["--version".to_owned()]).or_else(|| check(args)) {
@@ -208,6 +238,16 @@ pub(crate) fn preview_for_server(
     home: Option<&Path>,
     program: &Path,
 ) -> Result<&'static str, &'static str> {
+    if profile.workspace.is_some() {
+        workspace_grant_support()?;
+        #[cfg(target_os = "macos")]
+        if platform::server_policies(profile, home, program)
+            .next()
+            .is_none()
+        {
+            return Err(platform::UNAVAILABLE);
+        }
+    }
     #[cfg(windows)]
     {
         let _ = (profile, home);
@@ -735,6 +775,11 @@ struct Scan {
 /// hook setup cannot be protected ([`refusal_reason`] names it).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn scan(workspace: &Path, temp: &Path) -> io::Result<Scan> {
+    scan_root(workspace, temp, false)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn scan_root(workspace: &Path, temp: &Path, protect_all_links: bool) -> io::Result<Scan> {
     use std::{collections::HashMap, os::unix::fs::MetadataExt};
 
     if let Some(reason) = repository_outside(workspace) {
@@ -793,7 +838,7 @@ fn scan(workspace: &Path, temp: &Path) -> io::Result<Scan> {
     // A file whose every name is inside the roots (Cargo's `target` links) changes nothing else.
     result.shared = links
         .into_values()
-        .filter(|(count, names)| (names.len() as u64) < *count)
+        .filter(|(count, names)| protect_all_links || (names.len() as u64) < *count)
         .flat_map(|(_, names)| names)
         .collect();
     if result.shared.len() + result.protected.len() + result.hooks.len() + result.secrets.len()

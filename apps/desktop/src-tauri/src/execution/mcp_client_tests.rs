@@ -424,11 +424,12 @@ fn a_workspace_closed_while_a_caller_waits_to_start_gets_no_server() {
         );
     });
     assert_eq!(service.state(&workspace.id, def.id), ServerState::Stopped);
-    for _ in 0..2 {
-        if let Some((_, stream)) = liveness.accept() {
-            assert!(ended(&stream), "a server outlived the closed workspace");
-        }
-    }
+    assert_eq!(approver.calls.load(SeqCst), 1);
+    liveness.0.set_nonblocking(true).unwrap();
+    assert_eq!(
+        liveness.0.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
     let logs = fs::read_dir(harness.store.grants_dir()).unwrap();
     assert_eq!(logs.count(), 0);
 }
