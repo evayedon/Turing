@@ -228,8 +228,10 @@ impl Liveness {
         self.0.local_addr().unwrap().port().to_string()
     }
 
-    /// The next server's connection and the tag it sent.
-    fn accept(&self) -> (String, TcpStream) {
+    /// The next server's connection and the tag it sent, or `None` when that server had
+    /// already ended: Windows resets a queued connection whose process died (WSAECONNRESET from
+    /// `accept`, or from the tag read), and the reset discards the tag.
+    fn accept(&self) -> Option<(String, TcpStream)> {
         self.0.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + DEADLINE;
         let mut stream = loop {
@@ -239,6 +241,7 @@ impl Liveness {
                     assert!(Instant::now() < deadline, "no server connected");
                     thread::sleep(Duration::from_millis(50));
                 }
+                Err(error) if reset(&error) => return None,
                 Err(error) => panic!("{error}"),
             }
         };
@@ -246,11 +249,31 @@ impl Liveness {
         stream.set_read_timeout(Some(DEADLINE)).unwrap();
         let mut tag = Vec::new();
         let mut byte = [0];
-        while stream.read(&mut byte).unwrap() == 1 && byte[0] != b'\n' {
-            tag.push(byte[0]);
+        loop {
+            match stream.read(&mut byte) {
+                Ok(1) if byte[0] == b'\n' => break,
+                Ok(1) => tag.push(byte[0]),
+                // Closed before the whole tag arrived: the server ended.
+                Ok(_) => return None,
+                Err(error) if reset(&error) => return None,
+                Err(error) => panic!("reading the server's tag: {error}"),
+            }
         }
-        (String::from_utf8(tag).unwrap(), stream)
+        Some((String::from_utf8(tag).unwrap(), stream))
     }
+
+    /// The next server's connection, which must still be live.
+    fn accept_live(&self) -> (String, TcpStream) {
+        self.accept()
+            .expect("the server ended before its connection was accepted")
+    }
+}
+
+fn reset(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+    )
 }
 
 /// Whether the server holding `stream` has ended (its socket closed), without waiting.
@@ -402,8 +425,9 @@ fn a_workspace_closed_while_a_caller_waits_to_start_gets_no_server() {
     });
     assert_eq!(service.state(&workspace.id, def.id), ServerState::Stopped);
     for _ in 0..2 {
-        let (_, stream) = liveness.accept();
-        assert!(ended(&stream), "a server outlived the closed workspace");
+        if let Some((_, stream)) = liveness.accept() {
+            assert!(ended(&stream), "a server outlived the closed workspace");
+        }
     }
     let logs = fs::read_dir(harness.store.grants_dir()).unwrap();
     assert_eq!(logs.count(), 0);
@@ -444,9 +468,10 @@ fn oversized_or_garbage_stdout_fails_the_server_cleanly() {
             ..
         }
     ));
-    let (tag, stream) = liveness.accept();
-    assert_eq!(tag, "garbage");
-    assert!(ended(&stream), "the server process is still running");
+    if let Some((tag, stream)) = liveness.accept() {
+        assert_eq!(tag, "garbage");
+        assert!(ended(&stream), "the server process is still running");
+    }
 }
 
 #[test]
@@ -659,7 +684,7 @@ fn stop_server_stop_workspace_and_stop_all_end_every_process() {
         let ctx = harness.ctx(workspace, &Approver, LONG);
         for def in [&x, &y] {
             block_on(service.connection(&ctx, def)).unwrap();
-            let (tag, stream) = liveness.accept();
+            let (tag, stream) = liveness.accept_live();
             sockets.entry(tag).or_default().push(stream);
         }
     }
