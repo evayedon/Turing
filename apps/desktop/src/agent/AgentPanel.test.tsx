@@ -310,3 +310,29 @@ it("reduces events into the current task phase and measured token count", () => 
     agentReducer(called, { kind: "error", code: "INFERENCE_FAILED" }).error,
   ).toBe("INFERENCE_FAILED");
 });
+
+it("shows the MCP tools and their effective rules in the plan", async () => {
+  render(<AskPanel {...props} />);
+  const user = await start();
+  emit({
+    ...plan,
+    mcpTools: [
+      {
+        function: "m0_search",
+        serverId: "server",
+        server: "Issues",
+        tool: "search",
+        rule: "ask",
+        remote: true,
+        sandboxed: null,
+      },
+    ],
+  });
+  const details = screen.getByText("MCP tools in this plan");
+  await user.click(details);
+  expect(details.closest("details")).toHaveProperty("open", true);
+  expect(screen.getByText("search")).toBeTruthy();
+  expect(details.closest("details")?.textContent).toContain(
+    "Issues · search · Ask",
+  );
+});

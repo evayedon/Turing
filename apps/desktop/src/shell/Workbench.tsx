@@ -802,6 +802,7 @@ export function Workbench() {
                 toggleExpanded={() => layout.toggleExpanded("sidebar")}
               >
                 <ExtensionsPanel
+                  workspaceId={workspaceId}
                   native={explorer.native}
                   changed={refreshExtensions}
                   themes={themes}

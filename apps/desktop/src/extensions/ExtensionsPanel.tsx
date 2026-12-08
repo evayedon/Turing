@@ -3,7 +3,8 @@ import type {
   InstalledExtension,
 } from "@turing/contracts";
 import { FolderPlus, Package } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
+import { McpServersTab } from "./McpServersTab";
 import { extensions } from "./extensions-ipc";
 import "./extensions-panel.css";
 
@@ -18,7 +19,77 @@ const errors: Record<string, string> = {
   INVALID_SOURCE: "Choose a valid extension folder or a new extension version.",
 };
 
+const tabs = ["Extensions", "MCP servers"] as const;
+type Tab = (typeof tabs)[number];
+
 export function ExtensionsPanel({
+  workspaceId,
+  ...props
+}: Parameters<typeof InstalledExtensions>[0] & { workspaceId?: string }) {
+  const [active, setActive] = useState<Tab>("Extensions");
+  const id = useId();
+  return (
+    <>
+      <div className="extensions-tabs" role="tablist" aria-label="Extensions">
+        {tabs.map((tab, index) => (
+          <button
+            key={tab}
+            type="button"
+            role="tab"
+            id={`${id}-tab-${index}`}
+            aria-selected={active === tab}
+            aria-controls={`${id}-panel-${index}`}
+            tabIndex={active === tab ? 0 : -1}
+            onClick={() => setActive(tab)}
+            onKeyDown={(event) => {
+              const next =
+                event.key === "Home"
+                  ? 0
+                  : event.key === "End"
+                    ? tabs.length - 1
+                    : event.key === "ArrowLeft" || event.key === "ArrowRight"
+                      ? 1 - index
+                      : undefined;
+              if (next === undefined) return;
+              event.preventDefault();
+              setActive(tabs[next]);
+              document.getElementById(`${id}-tab-${next}`)?.focus();
+            }}
+          >
+            {tab}
+          </button>
+        ))}
+      </div>
+      <section
+        role="tabpanel"
+        id={`${id}-panel-0`}
+        aria-labelledby={`${id}-tab-0`}
+        hidden={active !== "Extensions"}
+      >
+        {active === "Extensions" && <InstalledExtensions {...props} />}
+      </section>
+      <section
+        role="tabpanel"
+        id={`${id}-panel-1`}
+        aria-labelledby={`${id}-tab-1`}
+        hidden={active !== "MCP servers"}
+      >
+        {active === "MCP servers" &&
+          (props.native && workspaceId ? (
+            <McpServersTab key={workspaceId} workspaceId={workspaceId} />
+          ) : (
+            <p className="panel-message">
+              {props.native
+                ? "Open a folder to manage MCP servers."
+                : "Open Turing Desktop to manage MCP servers."}
+            </p>
+          ))}
+      </section>
+    </>
+  );
+}
+
+function InstalledExtensions({
   native,
   changed,
   themes,

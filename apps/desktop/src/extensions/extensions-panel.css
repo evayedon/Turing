@@ -62,3 +62,125 @@
   border-radius: var(--nebula-radius);
   padding: var(--nebula-s1);
 }
+
+.extensions-tabs {
+  display: flex;
+  gap: var(--nebula-s2);
+  padding-inline: var(--nebula-s3);
+  border-bottom: 1px solid var(--nebula-border);
+}
+.extensions-tabs button {
+  padding: var(--nebula-s2) var(--nebula-s1);
+  border: 0;
+  border-bottom: 2px solid transparent;
+  color: var(--nebula-muted);
+  background: transparent;
+  font-size: var(--nebula-sm);
+}
+.extensions-tabs button[aria-selected="true"] {
+  border-bottom-color: var(--nebula-accent);
+  color: var(--nebula-text);
+}
+.mcp-toolbar {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--nebula-s2);
+}
+.mcp-panel .mcp-primary {
+  background: var(--nebula-active);
+  color: var(--nebula-accent);
+}
+.mcp-panel .quiet-button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--nebula-s1);
+}
+.mcp-secondary {
+  color: var(--nebula-muted);
+}
+.mcp-error {
+  color: var(--nebula-danger);
+}
+.mcp-panel [role="status"]:empty {
+  display: none;
+}
+.mcp-fields,
+.mcp-server-body,
+.mcp-tools {
+  display: grid;
+  gap: var(--nebula-s2);
+  min-inline-size: 0;
+}
+.mcp-fields {
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+.mcp-fields > label {
+  display: grid;
+  gap: var(--nebula-s1);
+}
+.mcp-fields :is(input:not([type="radio"]), select, textarea) {
+  min-width: 0;
+  border: 1px solid var(--nebula-border);
+  border-radius: var(--nebula-radius);
+  padding: var(--nebula-s1) var(--nebula-s2);
+  background: var(--nebula-canvas);
+  color: var(--nebula-text);
+  font: inherit;
+}
+.mcp-fields textarea {
+  resize: vertical;
+}
+.mcp-servers,
+.mcp-tools {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.mcp-servers > li + li,
+.mcp-tools > li + li {
+  border-top: 1px solid var(--nebula-border);
+}
+.mcp-servers > li > details > summary {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--nebula-s2);
+  padding: var(--nebula-s2);
+  cursor: pointer;
+}
+.mcp-servers > li > details > summary::-webkit-details-marker {
+  display: none;
+}
+.mcp-servers > li > details[open] > summary {
+  background: var(--nebula-raised);
+}
+.mcp-server-body {
+  padding: var(--nebula-s2);
+}
+.mcp-server-body h3 {
+  margin: 0;
+  font-size: inherit;
+}
+.mcp-target {
+  color: var(--nebula-muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.mcp-server-body pre {
+  max-height: 10rem;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+.mcp-check,
+.mcp-rules,
+.mcp-rules label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--nebula-s1);
+}
+.mcp-rules {
+  gap: var(--nebula-s2);
+}

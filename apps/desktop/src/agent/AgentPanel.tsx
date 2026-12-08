@@ -261,6 +261,23 @@ function PlanCard({
           ))}
         </ul>
       )}
+      {plan.mcpTools?.length > 0 && (
+        <details>
+          <summary>MCP tools in this plan</summary>
+          <ul>
+            {plan.mcpTools.map((tool) => (
+              <li key={tool.function}>
+                {tool.server} · <code>{tool.tool}</code> ·{" "}
+                {tool.rule === "allow"
+                  ? "Allow"
+                  : tool.rule === "off"
+                    ? "Off"
+                    : "Ask"}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
       <p>
         {plan.limits.modelCalls} model calls · {plan.limits.toolCalls} tool
         calls · {plan.limits.totalTokens.toLocaleString()} tokens ·{" "}

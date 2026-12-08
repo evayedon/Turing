@@ -71,3 +71,26 @@ it("reviews manifest capabilities before it requests native approval", async () 
   expect(extensions.install).toHaveBeenCalledWith("preview");
   expect(changed).toHaveBeenCalledOnce();
 });
+
+it("switches the Extensions and MCP tabs with the keyboard", async () => {
+  const user = userEvent.setup();
+  render(
+    <ExtensionsPanel
+      native={false}
+      changed={vi.fn()}
+      themes={[]}
+      theme=""
+      selectTheme={vi.fn()}
+    />,
+  );
+  const installed = screen.getByRole("tab", { name: "Extensions" });
+  const mcp = screen.getByRole("tab", { name: "MCP servers" });
+  installed.focus();
+  await user.keyboard("{ArrowRight}");
+  expect(document.activeElement).toBe(mcp);
+  expect(mcp.getAttribute("aria-selected")).toBe("true");
+  expect(screen.getByRole("tabpanel", { name: "MCP servers" })).toBeTruthy();
+  await user.keyboard("{Home}");
+  expect(document.activeElement).toBe(installed);
+  expect(installed.getAttribute("aria-selected")).toBe("true");
+});
