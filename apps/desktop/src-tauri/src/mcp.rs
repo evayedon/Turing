@@ -3,6 +3,7 @@
 pub(crate) mod approval;
 pub(crate) mod client;
 pub(crate) mod grants;
+pub(crate) mod import;
 pub(crate) mod redact;
 pub(crate) mod secrets;
 pub(crate) mod store;
@@ -186,6 +187,11 @@ impl McpService {
             return Err(McpError::WorkspaceDenied);
         }
         def.validate()?;
+        // A configured grant must be enforced by the process policy before it is accepted.
+        // Until workspace-aware server profiles are wired up, refuse it on every platform.
+        if def.workspace_access != store::WorkspaceAccess::None {
+            return Err(McpError::GrantUnavailable);
+        }
         let key = (ctx.workspace_id.to_owned(), def.id);
         let gate = Arc::clone(lock(&self.starts).entry(key.clone()).or_default());
         let _start = gate.lock().await;
