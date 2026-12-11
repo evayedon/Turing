@@ -158,12 +158,16 @@ fn owner_alive(dir: &Path, session: &str) -> bool {
 }
 
 /// When `pid` started, so a recorded pid that the OS has since reused is never signalled.
+/// Linux counts the start time from boot, so it is qualified by the boot id: after a reboot,
+/// a reused pid with the same start tick is not mistaken for the recorded process.
 #[cfg(target_os = "linux")]
 fn process_start(pid: u32) -> Option<String> {
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // Field 22 (starttime); the command name in field 2 may hold spaces, so count after ')'.
     let fields = &stat[stat.rfind(')')? + 1..];
-    fields.split_whitespace().nth(19).map(str::to_owned)
+    let started = fields.split_whitespace().nth(19)?;
+    Some(format!("{}/{started}", boot.trim()))
 }
 
 #[cfg(target_os = "macos")]
@@ -346,6 +350,23 @@ fn recover_with(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_linux_start_record_from_another_boot_is_not_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let current = super::process_start(pid).unwrap();
+        let (boot, started) = current.split_once('/').unwrap();
+        assert!(!boot.is_empty() && !started.is_empty() && !boot.contains(' '));
+        let record = dir.path().join("record");
+        std::fs::write(&record, format!("{pid} {current}")).unwrap();
+        assert_eq!(super::running(&record), Some(pid));
+        // Same pid and start tick, recorded on an earlier boot.
+        let other = format!("{pid} 00000000-0000-0000-0000-000000000000/{started}");
+        std::fs::write(&record, other).unwrap();
+        assert_eq!(super::running(&record), None);
+    }
+
     use super::*;
 
     #[test]
