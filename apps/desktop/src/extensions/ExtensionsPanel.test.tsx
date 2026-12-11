@@ -94,3 +94,22 @@ it("switches the Extensions and MCP tabs with the keyboard", async () => {
   expect(document.activeElement).toBe(installed);
   expect(installed.getAttribute("aria-selected")).toBe("true");
 });
+
+it("offers to open a folder when the MCP tab has no workspace", async () => {
+  vi.mocked(extensions.list).mockResolvedValue([]);
+  const openFolder = vi.fn();
+  const user = userEvent.setup();
+  render(
+    <ExtensionsPanel
+      native
+      openFolder={openFolder}
+      changed={vi.fn()}
+      themes={[]}
+      theme=""
+      selectTheme={vi.fn()}
+    />,
+  );
+  await user.click(screen.getByRole("tab", { name: "MCP servers" }));
+  await user.click(screen.getByRole("button", { name: "Open Folder…" }));
+  expect(openFolder).toHaveBeenCalledOnce();
+});

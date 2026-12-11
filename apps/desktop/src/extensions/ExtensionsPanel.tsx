@@ -24,8 +24,12 @@ type Tab = (typeof tabs)[number];
 
 export function ExtensionsPanel({
   workspaceId,
+  openFolder,
   ...props
-}: Parameters<typeof InstalledExtensions>[0] & { workspaceId?: string }) {
+}: Parameters<typeof InstalledExtensions>[0] & {
+  workspaceId?: string;
+  openFolder?: () => void;
+}) {
   const [active, setActive] = useState<Tab>("Extensions");
   const id = useId();
   return (
@@ -77,11 +81,22 @@ export function ExtensionsPanel({
         {active === "MCP servers" &&
           (props.native && workspaceId ? (
             <McpServersTab key={workspaceId} workspaceId={workspaceId} />
+          ) : props.native ? (
+            <div className="panel-message">
+              <p>Open a folder to manage MCP servers.</p>
+              {openFolder && (
+                <button
+                  className="quiet-button"
+                  type="button"
+                  onClick={openFolder}
+                >
+                  <FolderPlus size={14} aria-hidden="true" /> Open Folder…
+                </button>
+              )}
+            </div>
           ) : (
             <p className="panel-message">
-              {props.native
-                ? "Open a folder to manage MCP servers."
-                : "Open Turing Desktop to manage MCP servers."}
+              Open Turing Desktop to manage MCP servers.
             </p>
           ))}
       </section>

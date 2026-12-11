@@ -184,3 +184,7 @@
 .mcp-rules {
   gap: var(--nebula-s2);
 }
+
+.extensions-tabs ~ [role="tabpanel"] .panel-message > p {
+  margin: 0 0 var(--nebula-s2);
+}

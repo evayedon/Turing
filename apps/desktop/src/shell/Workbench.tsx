@@ -803,6 +803,7 @@ export function Workbench() {
               >
                 <ExtensionsPanel
                   workspaceId={workspaceId}
+                  openFolder={openFolder}
                   native={explorer.native}
                   changed={refreshExtensions}
                   themes={themes}
