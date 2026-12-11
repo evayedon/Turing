@@ -1,4 +1,5 @@
 use super::{prompt, Error, Event, Passage};
+use crate::memory::MemorySection;
 use reqwest::header::HeaderValue;
 use serde::Deserialize;
 use tauri::{ipc::Channel, WebviewWindow};
@@ -82,6 +83,7 @@ pub(super) fn prepare(
     partial: &mut bool,
     selected: bool,
 ) -> Result<String, Error> {
+    // Memory travels in its own message with its own 24 KiB cap, so it is not counted here.
     loop {
         let payload = prompt(question, conventions, passages, selected);
         if payload.len() <= CLOUD_BYTES {
@@ -100,15 +102,14 @@ pub(super) async fn approve(
     window: &WebviewWindow,
     events: &Channel<Event>,
     payload: String,
-    question: &str,
-    conventions: Option<&str>,
+    bytes: usize,
+    review: String,
     passages: &[Passage],
     check: &impl Fn() -> Result<(), Error>,
 ) -> Result<String, Error> {
     events
-        .send(approval_event(passages, payload.len()))
+        .send(approval_event(passages, bytes))
         .map_err(|_| Error::Cancelled)?;
-    let review = review(question, conventions, passages, payload.len());
     let window = window.clone();
     approved_payload(payload, review, check, |preview| async move {
         tauri::async_runtime::spawn_blocking(move || {
@@ -145,7 +146,13 @@ fn approval_event(passages: &[Passage], bytes: usize) -> Event {
     }
 }
 
-fn review(question: &str, conventions: Option<&str>, passages: &[Passage], bytes: usize) -> String {
+pub(super) fn review(
+    question: &str,
+    conventions: Option<&str>,
+    memory: Option<&MemorySection>,
+    passages: &[Passage],
+    bytes: usize,
+) -> String {
     let clip = |text: &str| {
         let mut clipped: String = text.chars().take(REVIEW_TEXT_CHARS).collect();
         if clipped.len() < text.len() {
@@ -154,7 +161,7 @@ fn review(question: &str, conventions: Option<&str>, passages: &[Passage], bytes
         dialog_text(&clipped)
     };
     let mut review = format!(
-        "OpenRouter ({MODEL}) and its hosting provider will receive the question, the full text of the workspace lines listed below, and any saved conventions. Providers that store or train on request data are excluded. This approval applies to one request ({} KB, ≈{} input tokens (estimate)).\n\nQuestion: {}",
+        "OpenRouter ({MODEL}) and its hosting provider will receive the question, the full text of the workspace lines listed below, any saved conventions and any project memory. Providers that store or train on request data are excluded. This approval applies to one request ({} KB, ≈{} input tokens (estimate)).\n\nQuestion: {}",
         bytes.div_ceil(1024),
         estimated_tokens(bytes),
         clip(question)
@@ -162,6 +169,14 @@ fn review(question: &str, conventions: Option<&str>, passages: &[Passage], bytes
     if let Some(conventions) = conventions {
         review.push_str("\nConventions: ");
         review.push_str(&clip(conventions));
+    }
+    if let Some(memory) = memory {
+        // Listed in full: the developer approves exactly the text that is sent.
+        review.push_str(&format!(
+            "\nProject memory (brief and {} lessons): {}",
+            memory.lesson_ids.len(),
+            dialog_text(&memory.text)
+        ));
     }
     if passages.is_empty() {
         review.push_str("\n\nNo workspace lines are included.");
@@ -258,7 +273,7 @@ mod tests {
         assert!(payload.len() <= CLOUD_BYTES);
         assert!(partial);
         assert_eq!(passages.len(), 3);
-        let review = review("50% <done>", Some("Tabs"), &passages, payload.len());
+        let review = review("50% <done>", Some("Tabs"), None, &passages, payload.len());
         assert!(review.contains("Question: 50\\u{25} \\u{3c}done\\u{3e}"));
         assert!(review.contains("Conventions: Tabs"));
         assert!(review.contains("Providers that store or train on request data are excluded."));
@@ -290,13 +305,45 @@ mod tests {
         assert!(partial);
         assert_eq!(passages[0].source.relative_path, "src/chosen.rs");
         assert!(payload.contains(r#"{"endLine":12,"file":"src/chosen.rs","id":1"#));
-        assert!(review("Why?", None, &passages, payload.len()).contains("• src/chosen.rs:1–12"));
+        assert!(
+            review("Why?", None, None, &passages, payload.len()).contains("• src/chosen.rs:1–12")
+        );
 
         // JSON escaping doubles quotes, so this 16 KiB selection cannot fit by itself.
         let mut passages = vec![passage("src/chosen.rs", "\"".repeat(16 * 1024))];
         assert_eq!(
             prepare("Why?", None, &mut passages, &mut false, true),
             Err(Error::CloudQuestionTooLong)
+        );
+        assert_eq!(passages.len(), 1);
+    }
+
+    #[test]
+    fn the_cloud_review_lists_project_memory() {
+        let section = MemorySection {
+            text: "Project memory approved.\n\n- Use 50% <tabs>.".into(),
+            brief_version: 2,
+            lesson_ids: vec![uuid::Uuid::nil()],
+        };
+        let review = review("Why?", None, Some(&section), &[], 10);
+        assert!(review.contains("Project memory (brief and 1 lessons): Project memory approved."));
+        assert!(review.contains(r"Use 50\u{25} \u{3c}tabs\u{3e}."));
+        assert!(!super::review("Why?", None, None, &[], 1).contains("Project memory"));
+    }
+
+    #[test]
+    fn memory_does_not_change_the_cloud_budget() {
+        // A selection just under the v0.4 cap still fits however escape-heavy the memory is.
+        let mut passages = vec![passage("src/chosen.rs", "y".repeat(16 * 1024))];
+        let baseline = prepare("Why?", None, &mut passages, &mut false, true).unwrap();
+        assert!(baseline.len() <= CLOUD_BYTES && baseline.len() > CLOUD_BYTES - 8 * 1024);
+        let memory = "\"\n".repeat(12 * 1024);
+        assert_eq!(
+            crate::ask::request_messages(Some(&memory), &baseline)
+                .iter()
+                .map(|m| m["role"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["system", "system", "user"]
         );
         assert_eq!(passages.len(), 1);
     }

@@ -144,7 +144,7 @@ impl MemoryStore {
         let root = app_local_data.join("memory").join(memory_id.to_string());
         let store = Self { root, log_cap };
         store.require_root()?;
-        for dir in ["lessons", "proposals"] {
+        for dir in ["lessons", "proposals", "turns"] {
             private_dir(&store.root.join(dir)).map_err(|_| MemoryError::Io)?;
         }
         Ok(store)
@@ -210,6 +210,34 @@ impl MemoryStore {
             proposals: self.proposals()?,
             history: self.history()?,
         })
+    }
+
+    /// Version, brief and lessons read together after recovery, under the lock.
+    pub(crate) fn prompt_inputs(&self) -> Result<(u64, Brief, Vec<Lesson>)> {
+        let _guard = guard();
+        self.reconcile()?;
+        Ok((self.version()?, self.brief()?, self.lessons()?))
+    }
+
+    /// Writes `turns/<id>.json` after recovery and keeps the newest `keep` files.
+    pub(super) fn write_turn(&self, id: Uuid, body: &[u8], keep: usize) -> Result<()> {
+        let _guard = guard();
+        self.reconcile()?;
+        let dir = self.root.join("turns");
+        private_dir(&dir).map_err(|_| MemoryError::Io)?;
+        atomic_write(&dir, &format!("{id}.json"), body).map_err(|_| MemoryError::Io)?;
+        let mut files: Vec<_> = fs::read_dir(&dir)
+            .map_err(|_| MemoryError::Io)?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .collect();
+        files.sort();
+        let extra = files.len().saturating_sub(keep);
+        for (_, path) in files.into_iter().take(extra) {
+            let _ = fs::remove_file(path);
+        }
+        Ok(())
     }
 
     pub(crate) fn version(&self) -> Result<u64> {

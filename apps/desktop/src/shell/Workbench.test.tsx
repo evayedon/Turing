@@ -247,6 +247,8 @@ describe("workbench panels", () => {
           sources: [source],
           indexCoverage: "complete",
           indexFreshness: "current",
+          turnId: "turn-1",
+          memory: null,
         });
       }
     });

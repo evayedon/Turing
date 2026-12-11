@@ -528,6 +528,7 @@ const agentEventShapes = {
     verification: "required",
     sandboxed: "nullable",
     summary: "nullable",
+    memory: "nullable",
   }),
   finished: shape<Extract<AgentEvent, { kind: "finished" }>>()({
     kind: { values: ["finished"] },

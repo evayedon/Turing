@@ -11,7 +11,7 @@ use crate::windows::{workbench, Resources};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
@@ -355,7 +355,7 @@ fn app_data(window: &WebviewWindow) -> Result<PathBuf, AgentError> {
 }
 
 fn workspace_identity(
-    resources: &Resources,
+    resources: &crate::windows::Resources,
     owner: &str,
     workspace: &str,
 ) -> Result<String, AgentError> {
@@ -459,6 +459,13 @@ pub(crate) async fn agent_start(
             )),
             None => Box::new(NoMcp),
         };
+        let memory = agent_memory(
+            &resources,
+            owner,
+            &request.workspace_id,
+            &data,
+            request.task.trim(),
+        );
         tauri::async_runtime::block_on(run_task(TaskContext {
             task_id,
             owner,
@@ -472,10 +479,36 @@ pub(crate) async fn agent_start(
             approver: &approver,
             verifier: &mut verifier,
             mcp: mcp.as_ref(),
+            memory,
         }))
     })
     .await
     .map_err(|_| AgentError::InferenceFailed)?
+}
+
+/// The bound project memory for this task, or `None`: a broken memory never blocks the agent.
+fn agent_memory(
+    resources: &crate::windows::Resources,
+    owner: &str,
+    workspace_id: &str,
+    data: &Path,
+    task: &str,
+) -> Option<crate::memory::MemorySection> {
+    let key = {
+        let registry = resources.workspace.registry().ok()?;
+        crate::drafts::approved(&registry, owner, workspace_id)
+            .ok()?
+            .0
+    };
+    let store = crate::memory::for_workspace(data, &key)?;
+    let read = |path: &str| {
+        let registry = resources.workspace.registry().ok()?;
+        registry
+            .read(owner, workspace_id, path)
+            .ok()
+            .map(|f| f.content)
+    };
+    crate::memory::section_for(&store, task, &[], &read)
 }
 
 #[tauri::command]

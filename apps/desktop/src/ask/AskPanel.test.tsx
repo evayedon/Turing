@@ -88,6 +88,8 @@ describe("Ask panel", () => {
       sources: [source],
       indexCoverage: "partial",
       indexFreshness: "stale",
+      turnId: "turn-1",
+      memory: null,
     });
     const citation = screen.getByRole("button", {
       name: "Source 1: src/workspace.rs:3–8",
@@ -169,6 +171,8 @@ describe("Ask panel", () => {
       sources: [],
       indexCoverage: "complete",
       indexFreshness: "current",
+      turnId: "turn-1",
+      memory: null,
       usage: { inputTokens: 41, outputTokens: 9 },
     });
     expect(
@@ -194,6 +198,8 @@ describe("Ask panel", () => {
         sources: [],
         indexCoverage: "complete",
         indexFreshness: "current",
+        turnId: "turn-1",
+        memory: null,
       });
     };
     await submit("First question");
@@ -294,6 +300,8 @@ describe("Ask panel", () => {
       sources: [],
       indexCoverage: "complete",
       indexFreshness: "current",
+      turnId: "turn-1",
+      memory: null,
     });
     await submit("Second question");
     deliver({ kind: "delta", text: "Use this:\n```rust\nfn main() {}\n```" });
@@ -434,6 +442,8 @@ describe("Ask panel", () => {
       sources: [],
       indexCoverage: "complete",
       indexFreshness: "current",
+      turnId: "turn-1",
+      memory: null,
     });
     expect(
       screen.getByText("Answered by Qwen3-Coder via OpenRouter (cloud)"),
@@ -447,6 +457,8 @@ describe("Ask panel", () => {
         sources: [],
         indexCoverage: "complete",
         indexFreshness: "current",
+        turnId: "turn-1",
+        memory: null,
         usage: { inputTokens, outputTokens },
       });
     const budgetKey = "turing:ask-cloud-budget:v1";

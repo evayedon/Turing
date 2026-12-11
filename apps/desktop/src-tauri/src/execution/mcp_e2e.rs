@@ -254,6 +254,7 @@ impl<'a> Run<'a> {
             approver: panel,
             verifier: &mut verifier,
             mcp: &mcp,
+            memory: None,
         }));
         (result, script.requests())
     }

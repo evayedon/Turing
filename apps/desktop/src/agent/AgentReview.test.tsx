@@ -24,6 +24,7 @@ const review: Review = {
   ],
   untrackedChanges: ["snap.txt"],
   gitWarnings: [],
+  memory: null,
   verification: { status: "failed", exitCode: 1, timedOut: false },
 };
 

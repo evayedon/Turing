@@ -17,6 +17,7 @@ use crate::{
         sandbox::{self, Availability, Sandbox, TaskGrants},
         ExecutionError,
     },
+    memory::{MemorySection, MemoryUse},
     workspace::{
         search::{self, FileFingerprints},
         Registry, WorkspaceService,
@@ -231,6 +232,8 @@ pub(crate) struct TaskContext<'a> {
     pub approver: &'a dyn Approver,
     pub verifier: &'a mut dyn Verifier,
     pub mcp: &'a dyn McpHost,
+    /// The project memory for this task, built by the caller; `None` sends the v0.4 messages.
+    pub memory: Option<MemorySection>,
 }
 
 struct Task<'a> {
@@ -252,6 +255,10 @@ struct Task<'a> {
     mcp: McpToolset,
     /// MCP functions whose tool the server removed during the task.
     mcp_gone: HashSet<String>,
+    /// Which memory this task has sent to the model, brief version and lesson IDs.
+    memory_used: Option<MemoryUse>,
+    /// Follow-up lessons already in `messages` but not yet sent to the model.
+    pending_memory: Vec<Uuid>,
 }
 
 pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
@@ -277,10 +284,12 @@ pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
         limits.model_calls = limits.model_calls.min(scope.max_calls);
         limits.total_tokens = limits.total_tokens.min(scope.max_tokens);
     }
-    let messages = vec![
-        json!({"role":"system","content":model::SYSTEM_PROMPT}),
-        json!({"role":"user","content":ctx.request}),
-    ];
+    let mut messages = vec![json!({"role":"system","content":model::SYSTEM_PROMPT})];
+    if let Some(memory) = &ctx.memory {
+        messages.push(json!({"role":"system","content":memory.text}));
+    }
+    messages.push(json!({"role":"user","content":ctx.request}));
+    let memory_used = ctx.memory.as_ref().map(MemorySection::used);
     let client = model::client(ctx.cloud.is_some())?;
     let mut task = Task {
         ctx,
@@ -299,6 +308,8 @@ pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
         git_warnings: Vec::new(),
         mcp,
         mcp_gone: HashSet::new(),
+        memory_used,
+        pending_memory: Vec::new(),
     };
     task.emit(AgentEvent::Planning)?;
     let plan = match task.run_phase(&client, None).await {
@@ -498,6 +509,9 @@ impl Task<'_> {
         {
             return Err(ReviewReason::Limit { limit: "tokens" });
         }
+        if let Some(used) = &mut self.memory_used {
+            used.lesson_ids.append(&mut self.pending_memory);
+        }
         let completion = ask::interruptible(
             model::complete(client, &self.ctx.endpoint, &self.messages, schema),
             &|| self.check(),
@@ -565,6 +579,7 @@ impl Task<'_> {
                     .and_then(argv::detect_test_command)
             })
         });
+        let planned_files = plan.files.clone();
         let plan = PlanView {
             summary: plan.summary,
             steps: plan.steps,
@@ -591,6 +606,7 @@ impl Task<'_> {
             crate::drafts::approved(&registry, self.ctx.owner, self.ctx.workspace_id)
                 .map_err(|_| AgentError::WorkspaceDenied)?
         };
+        let followup = self.memory_followup(&identity, &planned_files);
         let mut checkpoint =
             Checkpoint::create(self.ctx.app_data, self.ctx.task_id, identity, display)
                 .map_err(|_| AgentError::CheckpointIo)?;
@@ -626,6 +642,12 @@ impl Task<'_> {
                 network: self.network,
                 sandbox,
             })?;
+            if let Some(section) = followup {
+                self.messages
+                    .push(json!({"role":"system","content":section.text}));
+                // Credited in `next_completion`, once the request carrying it is sent.
+                self.pending_memory = section.lesson_ids;
+            }
             self.messages.push(json!({"role":"user","content":json!({
                 "status":"approved", "verification":self.verification, "network":self.network,
                 "instruction":"Execute the approved plan using tools."
@@ -691,6 +713,19 @@ impl Task<'_> {
         } else {
             Err(AgentError::RollbackIncomplete)
         }
+    }
+
+    /// Lessons scoped to the planned files that the model has not seen yet. A broken
+    /// memory sends nothing.
+    fn memory_followup(&self, key: &str, files: &[String]) -> Option<MemorySection> {
+        let used = self.memory_used.as_ref()?;
+        let store = crate::memory::for_workspace(self.ctx.app_data, key)?;
+        let read = |path: &str| {
+            let registry = self.registry().ok()?;
+            let file = registry.read(self.ctx.owner, self.ctx.workspace_id, path);
+            file.ok().map(|f| f.content)
+        };
+        crate::memory::followup_for(&store, self.ctx.request, files, &used.lesson_ids, &read)
     }
 
     fn release(&mut self, checkpoint: &Checkpoint) -> Result<(), AgentError> {
@@ -785,6 +820,7 @@ impl Task<'_> {
             verification,
             sandboxed: self.latest_test.as_ref().map(|outcome| outcome.sandboxed),
             summary,
+            memory: self.memory_used.clone(),
         })
     }
 

@@ -293,6 +293,7 @@ it("renders supervised activity and announces a stopped task", async () => {
     files: [],
     untrackedChanges: [],
     gitWarnings: [],
+    memory: null,
     verification: { status: "notRun" },
     sandboxed: null,
     summary: null,

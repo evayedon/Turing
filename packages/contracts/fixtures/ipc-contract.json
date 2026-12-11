@@ -814,7 +814,11 @@
           "timedOut": true
         },
         "sandboxed": true,
-        "summary": null
+        "summary": null,
+        "memory": {
+          "briefVersion": 3,
+          "lessonIds": ["00000000-0000-0000-0000-000000000000"]
+        }
       },
       {
         "kind": "finished",

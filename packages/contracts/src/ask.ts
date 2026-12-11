@@ -41,6 +41,9 @@ export type AskEvent =
       sources: AskSource[];
       indexCoverage: "complete" | "partial";
       indexFreshness: "current" | "stale";
+      /** Names this turn's record of the memory it used. */
+      turnId: string;
+      memory: { briefVersion: number; lessonIds: string[] } | null;
       usage?: { inputTokens: number; outputTokens: number };
     }
   | { kind: "cancelled" };

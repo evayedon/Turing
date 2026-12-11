@@ -1,6 +1,7 @@
 use super::*;
 use crate::agent::mcp::NoMcp;
 use crate::ask::fake_server::Script;
+use crate::memory::MemorySection;
 use std::{
     collections::{BTreeMap, VecDeque},
     fs,
@@ -222,6 +223,7 @@ struct Fixture {
     service: Arc<WorkspaceService>,
     id: String,
     task: Uuid,
+    memory: Mutex<Option<MemorySection>>,
 }
 
 impl Fixture {
@@ -245,7 +247,51 @@ impl Fixture {
             service,
             id,
             task: Uuid::new_v4(),
+            memory: Mutex::new(None),
         }
+    }
+
+    /// Binds a memory to this workspace with the given lessons (text, scoped paths) and
+    /// sets the task's initial section, built the way `agent_start` builds it.
+    fn bind_memory(&self, lessons: &[(&str, &[&str])]) -> Vec<Uuid> {
+        use crate::memory::{
+            model::{Lesson, LessonKind, LessonSource, LessonStatus, Scope},
+            store::{Actor, MemoryStore},
+        };
+        let key = {
+            let registry = self.service.registry().unwrap();
+            crate::drafts::approved(&registry, OWNER, &self.id)
+                .unwrap()
+                .0
+        };
+        let id = crate::memory::identity::create(self.app_data.path(), &key, None, None).unwrap();
+        let store = MemoryStore::open(self.app_data.path(), id).unwrap();
+        let mut ids = Vec::new();
+        for (version, (text, paths)) in lessons.iter().enumerate() {
+            let lesson = Lesson {
+                id: Uuid::new_v4(),
+                kind: LessonKind::Rule,
+                text: (*text).into(),
+                scope: Scope {
+                    paths: paths.iter().map(|p| (*p).into()).collect(),
+                    symbols: vec![],
+                },
+                evidence: vec![],
+                weight: 0,
+                status: LessonStatus::Active,
+                source: LessonSource::Hand,
+                created: 1,
+                updated: 1,
+            };
+            store
+                .save_lesson(version as u64, &lesson, Actor::Developer)
+                .unwrap();
+            ids.push(lesson.id);
+        }
+        let store = crate::memory::for_workspace(self.app_data.path(), &key).unwrap();
+        *self.memory.lock().unwrap() =
+            crate::memory::section_for(&store, "Do the task", &[], &|_| None);
+        ids
     }
 
     fn run(
@@ -303,6 +349,7 @@ impl Fixture {
             approver: stub,
             verifier,
             mcp,
+            memory: self.memory.lock().unwrap().take(),
         }))
     }
 
@@ -2100,4 +2147,115 @@ mod mcp {
         assert_eq!(mcp_calls(&events)[0]["outcome"]["truncated"], false);
         assert_eq!(mcp_calls(&events)[1]["outcome"]["truncated"], true);
     }
+}
+
+fn sent_messages(body: &str) -> Vec<Value> {
+    let body: Value = serde_json::from_str(body).unwrap();
+    body["messages"].as_array().unwrap().clone()
+}
+
+#[test]
+fn memory_is_sent_as_a_separate_system_message_after_the_policy() {
+    let fixture = Fixture::new(&[("a.txt", "a\n")]);
+    let ids = fixture.bind_memory(&[("Prefer small functions.", &[])]);
+    let stub = Stub::default();
+    let (result, requests) = fixture.run(
+        vec![plan(None), finish()],
+        &stub,
+        &mut FakeVerifier::new(true, &[]),
+    );
+    assert_eq!(result, Ok(()));
+    let messages = sent_messages(&requests[0]);
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[0]["content"], model::SYSTEM_PROMPT);
+    assert_eq!(messages[1]["role"], "system");
+    let memory = messages[1]["content"].as_str().unwrap();
+    assert!(memory.starts_with(crate::memory::MEMORY_HEADER));
+    assert!(memory.contains("Prefer small functions."));
+    assert_eq!(messages[2]["role"], "user");
+    assert_eq!(messages[2]["content"], "Do the task");
+    let events = stub.events();
+    let used = &review(&events)["memory"];
+    assert_eq!(used["lessonIds"], json!([ids[0]]));
+    assert_eq!(used["briefVersion"], 1);
+}
+
+#[test]
+fn planned_files_add_their_lessons_once() {
+    let fixture = Fixture::new(&[("src/a.rs", "fn a() {}\n")]);
+    let ids = fixture.bind_memory(&[
+        ("General rule.", &[]),
+        ("Rule for a.", &["src/a.rs"]),
+        ("Rule for b.", &["src/b.rs"]),
+    ]);
+    let stub = Stub::default();
+    let plan_a = one(
+        "submit_plan",
+        json!({"summary":"s","steps":["s"],"files":["src/a.rs"]}),
+    );
+    let (result, requests) = fixture.run(
+        vec![plan_a, one("list_files", json!({})), finish()],
+        &stub,
+        &mut FakeVerifier::new(true, &[]),
+    );
+    assert_eq!(result, Ok(()));
+    let first = sent_messages(&requests[0]);
+    assert!(!first[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Rule for a."));
+    let last = sent_messages(requests.last().unwrap());
+    let memory: Vec<_> = last
+        .iter()
+        .filter(|m| {
+            m["role"] == "system"
+                && m["content"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(crate::memory::MEMORY_HEADER)
+        })
+        .collect();
+    assert_eq!(memory.len(), 2);
+    let followup = memory[1]["content"].as_str().unwrap();
+    assert!(followup.contains("Rule for a."));
+    assert!(!followup.contains("General rule.") && !followup.contains("Rule for b."));
+    assert_eq!(requests.last().unwrap().matches("Rule for a.").count(), 1);
+    let events = stub.events();
+    let used = &review(&events)["memory"]["lessonIds"];
+    assert_eq!(used, &json!([ids[0], ids[1]]));
+}
+
+#[test]
+fn no_memory_sends_the_v0_4_messages_unchanged() {
+    let fixture = Fixture::new(&[("a.txt", "a\n")]);
+    let stub = Stub::default();
+    let (result, requests) = fixture.run(
+        vec![plan(None), finish()],
+        &stub,
+        &mut FakeVerifier::new(true, &[]),
+    );
+    assert_eq!(result, Ok(()));
+    let messages = sent_messages(&requests[0]);
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["content"], model::SYSTEM_PROMPT);
+    assert_eq!(messages[1]["role"], "user");
+    assert!(review(&stub.events())["memory"].is_null());
+}
+
+#[test]
+fn followup_lessons_are_not_credited_when_no_request_carries_them() {
+    let fixture = Fixture::new(&[("src/a.rs", "fn a() {}\n")]);
+    let ids = fixture.bind_memory(&[("General rule.", &[]), ("Rule for a.", &["src/a.rs"])]);
+    let stub = Stub::default();
+    // Planning uses the whole call budget, so execution never sends the follow-up.
+    let plan_a = one(
+        "submit_plan",
+        json!({"summary":"s","steps":["s"],"files":["src/a.rs"],"limits":{"modelCalls":1}}),
+    );
+    let (result, requests) = fixture.run(vec![plan_a], &stub, &mut FakeVerifier::new(true, &[]));
+    assert_eq!(result, Ok(()));
+    assert_eq!(requests.len(), 1);
+    let events = stub.events();
+    assert_eq!(review(&events)["reason"]["kind"], "limit");
+    assert_eq!(review(&events)["memory"]["lessonIds"], json!([ids[0]]));
 }

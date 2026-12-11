@@ -5,8 +5,16 @@ pub mod identity;
 pub mod model;
 mod section;
 pub mod store;
+pub mod turns;
 
+use identity::Resolution;
+use section::{build, paths_in, SectionInput, MAX_FILE_TEXT_BYTES};
 use serde::Serialize;
+use std::path::Path;
+use store::MemoryStore;
+use uuid::Uuid;
+
+pub(crate) use section::{MemorySection, MEMORY_HEADER};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -20,6 +28,93 @@ pub enum MemoryError {
     ApprovalDeclined,
     NotBound,
     Io,
+}
+
+/// What a turn or task used, as reported to the developer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MemoryUse {
+    pub brief_version: u64,
+    pub lesson_ids: Vec<Uuid>,
+}
+
+impl MemorySection {
+    pub(crate) fn used(&self) -> MemoryUse {
+        MemoryUse {
+            brief_version: self.brief_version,
+            lesson_ids: self.lesson_ids.clone(),
+        }
+    }
+}
+
+/// The memory bound to this workspace key. `Offer` and `Unbound` serve nothing, and
+/// any error is swallowed: a broken memory must never block Agent or Ask.
+pub(crate) fn for_workspace(app_local_data: &Path, key: &str) -> Option<MemoryStore> {
+    match identity::resolve(app_local_data, key, None) {
+        Ok(Resolution::Bound(id)) => MemoryStore::open(app_local_data, id).ok(),
+        _ => None,
+    }
+}
+
+/// Reads the store and builds the section for `request`. `files` are workspace-relative
+/// paths already in the context; `read` is the caller's authorized workspace read, and
+/// anything over `MAX_FILE_TEXT_BYTES` is ignored. Symbols come from the request text
+/// and file contents only.
+pub(crate) fn section_for(
+    store: &MemoryStore,
+    request: &str,
+    files: &[String],
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<MemorySection> {
+    let (version, brief, lessons) = store.prompt_inputs().ok()?;
+    let mut paths = paths_in(request);
+    for f in files {
+        if !paths.contains(f) {
+            paths.push(f.clone());
+        }
+    }
+    let file_text = |p: &str| read(p).filter(|t| t.len() <= MAX_FILE_TEXT_BYTES);
+    Some(build(
+        &SectionInput {
+            brief: &brief,
+            lessons: &lessons,
+            request,
+            paths: &paths,
+            symbols: &[],
+            file_text: &file_text,
+        },
+        version,
+    ))
+}
+
+/// Scoped lessons for `files` that were not sent yet, as one follow-up section;
+/// `None` when nothing new matches.
+pub(crate) fn followup_for(
+    store: &MemoryStore,
+    request: &str,
+    files: &[String],
+    sent: &[Uuid],
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<MemorySection> {
+    let (version, _, mut lessons) = store.prompt_inputs().ok()?;
+    lessons.retain(|l| {
+        !sent.contains(&l.id) && !(l.scope.paths.is_empty() && l.scope.symbols.is_empty())
+    });
+    let file_text = |p: &str| read(p).filter(|t| t.len() <= MAX_FILE_TEXT_BYTES);
+    let mut paths = paths_in(request);
+    paths.extend(files.iter().cloned());
+    let section = build(
+        &SectionInput {
+            brief: &model::Brief::default(),
+            lessons: &lessons,
+            request,
+            paths: &paths,
+            symbols: &[],
+            file_text: &file_text,
+        },
+        version,
+    );
+    (!section.lesson_ids.is_empty()).then_some(section)
 }
 
 #[cfg(test)]

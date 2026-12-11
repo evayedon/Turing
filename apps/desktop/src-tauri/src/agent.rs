@@ -250,6 +250,8 @@ pub(crate) struct ReviewView {
     pub verification: Verification,
     pub sandboxed: Option<bool>,
     pub summary: Option<String>,
+    /// The project memory the task used, if any.
+    pub memory: Option<crate::memory::MemoryUse>,
 }
 
 #[derive(Serialize, Clone, PartialEq, Debug)]
@@ -487,6 +489,10 @@ mod contract_tests {
                 },
                 sandboxed: Some(true),
                 summary: None,
+                memory: Some(crate::memory::MemoryUse {
+                    brief_version: 3,
+                    lesson_ids: vec![Uuid::nil()],
+                }),
             }),
             AgentEvent::Finished {
                 outcome: ReviewDecision::RollBack,

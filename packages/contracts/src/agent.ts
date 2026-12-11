@@ -115,6 +115,8 @@ export interface AgentReview {
   verification: AgentVerification;
   sandboxed: boolean | null;
   summary: string | null;
+  /** The project memory the task sent to the model, or null when none was bound. */
+  memory: { briefVersion: number; lessonIds: string[] } | null;
 }
 
 export type AgentReviewDecision = "keep" | "rollBack";
