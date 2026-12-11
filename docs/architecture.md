@@ -1468,3 +1468,62 @@ and managed language servers. Completion waits for the exact edited document
 revision to reach the server, then checks cancellation and capability before
 using the response. Diagnostics, definitions, references, and completions are
 available where the installed server advertises them.
+
+## Project memory (v0.5 Part 1)
+
+Approved project memory (a brief, lessons and proposals) lives under app local
+data, never in the workspace. Each memory has a folder `memory/<uuid>/` holding
+`brief.json`, `lessons/<id>.json`, `proposals/<id>.json`, `turns/<turn>.json`,
+`log.jsonl` and `version`. `memory/bindings.json` maps workspaces to memory
+IDs, records each project's identity, and lists clearing tombstones for
+retired memories so only those folders are ever swept.
+
+A project's identity is its Git root commit plus the folder name. When a
+workspace has no binding but a memory with the same identity exists, the view
+reports an offer. Rust shows a native confirmation before attaching; choosing
+**Start fresh** creates an empty memory instead.
+
+Brief saves, lesson saves and deletes, proposal approval and restore are
+versioned: each new change passes the store the version the caller last saw,
+fails on a mismatch, and appends to `log.jsonl`. Two calls change nothing and
+log nothing: retrying the approval of a proposal already in the log returns
+the current version, and restoring the current version only checks it. Adding
+or dismissing a proposal writes proposal files only, with no version bump or
+log entry. Reconcile runs at the start of every mutation and in snapshot reads;
+it trims a torn log tail and finishes an interrupted last change. A past
+version can be restored while the change made right after it is still in the
+log, so the oldest restorable version is the one before the oldest retained
+entry. Restore applies the inverse of each later change one at a time as new
+logged versions, so an interrupted restore can be retried.
+
+Ask builds a memory section of at most 24 KiB from the brief and the lessons
+scoped to the question. It is sent as its own system message after the Ask
+policy and before the user message. The Agent does the same at task start, and
+may send one extra memory system message after plan approval, for the planned
+files. Ask records a best-effort turn record in `turns/`; the Agent writes no
+turn record and reports the brief version and lesson IDs in its review. Both
+show them under "Used memory".
+
+Import reads `AGENTS.md` or another picked file and turns it into pending
+proposals with flags for risky text. Proposals are persisted immediately, and
+import may create and bind a memory to hold them. The approved brief and
+lessons change only when a proposal is approved. Export writes approved memory
+into `AGENTS.md` between `<!-- turing-memory:start -->` and
+`<!-- turing-memory:end -->` and leaves the rest of the file unchanged. "Draft
+brief" reuses the Ask model route and its per-request cloud consent, and its
+output only becomes proposals.
+
+The 18 `memory_*` commands (state, attach, brief save, lesson save and delete,
+proposal approve and dismiss, history, restore, propose conventions, import
+scan, import, import pick, export preview, export, draft brief, unbind and
+clear) all resolve the workspace through Rust's workspace authorization; a
+frontend workspace ID alone grants nothing.
+
+Known limits:
+
+- Writes are serialized by a process-local lock. Two running app instances can
+  race on the same memory.
+- Directory sync is a no-op on Windows, so a crash there may lose the last
+  write's durability.
+- The editor save path on Windows has a window where the target name is briefly
+  absent (see "Editor saves and conflicts").

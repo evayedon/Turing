@@ -9,6 +9,13 @@ import { AskPanel } from "./AskPanel";
 import { localDay } from "./ask-history";
 import { cancelAsk, cloudCredential, localAskStatus, runAsk } from "./ask-ipc";
 
+vi.mock("../memory/memory-ipc", () => ({
+  memory: {
+    state: vi
+      .fn()
+      .mockResolvedValue({ lessons: [{ id: "l1", text: "Use pnpm" }] }),
+  },
+}));
 vi.mock("./ask-ipc", async (original) => ({
   ...(await original<typeof import("./ask-ipc")>()),
   runAsk: vi.fn(),
@@ -48,6 +55,25 @@ function deliver(event: AskEvent) {
 }
 
 describe("Ask panel", () => {
+  it("shows the memory an answer used", async () => {
+    render(<AskPanel workspaceId="workspace" openSource={vi.fn()} />);
+    await submit("How?");
+    deliver({ kind: "delta", text: "Answer" });
+    deliver({
+      kind: "completed",
+      sources: [],
+      indexCoverage: "complete",
+      indexFreshness: "current",
+      turnId: "turn-1",
+      memory: { briefVersion: 2, lessonIds: ["l1"] },
+    });
+    const user = userEvent.setup();
+    await user.click(screen.getByText("Used memory: 1 lesson · brief v2"));
+    expect(
+      await screen.findByRole("button", { name: "Use pnpm" }),
+    ).toBeTruthy();
+  });
+
   it("streams an answer and reveals versioned sources with coverage and freshness notices", async () => {
     const openSource = vi
       .fn()

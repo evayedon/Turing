@@ -1,4 +1,5 @@
 import { AgentPanel } from "../agent/AgentPanel";
+import { UsedMemory } from "../memory/UsedMemory";
 import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import type { AskEvent, AskLocalStatus, AskSource } from "@turing/contracts";
@@ -86,6 +87,7 @@ type AskPanelProps = {
   dirtyPaths?: string[];
   refreshAgentFile?: (path: string, content: string) => void;
   openFile?: (relativePath: string) => void;
+  openLesson?: (id: string) => void;
 };
 
 const EMPTY_DIRTY_PATHS: string[] = [];
@@ -155,6 +157,7 @@ export function AskPanel(props: AskPanelProps) {
             openFile={props.openFile}
             activeChanged={setAgentBusy}
             refreshFile={props.refreshAgentFile}
+            openLesson={props.openLesson}
           />
         </div>
       )}
@@ -170,6 +173,7 @@ function AskModePanel({
   attachment,
   clearAttachment,
   focusRequest = 0,
+  openLesson,
 }: AskPanelProps) {
   const questionField = useId();
   const modelField = useId();
@@ -588,6 +592,8 @@ function AskModePanel({
                 key={turn.id}
                 turn={turn}
                 latest={turn === latest}
+                workspaceId={workspaceId}
+                openLesson={openLesson}
                 vote={(feedback) => vote(turn, feedback)}
                 openSource={async (source) => {
                   const opened = await openSource(source);
@@ -766,10 +772,14 @@ function AskModePanel({
 function TurnView({
   turn,
   latest,
+  workspaceId,
+  openLesson,
   vote,
   openSource,
 }: {
   turn: Turn;
+  workspaceId: string;
+  openLesson?: (id: string) => void;
   latest: boolean;
   vote: (feedback: AskFeedback) => void;
   openSource: (source: AskSource) => Promise<void>;
@@ -827,6 +837,11 @@ function TurnView({
               {result.indexFreshness === "stale" && (
                 <p>Some source files changed during this answer.</p>
               )}
+              <UsedMemory
+                workspaceId={workspaceId}
+                used={result.memory}
+                openLesson={openLesson}
+              />
               {turn.route && (
                 <p className="ask-route">
                   Answered by{" "}

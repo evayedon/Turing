@@ -538,3 +538,24 @@
 .ask-budget-confirm p {
   margin: 0;
 }
+
+/* Used memory */
+.used-memory {
+  color: var(--nebula-muted);
+  font-size: var(--nebula-xs);
+}
+
+.used-memory ul {
+  display: grid;
+  gap: var(--nebula-s1);
+  margin: var(--nebula-s1) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.used-memory button {
+  max-width: 100%;
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

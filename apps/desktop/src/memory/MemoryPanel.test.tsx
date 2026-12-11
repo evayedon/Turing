@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import type { MemoryView } from "@turing/contracts";
+import type { Lesson, MemoryView } from "@turing/contracts";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -241,4 +241,34 @@ it("closes the export preview on conflict even if the reload fails", async () =>
   ipc.state.mockRejectedValue("IO");
   await userEvent.click(await screen.findByRole("button", { name: "Export" }));
   await waitFor(() => expect(screen.queryByText("# Memory")).toBeNull());
+});
+
+it("refocuses the same lesson on every request, even from another tab", async () => {
+  const lesson: Lesson = {
+    id: "l1",
+    kind: "rule",
+    text: "Use pnpm",
+    scope: { paths: [], symbols: [] },
+    evidence: [],
+    weight: 1,
+    status: "active",
+    source: "hand",
+    created: 1,
+    updated: 1,
+  };
+  ipc.state.mockResolvedValue({ ...view, lessons: [lesson] });
+  const ui = render(
+    <MemoryPanel workspaceId="w" native focusLesson={{ id: "l1", nonce: 1 }} />,
+  );
+  const field = await screen.findByRole("textbox", { name: "Lesson text" });
+  await waitFor(() => expect(document.activeElement).toBe(field));
+  await userEvent.click(screen.getByRole("tab", { name: "History" }));
+  expect(
+    screen.getByRole("tab", { name: "History", selected: true }),
+  ).toBeTruthy();
+  ui.rerender(
+    <MemoryPanel workspaceId="w" native focusLesson={{ id: "l1", nonce: 2 }} />,
+  );
+  const again = await screen.findByRole("textbox", { name: "Lesson text" });
+  await waitFor(() => expect(document.activeElement).toBe(again));
 });

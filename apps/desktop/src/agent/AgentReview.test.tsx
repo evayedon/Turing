@@ -1,14 +1,17 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import type { AgentReview as Review } from "@turing/contracts";
 import { editor } from "../editor/fake-monaco";
 import { AgentReview, RollbackIssues } from "./AgentReview";
 import { agentReviewFile } from "./agent-ipc";
+import { memory } from "../memory/memory-ipc";
+import { memoryChanged } from "../memory/memory-events";
 
 vi.mock("monaco-editor", () => import("../editor/fake-monaco"));
 vi.mock("./agent-ipc", () => ({ agentReviewFile: vi.fn() }));
+vi.mock("../memory/memory-ipc", () => ({ memory: { state: vi.fn() } }));
 
 afterEach(() => {
   cleanup();
@@ -36,7 +39,12 @@ it("loads the checkpoint-backed Monaco diff on demand and disposes it", async ()
     current: "changed content",
   });
   const ui = render(
-    <AgentReview taskId="task" review={review} onDecide={vi.fn()} />,
+    <AgentReview
+      taskId="task"
+      workspaceId="ws"
+      review={review}
+      onDecide={vi.fn()}
+    />,
   );
   expect(agentReviewFile).not.toHaveBeenCalled();
   const user = userEvent.setup();
@@ -61,6 +69,7 @@ it.each([
   render(
     <AgentReview
       taskId="task"
+      workspaceId="ws"
       review={{ ...review, files: [] }}
       onDecide={onDecide}
     />,
@@ -79,7 +88,14 @@ it.each([
 });
 
 it("reports a failed test, a limit and changes outside rollback", () => {
-  render(<AgentReview taskId="task" review={review} onDecide={vi.fn()} />);
+  render(
+    <AgentReview
+      taskId="task"
+      workspaceId="ws"
+      review={review}
+      onDecide={vi.fn()}
+    />,
+  );
   expect(screen.getByText("Tests failed (exit 1)")).toBeTruthy();
   expect(screen.queryByText(/tests passed/i)).toBeNull();
   expect(screen.getByText("Limit reached: toolCalls")).toBeTruthy();
@@ -106,6 +122,7 @@ it("warns about Git or hook files a sandboxed test created", () => {
   render(
     <AgentReview
       taskId="task"
+      workspaceId="ws"
       review={{ ...review, gitWarnings: [".git"] }}
       onDecide={vi.fn()}
     />,
@@ -113,4 +130,64 @@ it("warns about Git or hook files a sandboxed test created", () => {
   const alert = screen.getByRole("alert");
   expect(alert.textContent).toContain("review before running git");
   expect(alert.querySelector("li")?.textContent).toBe(".git");
+});
+
+it("lists the lessons a task used and opens one in the Memory panel", async () => {
+  vi.mocked(memory.state).mockResolvedValue({
+    lessons: [{ id: "l1", text: "Use pnpm" }],
+  } as never);
+  const openLesson = vi.fn();
+  render(
+    <AgentReview
+      taskId="task"
+      workspaceId="ws"
+      review={{
+        ...review,
+        memory: { briefVersion: 3, lessonIds: ["l1", "gone"] },
+      }}
+      openLesson={openLesson}
+      onDecide={vi.fn()}
+    />,
+  );
+  expect(memory.state).not.toHaveBeenCalled();
+  const user = userEvent.setup();
+  await user.click(screen.getByText("Used memory: 2 lessons · brief v3"));
+  await user.click(await screen.findByRole("button", { name: "Use pnpm" }));
+  expect(openLesson).toHaveBeenCalledWith("l1");
+  expect(screen.getByText("(lesson removed)")).toBeTruthy();
+});
+
+it("shows no memory disclosure when none was used", () => {
+  render(
+    <AgentReview
+      taskId="task"
+      workspaceId="ws"
+      review={review}
+      onDecide={vi.fn()}
+    />,
+  );
+  expect(screen.queryByText(/Used memory/)).toBeNull();
+});
+
+it("drops stale lesson text after a memory change, discarding older lookups", async () => {
+  let late: (v: never) => void = () => {};
+  vi.mocked(memory.state)
+    .mockReturnValueOnce(new Promise((r) => (late = r)))
+    .mockResolvedValue({ lessons: [] } as never);
+  render(
+    <AgentReview
+      taskId="task"
+      workspaceId="ws"
+      review={{ ...review, memory: { briefVersion: 1, lessonIds: ["l1"] } }}
+      onDecide={vi.fn()}
+    />,
+  );
+  const user = userEvent.setup();
+  await user.click(screen.getByText(/Used memory/));
+  act(() => void window.dispatchEvent(new Event(memoryChanged)));
+  await act(async () =>
+    late({ lessons: [{ id: "l1", text: "Old text" }] } as never),
+  );
+  expect(await screen.findByText("(lesson removed)")).toBeTruthy();
+  expect(screen.queryByText("Old text")).toBeNull();
 });

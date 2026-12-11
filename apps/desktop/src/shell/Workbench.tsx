@@ -312,6 +312,10 @@ export function Workbench() {
     source: AskSource;
   }>();
   const [askFocus, setAskFocus] = useState(0);
+  const [memoryFocus, setMemoryFocus] = useState<{
+    id: string;
+    nonce: number;
+  }>();
   const previousFocus = useRef<HTMLElement | null>(null);
   const modifier = /Mac/i.test(navigator.platform) ? "⌘" : "Ctrl";
   const shortcut = `${modifier}+Shift+P`;
@@ -827,6 +831,7 @@ export function Workbench() {
                   workspacePath={explorer.workspace?.displayPath}
                   native={explorer.native}
                   openFolder={openFolder}
+                  focusLesson={memoryFocus}
                 />
               </Panel>
             ) : (
@@ -1083,6 +1088,13 @@ export function Workbench() {
               }
               clearAttachment={() => setAskAttachment(undefined)}
               focusRequest={askFocus}
+              openLesson={(id) => {
+                setMemoryFocus((prev) => ({
+                  id,
+                  nonce: (prev?.nonce ?? 0) + 1,
+                }));
+                selectSidebar("memory");
+              }}
               dirtyPaths={agentDirtyPaths}
               refreshAgentFile={(path, content) => {
                 if (explorer.workspace)

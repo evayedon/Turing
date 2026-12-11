@@ -6,7 +6,7 @@ import type {
 } from "@turing/contracts";
 import { useEffect, useId, useRef, useState } from "react";
 import { memory } from "./memory-ipc";
-import type { Act } from "./MemoryPanel";
+import type { Act, LessonFocus } from "./MemoryPanel";
 
 const kinds: LessonKind[] = ["rule", "fact", "correction", "check"];
 const statuses: LessonStatus[] = ["active", "demoted", "archived"];
@@ -25,10 +25,17 @@ export function MemoryLessons({
   view: MemoryView;
   workspaceId: string;
   act: Act;
-  focusLesson?: string;
+  focusLesson?: LessonFocus;
 }) {
   const [kind, setKind] = useState("");
   const [status, setStatus] = useState("");
+  const [seen, setSeen] = useState(focusLesson?.nonce);
+  if (focusLesson?.nonce !== seen) {
+    setSeen(focusLesson?.nonce);
+    // Filters must not hide the lesson being focused.
+    setKind("");
+    setStatus("");
+  }
   const shown = view.lessons.filter(
     (lesson) =>
       (!kind || lesson.kind === kind) && (!status || lesson.status === status),
@@ -68,7 +75,9 @@ export function MemoryLessons({
           lesson={lesson}
           workspaceId={workspaceId}
           act={act}
-          focused={lesson.id === focusLesson}
+          focusNonce={
+            lesson.id === focusLesson?.id ? focusLesson.nonce : undefined
+          }
         />
       ))}
     </div>
@@ -79,12 +88,12 @@ function LessonRow({
   lesson,
   workspaceId,
   act,
-  focused,
+  focusNonce,
 }: {
   lesson: Lesson;
   workspaceId: string;
   act: Act;
-  focused: boolean;
+  focusNonce?: number;
 }) {
   const id = useId();
   const field = useRef<HTMLTextAreaElement>(null);
@@ -92,8 +101,8 @@ function LessonRow({
   const [paths, setPaths] = useState(lesson.scope.paths.join(", "));
   const [symbols, setSymbols] = useState(lesson.scope.symbols.join(", "));
   useEffect(() => {
-    if (focused) field.current?.focus();
-  }, [focused]);
+    if (focusNonce !== undefined) field.current?.focus();
+  }, [focusNonce]);
   const save = (next: Lesson, done: string) =>
     void act(
       (expected) => memory.saveLesson(workspaceId, expected, next),

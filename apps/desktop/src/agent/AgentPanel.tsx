@@ -14,12 +14,14 @@ export function AgentPanel({
   openFile,
   activeChanged,
   refreshFile,
+  openLesson,
 }: {
   workspaceId: string;
   dirtyPaths: string[];
   openFile?: (path: string) => void;
   refreshFile?: (path: string, content: string) => void;
   activeChanged: (busy: boolean) => void;
+  openLesson?: (id: string) => void;
 }) {
   const agent = useAgentTask(workspaceId, dirtyPaths, refreshFile);
   const { state } = agent;
@@ -106,6 +108,8 @@ export function AgentPanel({
         {state.phase === "review" && state.review && state.taskId && (
           <AgentReview
             taskId={state.taskId}
+            workspaceId={workspaceId}
+            openLesson={openLesson}
             review={state.review}
             onDecide={agent.review}
           />

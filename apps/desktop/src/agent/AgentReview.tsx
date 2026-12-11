@@ -8,6 +8,7 @@ import type {
   AgentVerification,
 } from "@turing/contracts";
 import { agentReviewFile } from "./agent-ipc";
+import { UsedMemory } from "../memory/UsedMemory";
 
 const AgentDiff = lazy(() => import("./AgentDiff"));
 
@@ -66,11 +67,15 @@ export function RollbackIssues({
 
 export function AgentReview({
   taskId,
+  workspaceId,
   review,
+  openLesson,
   onDecide,
 }: {
   taskId: string;
+  workspaceId: string;
   review: Review;
+  openLesson?: (id: string) => void;
   onDecide: (decision: AgentReviewDecision) => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false);
@@ -93,6 +98,11 @@ export function AgentReview({
       <h3>Review agent changes</h3>
       <p>{reasonText(review.reason)}</p>
       {review.summary && <p>{review.summary}</p>}
+      <UsedMemory
+        workspaceId={workspaceId}
+        used={review.memory}
+        openLesson={openLesson}
+      />
       <p>
         <strong>{verificationText(review.verification)}</strong>
       </p>

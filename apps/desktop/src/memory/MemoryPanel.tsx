@@ -20,6 +20,9 @@ export type Act = (
   done?: string,
 ) => Promise<boolean>;
 
+/** A new nonce is a new request, so re-selecting the same lesson refocuses it. */
+export type LessonFocus = { id: string; nonce: number };
+
 export function MemoryPanel({
   workspaceId,
   workspacePath,
@@ -31,7 +34,7 @@ export function MemoryPanel({
   workspacePath?: string;
   native: boolean;
   openFolder?: () => void;
-  focusLesson?: string;
+  focusLesson?: LessonFocus;
 }) {
   if (!native)
     return (
@@ -67,12 +70,17 @@ function BoundMemory({
 }: {
   workspaceId: string;
   workspacePath?: string;
-  focusLesson?: string;
+  focusLesson?: LessonFocus;
 }) {
   const id = useId();
   const [view, setView] = useState<MemoryView>();
   const latest = useRef<MemoryView>(undefined);
   const [active, setActive] = useState<Tab>(focusLesson ? "Lessons" : "Brief");
+  const [shownNonce, setShownNonce] = useState(focusLesson?.nonce);
+  if (focusLesson?.nonce !== shownNonce) {
+    setShownNonce(focusLesson?.nonce);
+    if (focusLesson) setActive("Lessons");
+  }
   const [history, setHistory] = useState<MemoryLogEntry[]>([]);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
