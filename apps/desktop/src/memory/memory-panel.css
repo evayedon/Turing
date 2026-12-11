@@ -1,0 +1,81 @@
+.memory-panel {
+  display: grid;
+  gap: var(--nebula-s3);
+  padding-bottom: var(--nebula-s3);
+  font-size: var(--nebula-sm);
+  overflow-wrap: anywhere;
+}
+.memory-panel > :not(.extensions-tabs),
+.memory-panel > [role="tabpanel"] {
+  margin-inline: var(--nebula-s3);
+}
+.memory-list {
+  display: grid;
+  gap: var(--nebula-s3);
+  list-style: none;
+  margin: 0;
+  padding: var(--nebula-s3) 0 0;
+}
+.memory-list .memory-list {
+  padding: 0;
+}
+.memory-card {
+  display: grid;
+  gap: var(--nebula-s2);
+  padding: var(--nebula-s3);
+  border: 1px solid var(--nebula-border);
+  border-radius: var(--nebula-radius);
+  background: var(--nebula-raised);
+}
+.memory-card p,
+.memory-card ul {
+  margin: 0;
+}
+.memory-card :is(textarea, input, select),
+.memory-list select {
+  min-width: 0;
+  border: 1px solid var(--nebula-border);
+  border-radius: var(--nebula-radius);
+  padding: var(--nebula-s1) var(--nebula-s2);
+  background: var(--nebula-canvas);
+  color: var(--nebula-text);
+  font: inherit;
+}
+.memory-card textarea {
+  resize: vertical;
+}
+.memory-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--nebula-s2);
+}
+.memory-actions label {
+  display: grid;
+  gap: var(--nebula-s1);
+}
+.memory-muted {
+  color: var(--nebula-muted);
+}
+.memory-pad {
+  padding-top: var(--nebula-s3);
+}
+.memory-flags {
+  display: grid;
+  gap: var(--nebula-s1);
+  list-style: none;
+  padding: 0;
+  color: var(--nebula-danger);
+}
+.memory-flags svg {
+  vertical-align: -2px;
+}
+.memory-preview {
+  max-height: 14rem;
+  overflow: auto;
+  margin: 0;
+  white-space: pre-wrap;
+}
+.memory-panel [role="status"]:empty {
+  display: none;
+}

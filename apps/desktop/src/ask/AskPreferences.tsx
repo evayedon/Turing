@@ -1,16 +1,21 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { Gauge, Server } from "lucide-react";
 import {
   MAX_DAILY_TOKENS,
+  loadProjectAsk,
   localDay,
   parseDailyLimit,
   validLocalAddress,
 } from "./ask-history";
 import type { AskPreferences, CloudBudget, LocalServer } from "./ask-history";
 import { askErrorMessage } from "./ask-errors";
+import { memory } from "../memory/memory-ipc";
+import { memoryChanged } from "../memory/memory-events";
 
 export function AskProjectPreferences({
+  workspaceId,
+  workspacePath,
   modelId,
   preferences,
   retain,
@@ -19,16 +24,89 @@ export function AskProjectPreferences({
   setRetention,
   clear,
 }: {
+  workspaceId?: string;
+  workspacePath?: string;
   modelId: string;
   preferences: AskPreferences;
   retain: boolean;
   disabled: boolean;
-  save: (preferences: AskPreferences) => void;
+  save: (preferences: AskPreferences) => boolean;
   setRetention: (enabled: boolean) => void;
   clear: () => void;
 }) {
   const field = useId();
   const [conventions, setConventions] = useState(preferences.conventions);
+  const [bound, setBound] = useState(false);
+  const [moved, setMoved] = useState("");
+  const [moving, setMoving] = useState(false);
+  const pending = useRef<{ id: string; text: string }>(undefined);
+  const latest = useRef({ conventions, modelId, save });
+  useEffect(() => {
+    latest.current = { conventions, modelId, save };
+  });
+
+  // Memory is the source of truth: clear the Ask field only for a proposal
+  // that was approved (it appears in the log), never a dismissed one.
+  useEffect(() => {
+    if (!workspaceId) return;
+    let current = true;
+    const check = async () => {
+      try {
+        const view = await memory.state(workspaceId);
+        if (!current) return;
+        setBound(view?.status === "bound");
+        const move = pending.current;
+        if (!move || !view || view.proposals.some(({ id }) => id === move.id))
+          return;
+        pending.current = undefined;
+        setMoving(false);
+        const log = await memory.history(workspaceId);
+        if (!current) return;
+        if (!log.some((entry) => entry.proposal === move.id)) {
+          setMoved("");
+          return;
+        }
+        const now = latest.current;
+        const saved = loadProjectAsk(workspacePath).preferences.conventions;
+        if (saved !== move.text || now.conventions !== move.text) return;
+        if (now.save({ modelId: now.modelId, conventions: "" })) {
+          setConventions("");
+          setMoved("Moved to project memory.");
+        }
+      } catch {
+        // Memory unavailable: keep the conventions as they are.
+      }
+    };
+    const run = () => void check();
+    run();
+    window.addEventListener("focus", run);
+    window.addEventListener(memoryChanged, run);
+    return () => {
+      current = false;
+      window.removeEventListener("focus", run);
+      window.removeEventListener(memoryChanged, run);
+    };
+  }, [workspaceId, workspacePath]);
+
+  async function moveToMemory(id: string) {
+    const text = conventions;
+    setMoving(true);
+    try {
+      const before = await memory.state(id);
+      const after = await memory.proposeConventions(id, text.trim());
+      const known = new Set(before.proposals.map((proposal) => proposal.id));
+      const created = after.proposals.find(
+        (proposal) =>
+          proposal.origin === "Ask conventions" && !known.has(proposal.id),
+      );
+      if (!created) throw new Error("no proposal");
+      pending.current = { id: created.id, text };
+      setMoved("Review the proposal in Memory to finish moving.");
+    } catch {
+      setMoved("Couldn't propose these conventions.");
+      setMoving(false);
+    }
+  }
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -47,6 +125,7 @@ export function AskProjectPreferences({
           maxLength={256}
           onChange={(event) => setConventions(event.target.value)}
         />
+        {moved && <p role="status">{moved}</p>}
         <p>
           Saved conventions accompany questions, including in the cloud sharing
           preview.
@@ -55,6 +134,15 @@ export function AskProjectPreferences({
           <button type="submit" disabled={disabled}>
             Save conventions
           </button>
+          {workspaceId && bound && conventions.trim() && (
+            <button
+              type="button"
+              disabled={disabled || moving}
+              onClick={() => void moveToMemory(workspaceId)}
+            >
+              Move to project memory
+            </button>
+          )}
         </div>
       </form>
       <label>

@@ -1,0 +1,181 @@
+import type {
+  Lesson,
+  LessonKind,
+  LessonStatus,
+  MemoryView,
+} from "@turing/contracts";
+import { useEffect, useId, useRef, useState } from "react";
+import { memory } from "./memory-ipc";
+import type { Act } from "./MemoryPanel";
+
+const kinds: LessonKind[] = ["rule", "fact", "correction", "check"];
+const statuses: LessonStatus[] = ["active", "demoted", "archived"];
+const list = (value: string) =>
+  value
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+
+export function MemoryLessons({
+  view,
+  workspaceId,
+  act,
+  focusLesson,
+}: {
+  view: MemoryView;
+  workspaceId: string;
+  act: Act;
+  focusLesson?: string;
+}) {
+  const [kind, setKind] = useState("");
+  const [status, setStatus] = useState("");
+  const shown = view.lessons.filter(
+    (lesson) =>
+      (!kind || lesson.kind === kind) && (!status || lesson.status === status),
+  );
+  return (
+    <div className="memory-list">
+      <div className="memory-actions">
+        <label>
+          Kind
+          <select
+            value={kind}
+            onChange={(event) => setKind(event.target.value)}
+          >
+            <option value="">All</option>
+            {kinds.map((value) => (
+              <option key={value}>{value}</option>
+            ))}
+          </select>
+        </label>
+        <label>
+          Status
+          <select
+            value={status}
+            onChange={(event) => setStatus(event.target.value)}
+          >
+            <option value="">All</option>
+            {statuses.map((value) => (
+              <option key={value}>{value}</option>
+            ))}
+          </select>
+        </label>
+      </div>
+      {shown.length === 0 && <p className="memory-muted">No lessons.</p>}
+      {shown.map((lesson) => (
+        <LessonRow
+          key={`${lesson.id}:${lesson.updated}`}
+          lesson={lesson}
+          workspaceId={workspaceId}
+          act={act}
+          focused={lesson.id === focusLesson}
+        />
+      ))}
+    </div>
+  );
+}
+
+function LessonRow({
+  lesson,
+  workspaceId,
+  act,
+  focused,
+}: {
+  lesson: Lesson;
+  workspaceId: string;
+  act: Act;
+  focused: boolean;
+}) {
+  const id = useId();
+  const field = useRef<HTMLTextAreaElement>(null);
+  const [text, setText] = useState(lesson.text);
+  const [paths, setPaths] = useState(lesson.scope.paths.join(", "));
+  const [symbols, setSymbols] = useState(lesson.scope.symbols.join(", "));
+  useEffect(() => {
+    if (focused) field.current?.focus();
+  }, [focused]);
+  const save = (next: Lesson, done: string) =>
+    void act(
+      (expected) => memory.saveLesson(workspaceId, expected, next),
+      done,
+    );
+  return (
+    <div
+      className="memory-card"
+      aria-label={`Lesson ${lesson.kind}`}
+      role="group"
+    >
+      <p className="memory-muted">
+        {lesson.kind} · {lesson.status}
+      </p>
+      <label htmlFor={`${id}-text`}>Lesson text</label>
+      <textarea
+        id={`${id}-text`}
+        ref={field}
+        rows={2}
+        value={text}
+        onChange={(event) => setText(event.target.value)}
+      />
+      <label htmlFor={`${id}-paths`}>Paths (comma separated)</label>
+      <input
+        id={`${id}-paths`}
+        value={paths}
+        onChange={(event) => setPaths(event.target.value)}
+      />
+      <label htmlFor={`${id}-symbols`}>Symbols (comma separated)</label>
+      <input
+        id={`${id}-symbols`}
+        value={symbols}
+        onChange={(event) => setSymbols(event.target.value)}
+      />
+      <div className="memory-actions">
+        <button
+          className="quiet-button"
+          type="button"
+          onClick={() =>
+            save(
+              {
+                ...lesson,
+                text,
+                scope: { paths: list(paths), symbols: list(symbols) },
+              },
+              "Lesson saved.",
+            )
+          }
+        >
+          Save lesson
+        </button>
+        <button
+          className="quiet-button"
+          type="button"
+          onClick={() =>
+            save(
+              {
+                ...lesson,
+                status: lesson.status === "archived" ? "active" : "archived",
+              },
+              lesson.status === "archived"
+                ? "Lesson restored."
+                : "Lesson archived.",
+            )
+          }
+        >
+          {lesson.status === "archived" ? "Restore" : "Archive"}
+        </button>
+        <button
+          className="quiet-button"
+          type="button"
+          onClick={() =>
+            void act(
+              (expected) =>
+                memory.deleteLesson(workspaceId, expected, lesson.id),
+              "Lesson deleted.",
+            )
+          }
+        >
+          Delete
+        </button>
+      </div>
+    </div>
+  );
+}

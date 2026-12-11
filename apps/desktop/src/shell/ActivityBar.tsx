@@ -1,5 +1,6 @@
 import {
   Blocks,
+  Brain,
   BugPlay,
   Files,
   GitBranch,
@@ -17,6 +18,7 @@ const destinations = [
   { view: "search", label: "Search", Icon: Search },
   { view: "git", label: "Source Control", Icon: GitBranch },
   { view: "extensions", label: "Extensions", Icon: Blocks },
+  { view: "memory", label: "Memory", Icon: Brain },
 ] as const;
 
 function RailButton({

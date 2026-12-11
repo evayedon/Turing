@@ -37,6 +37,7 @@ function loadVisibility(): LayoutPreferences {
         sidebar === "search" ||
         sidebar === "git" ||
         sidebar === "extensions" ||
+        sidebar === "memory" ||
         sidebar === null
           ? sidebar
           : defaults.sidebar,

@@ -78,6 +78,7 @@ export type CommandActions = {
   selectSidebar: (view: SidebarView) => void;
   toggleSidebar: () => void;
   toggleSourceControl: () => void;
+  toggleMemory: () => void;
   toggleBottomPanel: () => void;
   showDock: (view: DockView) => void;
   revealDock: (view: DockView) => void;
@@ -331,6 +332,11 @@ export const commandRegistry: Record<CommandId, CommandDeclaration> = {
     label: (state) =>
       state.sidebar === "git" ? "Hide Source Control" : "Show Source Control",
     run: (actions) => actions.toggleSourceControl(),
+  },
+  memory: {
+    label: (state) =>
+      state.sidebar === "memory" ? "Hide Memory" : "Show Memory",
+    run: (actions) => actions.toggleMemory(),
   },
   assistant: {
     label: (state) => (state.assistant ? "Hide Turing AI" : "Show Turing AI"),

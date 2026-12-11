@@ -83,6 +83,7 @@ function actions(): CommandActions {
     selectSidebar: vi.fn(),
     toggleSidebar: vi.fn(),
     toggleSourceControl: vi.fn(),
+    toggleMemory: vi.fn(),
     toggleBottomPanel: vi.fn(),
     showDock: vi.fn(),
     revealDock: vi.fn(),

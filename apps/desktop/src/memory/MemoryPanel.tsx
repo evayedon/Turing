@@ -1,0 +1,409 @@
+import type { MemoryLogEntry, MemoryView } from "@turing/contracts";
+import { FolderPlus } from "lucide-react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { loadLocalServer, loadProjectAsk } from "../ask/ask-history";
+import { MemoryBrief } from "./MemoryBrief";
+import { MemoryHistory } from "./MemoryHistory";
+import { MemoryLessons } from "./MemoryLessons";
+import { MemoryProposals } from "./MemoryProposals";
+import { memoryErrorMessage } from "./memory-errors";
+import { memoryChanged } from "./memory-events";
+import { memory } from "./memory-ipc";
+import "./memory-panel.css";
+
+const tabs = ["Brief", "Lessons", "Proposals", "History"] as const;
+type Tab = (typeof tabs)[number];
+
+/** Runs a write with the current version; reports whether it succeeded. */
+export type Act = (
+  call: (expected: number) => Promise<MemoryView>,
+  done?: string,
+) => Promise<boolean>;
+
+export function MemoryPanel({
+  workspaceId,
+  workspacePath,
+  native,
+  openFolder,
+  focusLesson,
+}: {
+  workspaceId?: string;
+  workspacePath?: string;
+  native: boolean;
+  openFolder?: () => void;
+  focusLesson?: string;
+}) {
+  if (!native)
+    return (
+      <p className="panel-message">
+        Open Turing Desktop to use project memory.
+      </p>
+    );
+  if (!workspaceId)
+    return (
+      <div className="panel-message">
+        <p>Open a folder to use project memory.</p>
+        {openFolder && (
+          <button className="quiet-button" type="button" onClick={openFolder}>
+            <FolderPlus size={14} aria-hidden="true" /> Open Folder…
+          </button>
+        )}
+      </div>
+    );
+  return (
+    <BoundMemory
+      key={workspaceId}
+      workspaceId={workspaceId}
+      workspacePath={workspacePath}
+      focusLesson={focusLesson}
+    />
+  );
+}
+
+function BoundMemory({
+  workspaceId,
+  workspacePath,
+  focusLesson,
+}: {
+  workspaceId: string;
+  workspacePath?: string;
+  focusLesson?: string;
+}) {
+  const id = useId();
+  const [view, setView] = useState<MemoryView>();
+  const latest = useRef<MemoryView>(undefined);
+  const [active, setActive] = useState<Tab>(focusLesson ? "Lessons" : "Brief");
+  const [history, setHistory] = useState<MemoryLogEntry[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState("");
+  const [imports, setImports] = useState<string[]>();
+  const [preview, setPreview] = useState<{ text: string; version: number }>();
+
+  const show = useCallback((next: MemoryView) => {
+    latest.current = next;
+    setView(next);
+  }, []);
+
+  const reload = useCallback(
+    () => memory.state(workspaceId).then(show),
+    [workspaceId, show],
+  );
+
+  useEffect(() => {
+    void reload().catch((error: unknown) =>
+      setStatus(memoryErrorMessage(error) ?? ""),
+    );
+  }, [reload]);
+
+  useEffect(() => {
+    if (active !== "History" || view?.status !== "bound") return;
+    let current = true;
+    void memory.history(workspaceId).then(
+      (entries) => current && setHistory(entries),
+      () => current && setStatus("Couldn't load history."),
+    );
+    return () => {
+      current = false;
+    };
+  }, [active, workspaceId, view?.status, view?.version]);
+
+  const act: Act = async (call, done) => {
+    setBusy(true);
+    setStatus("");
+    try {
+      show(await call(latest.current?.version ?? 0));
+      window.dispatchEvent(new Event(memoryChanged));
+      setStatus(done ?? "");
+      return true;
+    } catch (error) {
+      setStatus(memoryErrorMessage(error) ?? "");
+      if (error === "CONFLICT") await reload().catch(() => undefined);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  async function scanImports() {
+    setBusy(true);
+    setStatus("");
+    try {
+      const files = await memory.importScan(workspaceId);
+      setImports(files);
+    } catch (error) {
+      setStatus(memoryErrorMessage(error) ?? "");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function showExport() {
+    setStatus("");
+    try {
+      const version = latest.current?.version ?? 0;
+      setPreview({
+        text: await memory.exportPreview(workspaceId),
+        version,
+      });
+    } catch (error) {
+      setStatus(memoryErrorMessage(error) ?? "");
+    }
+  }
+
+  if (!view)
+    return (
+      <div className="memory-panel">
+        <div role="status">{status}</div>
+      </div>
+    );
+
+  if (view.status === "offer" && view.offer)
+    return (
+      <div className="memory-panel" aria-busy={busy}>
+        <section
+          className="memory-card"
+          aria-label="Memory from another folder"
+        >
+          <p>
+            This project has memory from another folder ({view.offer.lessons}{" "}
+            lessons, last used{" "}
+            {new Date(view.offer.lastUsed * 1000).toLocaleDateString()}).
+          </p>
+          <div className="memory-actions">
+            <button
+              className="quiet-button"
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                void act(
+                  () => memory.attach(workspaceId, true),
+                  "Memory in use.",
+                )
+              }
+            >
+              Use it
+            </button>
+            <button
+              className="quiet-button"
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                void act(
+                  () => memory.attach(workspaceId, false),
+                  "Started fresh.",
+                )
+              }
+            >
+              Start fresh
+            </button>
+          </div>
+        </section>
+        <div role="status">{status}</div>
+      </div>
+    );
+
+  function draft() {
+    const server = loadLocalServer();
+    void act(
+      () =>
+        memory.draftBrief(
+          workspaceId,
+          loadProjectAsk(workspacePath).preferences.modelId,
+          `http://${server.address}`,
+          server.model || null,
+        ),
+      "Brief proposals are ready to review.",
+    );
+  }
+
+  return (
+    <div className="memory-panel" aria-busy={busy}>
+      <div className="extensions-tabs" role="tablist" aria-label="Memory">
+        {tabs.map((tab, index) => (
+          <button
+            key={tab}
+            type="button"
+            role="tab"
+            id={`${id}-tab-${index}`}
+            aria-selected={active === tab}
+            aria-controls={`${id}-panel-${index}`}
+            tabIndex={active === tab ? 0 : -1}
+            onClick={() => setActive(tab)}
+            onKeyDown={(event) => {
+              const next =
+                event.key === "Home"
+                  ? 0
+                  : event.key === "End"
+                    ? tabs.length - 1
+                    : event.key === "ArrowLeft"
+                      ? (index + tabs.length - 1) % tabs.length
+                      : event.key === "ArrowRight"
+                        ? (index + 1) % tabs.length
+                        : undefined;
+              if (next === undefined) return;
+              event.preventDefault();
+              setActive(tabs[next]);
+              document.getElementById(`${id}-tab-${next}`)?.focus();
+            }}
+          >
+            {tab}
+            {tab === "Proposals" && view.proposals.length > 0
+              ? ` (${view.proposals.length})`
+              : ""}
+          </button>
+        ))}
+      </div>
+      {tabs.map((tab, index) => (
+        <section
+          key={tab}
+          role="tabpanel"
+          id={`${id}-panel-${index}`}
+          aria-labelledby={`${id}-tab-${index}`}
+          hidden={active !== tab}
+        >
+          {active === tab &&
+            (tab === "Brief" ? (
+              <MemoryBrief view={view} workspaceId={workspaceId} act={act} />
+            ) : tab === "Lessons" ? (
+              <MemoryLessons
+                view={view}
+                workspaceId={workspaceId}
+                act={act}
+                focusLesson={focusLesson}
+              />
+            ) : tab === "Proposals" ? (
+              <MemoryProposals
+                view={view}
+                workspaceId={workspaceId}
+                act={act}
+              />
+            ) : (
+              <MemoryHistory
+                view={view}
+                entries={history}
+                workspaceId={workspaceId}
+                act={act}
+              />
+            ))}
+        </section>
+      ))}
+      <div role="status">{status}</div>
+      {preview !== undefined && (
+        <section className="memory-card" aria-label="Export preview">
+          <pre className="memory-preview">{preview.text}</pre>
+          <div className="memory-actions">
+            <button
+              className="quiet-button"
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                void act(
+                  () =>
+                    memory
+                      .exportToAgents(workspaceId, preview.version)
+                      .catch((error: unknown) => {
+                        // Close at once; the reload that follows may fail.
+                        if (error === "CONFLICT") setPreview(undefined);
+                        throw error;
+                      }),
+                  "Exported to AGENTS.md.",
+                ).then((ok) => {
+                  // A conflict reloads the view; the preview is then stale.
+                  if (ok || latest.current?.version !== preview.version)
+                    setPreview(undefined);
+                })
+              }
+            >
+              Export
+            </button>
+            <button
+              className="quiet-button"
+              type="button"
+              onClick={() => setPreview(undefined)}
+            >
+              Cancel export
+            </button>
+          </div>
+        </section>
+      )}
+      {imports && (
+        <section className="memory-card" aria-label="Import from">
+          <ul className="memory-list">
+            {imports.map((file) => (
+              <li key={file}>
+                <button
+                  className="quiet-button"
+                  type="button"
+                  onClick={() => {
+                    setImports(undefined);
+                    void act(
+                      () => memory.importFile(workspaceId, file),
+                      "Import proposals are ready to review.",
+                    );
+                  }}
+                >
+                  {file}
+                </button>
+              </li>
+            ))}
+            <li>
+              <button
+                className="quiet-button"
+                type="button"
+                onClick={() => {
+                  setImports(undefined);
+                  void act(
+                    () => memory.importPick(workspaceId),
+                    "Import proposals are ready to review.",
+                  );
+                }}
+              >
+                Choose a file…
+              </button>
+            </li>
+          </ul>
+        </section>
+      )}
+      <div className="memory-actions memory-footer">
+        {view.status === "bound" && (
+          <>
+            <button
+              className="quiet-button"
+              type="button"
+              disabled={busy}
+              onClick={() => void scanImports()}
+            >
+              Import…
+            </button>
+            <button
+              className="quiet-button"
+              type="button"
+              disabled={busy}
+              onClick={() => void showExport()}
+            >
+              Export to AGENTS.md…
+            </button>
+            <button
+              className="quiet-button"
+              type="button"
+              disabled={busy}
+              onClick={draft}
+            >
+              Draft brief with AI
+            </button>
+            <button
+              className="quiet-button"
+              type="button"
+              disabled={busy}
+              onClick={() =>
+                void act(() => memory.clear(workspaceId), "Memory cleared.")
+              }
+            >
+              Clear all memory…
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

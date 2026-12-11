@@ -73,6 +73,7 @@ export type CommandId =
   | "palette"
   | "settings"
   | "sourceControl"
+  | "memory"
   | "assistant"
   | "askSelection"
   | "goFile"
@@ -276,6 +277,7 @@ export const commandIds = [
       ),
     ),
     "sourceControl",
+    "memory",
     "assistant",
     "hideTerminal",
     "clearRecent",

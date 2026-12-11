@@ -1,4 +1,5 @@
-export type SidebarView = "explorer" | "search" | "git" | "extensions";
+export type SidebarView =
+  "explorer" | "search" | "git" | "extensions" | "memory";
 
 export type {
   DirectoryEntry,

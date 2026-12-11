@@ -1,5 +1,6 @@
 import { useExtensionContributions } from "../extensions/use-extension-contributions";
 import { ExtensionsPanel } from "../extensions/ExtensionsPanel";
+import { MemoryPanel } from "../memory/MemoryPanel";
 import { AgentRecoveryPrompt } from "../agent/AgentRecoveryPrompt";
 import { isLargeDocument } from "../editor/performance-budget";
 import { canMoveDocumentToNextGroup } from "../editor/editor-groups";
@@ -544,6 +545,7 @@ export function Workbench() {
     selectSidebar,
     toggleSidebar: toggleSidebarFromMenu,
     toggleSourceControl: () => toggleSidebar("git"),
+    toggleMemory: () => toggleSidebar("memory"),
     toggleBottomPanel: toggleBottomFromControl,
     showDock,
     revealDock,
@@ -809,6 +811,22 @@ export function Workbench() {
                   themes={themes}
                   theme={theme}
                   selectTheme={selectTheme}
+                />
+              </Panel>
+            ) : sidebar === "memory" ? (
+              <Panel
+                id="workbench-sidebar"
+                title="Memory"
+                className="sidebar"
+                hidden={layout.collapsing === "sidebar"}
+                expanded={expandedSide === "sidebar"}
+                toggleExpanded={() => layout.toggleExpanded("sidebar")}
+              >
+                <MemoryPanel
+                  workspaceId={workspaceId}
+                  workspacePath={explorer.workspace?.displayPath}
+                  native={explorer.native}
+                  openFolder={openFolder}
                 />
               </Panel>
             ) : (

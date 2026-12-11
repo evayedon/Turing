@@ -297,7 +297,7 @@ function AskModePanel({
     }
   }
 
-  function savePreferences(next: AskPreferences) {
+  function savePreferences(next: AskPreferences): boolean {
     if (
       persist((current) => ({
         ...current,
@@ -306,7 +306,9 @@ function AskModePanel({
     ) {
       setPreferences(next);
       setNotice("Conventions saved.");
+      return true;
     }
+    return false;
   }
 
   function chooseModel(next: string) {
@@ -618,6 +620,8 @@ function AskModePanel({
         <AskIndex workspaceId={workspaceId} visible={visible} />
         {workspacePath && (
           <AskProjectPreferences
+            workspaceId={workspaceId}
+            workspacePath={workspacePath}
             modelId={modelId}
             preferences={preferences}
             retain={retain}
