@@ -1,13 +1,16 @@
 //! Memory commands: every call authorizes the workspace first, and the developer
 //! confirms natively before a memory is attached to a folder or erased.
 
+use super::export;
 use super::identity::{self, ProjectIdentity, Resolution};
+use super::import;
 use super::model::{normalize_scope_path, validate_brief, Brief, BriefSection, Lesson};
 use super::store::{Actor, LogEntry, MemoryStore, Proposal, ProposedChange};
 use super::MemoryError;
 use crate::mcp::approval::NativeMcpApprover;
 use crate::windows::workbench;
 use crate::workspace::Registry;
+use cap_std::fs::Dir;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,6 +22,9 @@ type Result<T> = std::result::Result<T, MemoryError>;
 pub(crate) trait MemoryApprover {
     fn attach(&self, name: &str, lessons: usize, last_used: u64) -> bool;
     fn clear(&self, name: &str, lessons: usize) -> bool;
+    fn export(&self, target: &str, replaces: bool) -> bool;
+    /// A Markdown file chosen natively, anywhere on disk.
+    fn pick_markdown(&self) -> Option<PathBuf>;
 }
 
 struct NativeMemoryApprover<'a>(NativeMcpApprover<'a>);
@@ -44,6 +50,31 @@ impl MemoryApprover for NativeMemoryApprover<'_> {
             ),
             "Clear memory",
         )
+    }
+
+    fn export(&self, target: &str, replaces: bool) -> bool {
+        self.0.confirm(
+            "Write memory to AGENTS.md?",
+            &format!(
+                "{} the Turing memory block in {target}. Text outside the block is kept.",
+                if replaces { "Replace" } else { "Add" }
+            ),
+            "Write memory",
+        )
+    }
+
+    fn pick_markdown(&self) -> Option<PathBuf> {
+        use tauri_plugin_dialog::DialogExt;
+        self.0
+             .0
+            .dialog()
+            .file()
+            .set_parent(self.0 .0)
+            .set_title("Choose Project Notes")
+            .add_filter("Markdown", &["md", "mdc"])
+            .blocking_pick_file()?
+            .into_path()
+            .ok()
     }
 }
 
@@ -104,6 +135,9 @@ struct Workspace {
     key: String,
     name: String,
     identity: Option<ProjectIdentity>,
+    /// The approved root handle: every workspace file is reached through it.
+    dir: Dir,
+    display: String,
 }
 
 fn authorize(registry: &Registry, label: &str, id: &str, local: &Path) -> Result<Workspace> {
@@ -112,6 +146,15 @@ fn authorize(registry: &Registry, label: &str, id: &str, local: &Path) -> Result
         .map_err(|_| MemoryError::WorkspaceDenied)?;
     let (key, _) =
         crate::drafts::approved(registry, label, id).map_err(|_| MemoryError::WorkspaceDenied)?;
+    let dir = registry
+        .authorize(label, id)
+        .map_err(|_| MemoryError::WorkspaceDenied)?
+        .try_clone()
+        .map_err(|_| MemoryError::Io)?;
+    let display = registry
+        .workspace_display_path(label, id)
+        .map_err(|_| MemoryError::WorkspaceDenied)?
+        .to_owned();
     let name = root
         .file_name()
         .map_or_else(|| "workspace".into(), |n| n.to_string_lossy().into_owned());
@@ -124,6 +167,8 @@ fn authorize(registry: &Registry, label: &str, id: &str, local: &Path) -> Result
         key,
         name,
         identity,
+        dir,
+        display,
     })
 }
 
@@ -244,7 +289,7 @@ fn normalized_change(change: ProposedChange) -> Result<ProposedChange> {
     })
 }
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -413,6 +458,118 @@ pub(crate) async fn memory_propose_conventions(
     .await
 }
 
+impl Workspace {
+    /// Adds proposals only, all or none: an import that would pass the cap adds nothing.
+    fn propose(&self, proposals: Vec<Proposal>) -> Result<MemoryView> {
+        if proposals.is_empty() {
+            return self.view();
+        }
+        let store = self.store_for_write()?;
+        store.add_proposals(&proposals)?;
+        self.view()
+    }
+
+    fn import_file(&self, file: &str) -> Result<MemoryView> {
+        if !import::listing(&self.dir).iter().any(|(c, _)| c == file) {
+            return Err(MemoryError::NotFound);
+        }
+        let (text, _) = crate::workspace::read_text(&self.dir, file, import::MAX_IMPORT_BYTES)
+            .map_err(export::denied)?;
+        self.propose(import::parse(file, &text))
+    }
+
+    /// The path is read once and dropped: only the base name is kept, for labels.
+    fn import_picked(&self, approver: &dyn MemoryApprover) -> Result<MemoryView> {
+        let Some(path) = approver.pick_markdown() else {
+            return self.view();
+        };
+        let text = import::read_bounded(std::fs::File::open(&path).map_err(|_| MemoryError::Io)?)?;
+        let name: String = path
+            .file_name()
+            .map_or_else(
+                || "Picked file".into(),
+                |n| n.to_string_lossy().into_owned(),
+            )
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(100)
+            .collect();
+        self.propose(import::parse(&name, &text))
+    }
+
+    fn export_block(&self) -> Result<(u64, String)> {
+        let Some((_, snap)) = identity::bound_snapshot(&self.local, &self.key)? else {
+            return Err(MemoryError::NotBound);
+        };
+        Ok((snap.version, export::block(&snap.brief, &snap.lessons)))
+    }
+
+    fn export(&self, approver: &dyn MemoryApprover, expected: u64) -> Result<MemoryView> {
+        let (version, block) = self.export_block()?;
+        if version != expected {
+            return Err(MemoryError::Conflict);
+        }
+        let target = format!(
+            "{}/{}",
+            self.display.trim_end_matches(['/', '\\']),
+            export::TARGET
+        );
+        export::write(&self.dir, &block, || approver.export(&target, true))?;
+        self.view()
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn memory_import_scan(
+    window: WebviewWindow,
+    workspace_id: String,
+) -> Result<Vec<String>> {
+    command(window, workspace_id, |ws, _| {
+        Ok(import::candidates(&ws.dir))
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_import(
+    window: WebviewWindow,
+    workspace_id: String,
+    file: String,
+) -> Result<MemoryView> {
+    command(window, workspace_id, move |ws, _| ws.import_file(&file)).await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_import_pick(
+    window: WebviewWindow,
+    workspace_id: String,
+) -> Result<MemoryView> {
+    command(window, workspace_id, |ws, approver| {
+        ws.import_picked(approver)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_export_preview(
+    window: WebviewWindow,
+    workspace_id: String,
+) -> Result<String> {
+    command(window, workspace_id, |ws, _| Ok(ws.export_block()?.1)).await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_export(
+    window: WebviewWindow,
+    workspace_id: String,
+    expected: u64,
+) -> Result<MemoryView> {
+    command(window, workspace_id, move |ws, approver| {
+        ws.export(approver, expected)
+    })
+    .await
+}
+
 #[tauri::command]
 pub(crate) async fn memory_unbind(
     window: WebviewWindow,
@@ -443,6 +600,7 @@ mod tests {
     struct Approver {
         answer: bool,
         asked: Cell<usize>,
+        picked: Option<PathBuf>,
     }
 
     impl Approver {
@@ -450,6 +608,7 @@ mod tests {
             Self {
                 answer,
                 asked: Cell::new(0),
+                picked: None,
             }
         }
     }
@@ -463,6 +622,13 @@ mod tests {
             self.asked.set(self.asked.get() + 1);
             self.answer
         }
+        fn export(&self, _: &str, _: bool) -> bool {
+            self.asked.set(self.asked.get() + 1);
+            self.answer
+        }
+        fn pick_markdown(&self) -> Option<PathBuf> {
+            self.picked.clone()
+        }
     }
 
     fn folder(local: &Path, key: &str, name: &str) -> Workspace {
@@ -474,6 +640,8 @@ mod tests {
                 root_commit: "c1".into(),
                 name: name.into(),
             }),
+            dir: Dir::open_ambient_dir(local, cap_std::ambient_authority()).unwrap(),
+            display: local.display().to_string(),
         }
     }
 
@@ -509,7 +677,7 @@ mod tests {
             include_str!("../../permissions/memory.toml"),
             "allow-memory",
             "memory::commands::",
-            12,
+            17,
         );
     }
 
@@ -575,6 +743,113 @@ mod tests {
         }
         // Denial happens before any memory is touched.
         assert!(!local.path().join("memory").exists());
+    }
+
+    /// A workspace whose files live in `files`, apart from the memory in `local`.
+    fn with_files(local: &Path, files: &Path) -> Workspace {
+        Workspace {
+            dir: Dir::open_ambient_dir(files, cap_std::ambient_authority()).unwrap(),
+            display: files.display().to_string(),
+            ..folder(local, "A", "turing")
+        }
+    }
+
+    #[test]
+    fn import_only_adds_proposals() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ws = with_files(local.path(), files.path());
+        std::fs::write(
+            files.path().join("CLAUDE.md"),
+            "# Purpose\nAn IDE\n# Tips\n- Use pnpm\n",
+        )
+        .unwrap();
+        assert_eq!(import::candidates(&ws.dir), ["CLAUDE.md"]);
+        let view = ws.import_file("CLAUDE.md").unwrap();
+        assert_eq!(view.proposals.len(), 2);
+        assert!(view.lessons.is_empty() && view.brief.sections.is_empty());
+        assert_eq!(view.proposals[0].origin, "Import: CLAUDE.md");
+        // Only listed files can be imported.
+        std::fs::write(files.path().join("notes.md"), "- x\n").unwrap();
+        assert!(matches!(
+            ws.import_file("notes.md"),
+            Err(MemoryError::NotFound)
+        ));
+        assert!(matches!(
+            ws.import_file("../x.md"),
+            Err(MemoryError::NotFound)
+        ));
+    }
+
+    #[test]
+    fn an_oversized_workspace_file_is_too_large_to_import() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ws = with_files(local.path(), files.path());
+        std::fs::write(files.path().join("AGENTS.md"), vec![b'x'; 257 * 1024]).unwrap();
+        assert!(matches!(
+            ws.import_file("AGENTS.md"),
+            Err(MemoryError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn an_import_past_the_proposal_cap_adds_nothing() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ws = with_files(local.path(), files.path());
+        let rules: String = (0..201).map(|i| format!("- Rule {i}\n")).collect();
+        std::fs::write(files.path().join("AGENTS.md"), format!("# Tips\n{rules}")).unwrap();
+        assert!(matches!(
+            ws.import_file("AGENTS.md"),
+            Err(MemoryError::TooMany)
+        ));
+        assert!(ws.view().unwrap().proposals.is_empty());
+    }
+
+    #[test]
+    fn a_picked_file_is_parsed_once_and_bounded() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ws = with_files(local.path(), files.path());
+        let big = files.path().join("big.md");
+        std::fs::write(&big, vec![b'x'; 257 * 1024]).unwrap();
+        let mut approver = Approver::new(true);
+        approver.picked = Some(big);
+        assert!(matches!(
+            ws.import_picked(&approver),
+            Err(MemoryError::TooLarge)
+        ));
+        let small = files.path().join("rules.md");
+        std::fs::write(&small, "# Tips\n- Use pnpm\n").unwrap();
+        approver.picked = Some(small.clone());
+        let view = ws.import_picked(&approver).unwrap();
+        assert_eq!(view.proposals[0].origin, "Import: rules.md");
+        assert!(!serde_json::to_string(&view)
+            .unwrap()
+            .contains(&small.display().to_string()));
+        // Cancelling the picker changes nothing.
+        approver.picked = None;
+        assert_eq!(ws.import_picked(&approver).unwrap().proposals.len(), 1);
+    }
+
+    #[test]
+    fn export_needs_the_viewed_version_and_a_confirmation() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ws = with_files(local.path(), files.path());
+        save(&ws, &lesson("Use pnpm", "src")).unwrap();
+        let version = ws.view().unwrap().version;
+        let no = Approver::new(false);
+        assert!(matches!(
+            ws.export(&no, version + 1),
+            Err(MemoryError::Conflict)
+        ));
+        assert_eq!(no.asked.get(), 0);
+        assert!(matches!(
+            ws.export(&no, version),
+            Err(MemoryError::ApprovalDeclined)
+        ));
+        assert!(!files.path().join("AGENTS.md").exists());
+        ws.export(&Approver::new(true), version).unwrap();
+        let written = std::fs::read_to_string(files.path().join("AGENTS.md")).unwrap();
+        assert!(written.contains("- Use pnpm (paths: src)"));
+        assert_eq!(ws.export_block().unwrap().1 + "\n", written);
     }
 
     #[test]

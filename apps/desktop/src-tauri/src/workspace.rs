@@ -524,6 +524,63 @@ fn open_child_dir(parent: &Dir, name: &Path) -> Result<Dir> {
     Ok(parent.open_dir_nofollow(name)?)
 }
 
+/// Names and sizes of the regular, non-link files directly inside `relative_dir`;
+/// a missing directory is empty.
+pub(crate) fn regular_files(root: &Dir, relative_dir: &str) -> Result<Vec<(String, u64)>> {
+    let directory = match directory_at(root, &relative_parts(relative_dir)?) {
+        Ok(directory) => directory,
+        Err(WorkspaceError::NotFound | WorkspaceError::NotDirectory) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut files = Vec::new();
+    for (index, entry) in directory.entries()?.enumerate() {
+        if index >= MAX_DIRECTORY_ENTRIES {
+            return Err(WorkspaceError::DirectoryTooLarge);
+        }
+        let Ok(name) = entry?.file_name().into_string() else {
+            continue;
+        };
+        let Ok(metadata) = directory.symlink_metadata(&name) else {
+            continue;
+        };
+        if valid_component(&name) && metadata.is_file() && !is_workspace_link(&metadata) {
+            files.push((name, metadata.len()));
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
+}
+
+/// Text and version of a file read through the approved root; a link is refused.
+pub(crate) fn read_text(
+    root: &Dir,
+    relative_path: &str,
+    max_bytes: u64,
+) -> Result<(String, String)> {
+    let parts = relative_parts(relative_path)?;
+    let (name, parents) = parts.split_last().ok_or(WorkspaceError::NotFile)?;
+    let directory = directory_at(root, parents)?;
+    let snapshot = file::read_snapshot_metered(&directory, name, false, max_bytes, &mut 0)?;
+    Ok((snapshot.content, snapshot.version))
+}
+
+/// Atomically replaces the file at `expected` version, or creates it when `None`.
+pub(crate) fn write_text(
+    root: &Dir,
+    relative_path: &str,
+    expected: Option<&str>,
+    content: &str,
+) -> Result<()> {
+    match expected {
+        Some(version) => file::write(root, relative_path, version, content).map(drop),
+        None => {
+            let parts = relative_parts(relative_path)?;
+            let (name, parents) = parts.split_last().ok_or(WorkspaceError::NotFile)?;
+            file::create(&directory_at(root, parents)?, name, content).map(drop)
+        }
+    }
+}
+
 fn directory_at(root: &Dir, components: &[&str]) -> Result<Dir> {
     let mut directory = root.try_clone()?;
     for component in components {

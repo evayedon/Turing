@@ -324,6 +324,34 @@ impl MemoryStore {
         write_json(&self.root.join("proposals"), &format!("{}.json", p.id), p)
     }
 
+    /// All or nothing up to the cap: the batch is validated and counted under one lock
+    /// before anything is written. A crash while writing can leave some behind, which is
+    /// harmless because proposals are only pending suggestions.
+    pub(crate) fn add_proposals(&self, batch: &[Proposal]) -> Result<()> {
+        batch.iter().try_for_each(check_proposal)?;
+        let _guard = guard();
+        self.reconcile()?;
+        let spent = self.read_log()?.0;
+        if batch
+            .iter()
+            .any(|p| spent.iter().any(|e| e.proposal == Some(p.id)))
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        let existing = self.proposals()?;
+        let new = batch
+            .iter()
+            .filter(|p| !existing.iter().any(|q| q.id == p.id))
+            .count();
+        if existing.len() + new > MAX_PROPOSALS {
+            return Err(MemoryError::TooMany);
+        }
+        let dir = self.root.join("proposals");
+        batch
+            .iter()
+            .try_for_each(|p| write_json(&dir, &format!("{}.json", p.id), p))
+    }
+
     pub(crate) fn approve_proposal(
         &self,
         expected: u64,
@@ -793,6 +821,27 @@ mod tests {
             store.delete_lesson(2, Uuid::new_v4(), Actor::Developer),
             Err(NotFound)
         );
+    }
+
+    #[test]
+    fn a_batch_past_the_proposal_cap_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let batch = |n: usize| -> Vec<Proposal> {
+            (0..n)
+                .map(|_| {
+                    proposal(ProposedChange::Brief {
+                        section: BriefSection::Purpose,
+                        text: "x".into(),
+                    })
+                })
+                .collect()
+        };
+        store.add_proposals(&batch(150)).unwrap();
+        assert_eq!(store.add_proposals(&batch(51)), Err(TooMany));
+        assert_eq!(store.proposals().unwrap().len(), 150);
+        store.add_proposals(&batch(50)).unwrap();
+        assert_eq!(store.proposals().unwrap().len(), 200);
     }
 
     #[test]

@@ -240,7 +240,7 @@ fn url_may_hold_credential(url: &reqwest::Url) -> bool {
             .is_some_and(|mut segments| segments.any(looks_like_credential))
 }
 
-fn looks_like_credential(segment: &str) -> bool {
+pub(crate) fn looks_like_credential(segment: &str) -> bool {
     let lower = segment.to_ascii_lowercase();
     QUERY_WORDS.iter().any(|word| lower.contains(word))
         || (segment.len() >= 20

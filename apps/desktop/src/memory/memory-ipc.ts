@@ -42,4 +42,14 @@ export const memory = {
     invoke<MemoryView>("memory_unbind", { workspaceId }),
   clear: (workspaceId: string) =>
     invoke<MemoryView>("memory_clear", { workspaceId }),
+  importScan: (workspaceId: string) =>
+    invoke<string[]>("memory_import_scan", { workspaceId }),
+  importFile: (workspaceId: string, file: string) =>
+    invoke<MemoryView>("memory_import", { workspaceId, file }),
+  importPick: (workspaceId: string) =>
+    invoke<MemoryView>("memory_import_pick", { workspaceId }),
+  exportPreview: (workspaceId: string) =>
+    invoke<string>("memory_export_preview", { workspaceId }),
+  exportToAgents: (workspaceId: string, expected: number) =>
+    invoke<MemoryView>("memory_export", { workspaceId, expected }),
 };
