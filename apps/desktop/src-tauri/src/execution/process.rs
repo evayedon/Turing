@@ -439,9 +439,11 @@ mod tests {
         };
 
         let node = super::super::session::resolve_server_program("node").unwrap();
+        // Detached: Node otherwise puts the child in its own kill-on-exit job, so it would
+        // die with the leader and prove nothing about Turing's job.
         let script = "require('node:child_process').spawn(process.execPath, ['-e', \
             'console.log(\"ready\"); setInterval(() => {}, 1000)'], \
-            { stdio: ['ignore', 'inherit', 'ignore'] }); process.exit(7);";
+            { stdio: ['ignore', 'inherit', 'ignore'], detached: true }); process.exit(7);";
         let (mut leader, job) = spawn_guarded(
             Command::new(node)
                 .args(["-e", script])
