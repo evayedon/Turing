@@ -141,7 +141,7 @@ impl Harness {
         fs::write(&script, FAKE_MCP).unwrap();
         let mut argv = vec![script.to_str().unwrap().to_owned()];
         argv.extend(args.iter().map(|arg| (*arg).to_owned()));
-        ServerDefinition {
+        let def = ServerDefinition {
             id,
             name: "Fake".into(),
             transport: Transport::Stdio {
@@ -151,7 +151,10 @@ impl Harness {
             },
             secrets: Vec::new(),
             workspace_access: WorkspaceAccess::None,
-        }
+        };
+        // Saved, so a start finds it still current (`ctx` enables it).
+        self.store.save_definition(&def).unwrap();
+        def
     }
 
     pub(super) fn data(&self, id: Uuid) -> PathBuf {
@@ -164,6 +167,28 @@ impl Harness {
         approver: &'a dyn McpApprover,
         init_timeout: Duration,
     ) -> StartContext<'a> {
+        // A start re-reads that its server is still enabled: enable every saved server here.
+        if let Ok(registry) = workspace.service.registry() {
+            if let Ok((key, _)) =
+                crate::drafts::approved(&registry, &workspace.owner, &workspace.id)
+            {
+                let ids: Vec<_> = self
+                    .store
+                    .definitions()
+                    .unwrap()
+                    .iter()
+                    .map(|d| d.id)
+                    .collect();
+                self.store
+                    .update_workspace(&key, |settings| {
+                        for id in ids {
+                            settings.servers.entry(id).or_default().enabled = true;
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
         StartContext {
             store: &self.store,
             owner: &workspace.owner,
@@ -635,6 +660,48 @@ fn list_changed_sets_the_flag() {
     let description = |tools: &[rmcp::model::Tool]| tools[1].description.clone();
     assert_ne!(description(&before), description(&after));
     service.stop_all();
+}
+
+#[test]
+fn a_start_refuses_a_server_disabled_or_edited_since_the_caller_read_it() {
+    let harness = Harness::new();
+    let workspace = Workspace::open("main");
+    let def = harness.server(&["basic"]);
+    let service = McpService::forcing_unsandboxed();
+    let approver = Declining(AtomicUsize::new(0));
+    let ctx = harness.ctx(&workspace, &approver, LONG);
+    let key = crate::drafts::approved(
+        &workspace.service.registry().unwrap(),
+        &workspace.owner,
+        &workspace.id,
+    )
+    .unwrap()
+    .0;
+
+    // Disabled while the caller waited for the start gate.
+    harness
+        .store
+        .update_workspace(&key, |settings| {
+            settings.servers.get_mut(&def.id).unwrap().enabled = false;
+            Ok(())
+        })
+        .unwrap();
+    let error = block_on(service.connection(&ctx, &def)).err();
+    assert_eq!(error, Some(McpError::Cancelled));
+
+    // Re-enabled, but edited: the caller's copy is stale.
+    let ctx = harness.ctx(&workspace, &approver, LONG);
+    let edited = ServerDefinition {
+        name: "Edited".into(),
+        ..def.clone()
+    };
+    harness.store.save_definition(&edited).unwrap();
+    let error = block_on(service.connection(&ctx, &def)).err();
+    assert_eq!(error, Some(McpError::Cancelled));
+
+    // Neither reached the unsandboxed-start approval, so no process was started.
+    assert_eq!(approver.0.load(SeqCst), 0);
+    assert_eq!(service.state(&workspace.id, def.id), ServerState::Stopped);
 }
 
 #[test]

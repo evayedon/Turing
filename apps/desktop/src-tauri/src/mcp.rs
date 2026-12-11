@@ -200,6 +200,11 @@ impl McpService {
             self.stop_workspace(ctx.workspace_id);
             return Err(McpError::WorkspaceDenied);
         }
+        // Re-read under the gate: a disable, edit or removal while this caller waited found no
+        // session to stop, so `def` may be stale. One after this point stops the Starting slot.
+        if !still_enabled(ctx, def) {
+            return Err(McpError::Cancelled);
+        }
         if let Some(Slot::Ready(session)) = lock(&self.slots).get(&key) {
             if session.connection.alive() {
                 return Ok(Arc::clone(&session.connection));
@@ -593,6 +598,23 @@ impl McpService {
             Err(error) => Err((abandon(log, error), stderr)),
         }
     }
+}
+
+/// Whether `def` is still the stored definition and enabled in this workspace.
+fn still_enabled(ctx: &StartContext<'_>, def: &ServerDefinition) -> bool {
+    let Ok(registry) = ctx.registry.registry() else {
+        return false;
+    };
+    let Ok((key, _)) = crate::drafts::approved(&registry, ctx.owner, ctx.workspace_id) else {
+        return false;
+    };
+    ctx.store.definitions().is_ok_and(|defs| defs.contains(def))
+        && ctx.store.workspace(&key).is_ok_and(|workspace| {
+            workspace
+                .servers
+                .get(&def.id)
+                .is_some_and(|server| server.enabled)
+        })
 }
 
 pub(crate) fn workspace_open(ctx: &StartContext<'_>) -> bool {
