@@ -5,15 +5,23 @@ use crate::language::process::redact;
 
 const REDACTED: &str = "[redacted]";
 
+/// The shortest secret Turing accepts or loads: shorter values are too likely to collide with
+/// ordinary text to redact, so they must never reach a server.
+pub(crate) const MIN_SECRET_LEN: usize = 4;
+
 /// Redacts a secret-looking log line, then any known secret value in it.
 #[cfg(test)]
 pub(crate) fn redact_line(line: &str, secrets: &[&str]) -> String {
     redact_text(&redact(line), secrets)
 }
 
-/// Replaces exact known secret values; values under 4 bytes are too likely to collide.
+/// Replaces exact known secret values (all at least `MIN_SECRET_LEN` bytes long).
 pub(crate) fn redact_text(text: &str, secrets: &[&str]) -> String {
-    let mut secrets: Vec<&str> = secrets.iter().copied().filter(|s| s.len() >= 4).collect();
+    let mut secrets: Vec<&str> = secrets
+        .iter()
+        .copied()
+        .filter(|s| s.len() >= MIN_SECRET_LEN)
+        .collect();
     // Longest first, so a value containing another is replaced whole.
     secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
     secrets.into_iter().fold(text.to_owned(), |text, secret| {
@@ -28,7 +36,7 @@ pub(crate) fn contains_secret(value: &serde_json::Value, secrets: &[String]) -> 
     let matches = |text: &str| {
         secrets
             .iter()
-            .any(|secret| secret.len() >= 4 && text.contains(secret))
+            .any(|secret| secret.len() >= MIN_SECRET_LEN && text.contains(secret))
     };
     match value {
         Value::String(text) => matches(text),

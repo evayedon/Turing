@@ -173,7 +173,11 @@ impl Connection {
             .await
             .map_err(|_| McpError::CallTimeout)?
             .map_err(|error| self.service_error(&error))?;
-        if self.secrets.iter().any(|secret| secret.len() >= 4) {
+        if self
+            .secrets
+            .iter()
+            .any(|secret| secret.len() >= super::redact::MIN_SECRET_LEN)
+        {
             // Dropping a tool keeps its invokable name and input schema intact for every
             // tool we do expose. Rewriting those fields would change the call contract.
             tools.retain(|tool| {

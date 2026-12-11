@@ -396,7 +396,7 @@ pub(crate) async fn mcp_secret(
 }
 
 fn valid_secret(value: &str) -> bool {
-    !value.is_empty()
+    value.len() >= super::redact::MIN_SECRET_LEN
         && value.len() <= 8192
         && value
             .bytes()
@@ -735,7 +735,7 @@ mod tests {
     #[test]
     fn secret_input_rejects_controls_unicode_and_excessive_length() {
         assert!(valid_secret("Bearer abc-123"));
-        for invalid in ["", "abc\n", "abc\t", "é", &"a".repeat(8193)] {
+        for invalid in ["", "abc", "abc\n", "abc\t", "é", &"a".repeat(8193)] {
             assert!(!valid_secret(invalid));
         }
     }

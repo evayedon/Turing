@@ -105,7 +105,8 @@ pub(crate) fn is_set(
     Ok(backend.get(&account(server, name)?)?.is_some())
 }
 
-/// Every declared secret with its value, or `SecretMissing` if any is unset.
+/// Every declared secret with its value, or `SecretMissing` if any is unset or too short to
+/// redact (stored before entry enforced the minimum), so such a server never starts.
 pub(crate) fn load(
     backend: &dyn SecretBackend,
     def: &ServerDefinition,
@@ -113,8 +114,10 @@ pub(crate) fn load(
     def.secrets
         .iter()
         .map(|name| match backend.get(&account(def.id, name)?)? {
-            Some(value) => Ok((name.clone(), SecretValue(value))),
-            None => Err(McpError::SecretMissing),
+            Some(value) if value.len() >= super::redact::MIN_SECRET_LEN => {
+                Ok((name.clone(), SecretValue(value)))
+            }
+            _ => Err(McpError::SecretMissing),
         })
         .collect()
 }
@@ -268,6 +271,17 @@ pub(crate) mod tests {
         assert_eq!(load(&backend, &copied).unwrap(), expected);
         remove_all(&backend, &copied).unwrap();
         assert!(backend.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_stored_secret_too_short_to_redact_is_never_loaded() {
+        let backend = Memory::default();
+        let def = definition(vec![env("A_TOKEN")]);
+        // Stored before entry enforced the minimum: the server must not start with it.
+        set(&backend, def.id, &env("A_TOKEN"), "abc").unwrap();
+        assert_eq!(load(&backend, &def), Err(McpError::SecretMissing));
+        set(&backend, def.id, &env("A_TOKEN"), "abcd").unwrap();
+        assert!(load(&backend, &def).is_ok());
     }
 
     #[test]
