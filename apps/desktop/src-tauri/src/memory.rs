@@ -1,6 +1,7 @@
 //! Per-project memory: a brief and scoped lessons, owned by the host.
 
 pub mod commands;
+mod draft;
 mod export;
 pub mod identity;
 mod import;

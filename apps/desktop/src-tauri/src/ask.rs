@@ -19,8 +19,8 @@ use std::{
 use tauri::{ipc::Channel, Manager, WebviewWindow};
 use uuid::Uuid;
 
-const MODEL: &str = "llama.cpp";
-const AUTO: &str = "auto";
+pub(crate) const MODEL: &str = "llama.cpp";
+pub(crate) const AUTO: &str = "auto";
 const CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const SELECTION_LINES: usize = 200;
 const SELECTION_BYTES: usize = 16 * 1024;
@@ -682,21 +682,40 @@ async fn infer(
     model: Option<&str>,
     memory: Option<&str>,
     prompt: String,
+    emit: impl FnMut(String) -> Result<(), Error>,
+) -> Result<Option<Usage>, Error> {
+    infer_messages(
+        request,
+        cloud,
+        model,
+        request_messages(memory, &prompt),
+        512,
+        emit,
+    )
+    .await
+}
+
+/// Streams one completion for `messages`, handing each text delta to `emit`.
+pub(crate) async fn infer_messages(
+    request: reqwest::RequestBuilder,
+    cloud: bool,
+    model: Option<&str>,
+    messages: Vec<serde_json::Value>,
+    max_tokens: u32,
     mut emit: impl FnMut(String) -> Result<(), Error>,
 ) -> Result<Option<Usage>, Error> {
-    let mut body =
-        serde_json::json!({ "stream": true, "messages": request_messages(memory, &prompt) });
+    let mut body = serde_json::json!({ "stream": true, "messages": messages });
     if let Some(model) = model {
         body["model"] = serde_json::json!(model);
     }
     if cloud {
-        body["max_completion_tokens"] = serde_json::json!(512);
+        body["max_completion_tokens"] = serde_json::json!(max_tokens);
         body["store"] = serde_json::json!(false);
         body["stream_options"] = serde_json::json!({"include_usage": true});
         // Route only to OpenRouter providers that neither store nor train on prompts.
         body["provider"] = serde_json::json!({"data_collection": "deny"});
     } else {
-        body["max_tokens"] = serde_json::json!(512);
+        body["max_tokens"] = serde_json::json!(max_tokens);
     }
     let mut response = request
         .header("content-type", "application/json")

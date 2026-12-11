@@ -1,6 +1,7 @@
 //! Memory commands: every call authorizes the workspace first, and the developer
 //! confirms natively before a memory is attached to a folder or erased.
 
+use super::draft;
 use super::export;
 use super::identity::{self, ProjectIdentity, Resolution};
 use super::import;
@@ -469,6 +470,21 @@ impl Workspace {
         self.view()
     }
 
+    /// Adds proposals only to the memory that was bound (or absent) when the work
+    /// began; if it was cleared or bound meanwhile nothing is written or created.
+    fn propose_from(&self, was: Option<Uuid>, proposals: Vec<Proposal>) -> Result<MemoryView> {
+        let id = match (was, self.resolve()?) {
+            (Some(was), Resolution::Bound(now)) if was == now => now,
+            (None, Resolution::Unbound) if !proposals.is_empty() => {
+                identity::create(&self.local, &self.key, self.identity.clone(), None)?
+            }
+            (None, Resolution::Unbound) => return self.view(),
+            _ => return Err(MemoryError::Conflict),
+        };
+        MemoryStore::open(&self.local, id)?.add_proposals(&proposals)?;
+        self.view()
+    }
+
     fn import_file(&self, file: &str) -> Result<MemoryView> {
         if !import::listing(&self.dir).iter().any(|(c, _)| c == file) {
             return Err(MemoryError::NotFound);
@@ -566,6 +582,118 @@ pub(crate) async fn memory_export(
 ) -> Result<MemoryView> {
     command(window, workspace_id, move |ws, approver| {
         ws.export(approver, expected)
+    })
+    .await
+}
+
+/// Asks the model to draft the brief from workspace files. Nothing is saved: the
+/// draft only becomes proposals. Cloud use needs consent that lists every file sent.
+#[tauri::command]
+pub(crate) async fn memory_draft_brief(
+    window: WebviewWindow,
+    workspace_id: String,
+    model_id: String,
+    local_server: String,
+    local_model: Option<String>,
+) -> Result<MemoryView> {
+    use crate::ask::{self, cloud};
+    let cloud = match model_id.as_str() {
+        // Auto never reaches the cloud here: that needs an explicit choice.
+        ask::MODEL | ask::AUTO => false,
+        cloud::ID => true,
+        _ => return Err(MemoryError::InvalidInput),
+    };
+    let base = ask::local_base(&local_server).map_err(|_| MemoryError::InvalidInput)?;
+    let local_model = local_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned);
+    if local_model
+        .as_deref()
+        .is_some_and(|m| m.len() > 256 || m.chars().any(char::is_control))
+    {
+        return Err(MemoryError::InvalidInput);
+    }
+    let resources = workbench(&window).map_err(|_| MemoryError::WorkspaceDenied)?;
+    let local = window
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| MemoryError::Io)?;
+    let sources = {
+        let (resources, window, id) = (resources.clone(), window.clone(), workspace_id.clone());
+        tauri::async_runtime::spawn_blocking(move || {
+            let mut registry = resources
+                .workspace
+                .registry()
+                .map_err(|_| MemoryError::WorkspaceDenied)?;
+            let ws = authorize(&registry, window.label(), &id, &local)?;
+            // Ask before reading anything out: a pending offer must be answered first.
+            let captured = match ws.resolve()? {
+                Resolution::Offer { .. } => return Err(MemoryError::NotBound),
+                Resolution::Bound(id) => Some(id),
+                Resolution::Unbound => None,
+            };
+            let paths = registry
+                .ask_index_state(window.label(), &id)
+                .ok()
+                .flatten()
+                .map(|index| index.paths(400))
+                .unwrap_or_default();
+            Ok((draft::gather(&ws.dir, paths), captured))
+        })
+        .await
+        .map_err(|_| MemoryError::Io)??
+    };
+    let (sources, captured) = sources;
+    let model = if cloud {
+        cloud::MODEL.to_owned()
+    } else {
+        local_model.clone().unwrap_or_else(|| ask::MODEL.to_owned())
+    };
+    let check = || {
+        resources
+            .workspace
+            .registry()
+            .and_then(|r| r.language_root(window.label(), &workspace_id).map(drop))
+            .map_err(|_| ask::Error::WorkspaceDenied)
+    };
+    let authorization = if cloud {
+        let key = tauri::async_runtime::spawn_blocking(cloud::authorization)
+            .await
+            .map_err(|_| MemoryError::Io)?
+            .map_err(|_| MemoryError::ApprovalDeclined)?;
+        cloud::approve_review(
+            &window,
+            "Send these project files to OpenRouter to draft a brief?",
+            String::new(),
+            draft::review(&model, &sources),
+            &check,
+        )
+        .await
+        .map_err(|_| MemoryError::ApprovalDeclined)?;
+        Some(key)
+    } else {
+        None
+    };
+    let client = ask::inference_client(cloud).map_err(|_| MemoryError::Io)?;
+    let mut request = client.post(if cloud {
+        cloud::ENDPOINT.to_owned()
+    } else {
+        format!("{base}/v1/chat/completions")
+    });
+    if let Some(key) = authorization {
+        request = request.header(reqwest::header::AUTHORIZATION, key);
+    }
+    let reply = draft::complete(
+        request,
+        cloud,
+        cloud.then_some(cloud::MODEL).or(local_model.as_deref()),
+        draft::messages(&sources),
+    )
+    .await?;
+    command(window, workspace_id, move |ws, _| {
+        ws.propose_from(captured, draft::parse(&model, &reply, now())?)
     })
     .await
 }
@@ -677,7 +805,7 @@ mod tests {
             include_str!("../../permissions/memory.toml"),
             "allow-memory",
             "memory::commands::",
-            17,
+            18,
         );
     }
 
@@ -778,6 +906,97 @@ mod tests {
             ws.import_file("../x.md"),
             Err(MemoryError::NotFound)
         ));
+    }
+
+    /// Runs the drafting path against a scripted local model; returns the outcome
+    /// and the request body the model received.
+    fn draft_with(ws: &Workspace, reply: &str) -> (Result<MemoryView>, String) {
+        let sources = draft::gather(&ws.dir, vec!["src/lib.rs".into()]);
+        let frame = serde_json::json!({"choices":[{"delta":{"content":reply}}]});
+        let frames: &'static str = Box::leak(format!("data: {frame}\n\ndata: [DONE]\n\n").into());
+        let (url, server) = crate::ask::fake_server::serve(frames);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let reply = tauri::async_runtime::block_on(draft::complete(
+            client.post(url),
+            false,
+            Some("tiny"),
+            draft::messages(&sources),
+        ))
+        .unwrap();
+        let outcome = draft::parse("tiny", &reply, 1).and_then(|p| ws.propose(p));
+        (outcome, server.join().unwrap())
+    }
+
+    #[test]
+    fn a_draft_becomes_proposals_not_memory() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ws = with_files(local.path(), files.path());
+        std::fs::write(files.path().join("README.md"), "Turing is an IDE.").unwrap();
+        let (view, body) = draft_with(
+            &ws,
+            "```json\n{\"purpose\":\"An IDE\",\"structure\":\"  \",\"conventions\":\"Use pnpm\"}\n```",
+        );
+        let view = view.unwrap();
+        assert_eq!(view.proposals.len(), 2);
+        assert!(view.brief.sections.is_empty() && view.lessons.is_empty());
+        assert_eq!(view.proposals[0].origin, "Drafted by tiny");
+        assert!(body.contains("=== FILE README.md ===") && body.contains("src/lib.rs"));
+    }
+
+    #[test]
+    fn malformed_model_output_adds_nothing() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ws = with_files(local.path(), files.path());
+        let (outcome, _) = draft_with(&ws, "Sure! {\"purpose\":\"x\"}");
+        assert!(matches!(outcome, Err(MemoryError::InvalidInput)));
+        assert!(ws.view().unwrap().proposals.is_empty());
+    }
+
+    #[test]
+    fn the_cloud_consent_lists_every_file_sent() {
+        let files = tempfile::tempdir().unwrap();
+        std::fs::create_dir(files.path().join("docs")).unwrap();
+        std::fs::write(files.path().join("README.md"), "a").unwrap();
+        std::fs::write(files.path().join("AGENTS.md"), "b").unwrap();
+        std::fs::write(files.path().join("docs/design.md"), "c").unwrap();
+        std::fs::write(files.path().join("docs/big.md"), "x".repeat(17 * 1024)).unwrap();
+        let dir = Dir::open_ambient_dir(files.path(), cap_std::ambient_authority()).unwrap();
+        let paths: Vec<String> = (0..450).map(|i| format!("src/f{i}.rs")).collect();
+        let sources = draft::gather(&dir, paths);
+        let review = draft::review("qwen/qwen3-coder", &sources);
+        assert_eq!(sources.paths.len(), 400);
+        assert_eq!(sources.files.len(), 3);
+        for (path, _) in &sources.files {
+            assert!(review.contains(path), "{path}");
+        }
+        assert!(review.contains("src/f399.rs") && !review.contains("src/f400.rs"));
+        assert!(!review.contains("big.md"));
+    }
+
+    #[test]
+    fn a_draft_cannot_recreate_cleared_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = folder(dir.path(), "A", "turing");
+        save(&ws, &lesson("Use pnpm", "src")).unwrap();
+        let was = match ws.resolve().unwrap() {
+            Resolution::Bound(id) => Some(id),
+            other => panic!("{other:?}"),
+        };
+        ws.clear(&Approver::new(true)).unwrap();
+        let proposals = draft::parse("m", "{\"purpose\":\"p\"}", 1).unwrap();
+        assert!(matches!(
+            ws.propose_from(was, proposals.clone()),
+            Err(MemoryError::Conflict)
+        ));
+        assert_eq!(ws.view().unwrap().status, "none");
+        // Bound meanwhile: an unbound capture must not create a second memory.
+        let other = folder(dir.path(), "B", "elsewhere");
+        save(&other, &lesson("x", "src")).unwrap();
+        assert!(matches!(
+            other.propose_from(None, proposals.clone()),
+            Err(MemoryError::Conflict)
+        ));
+        assert_eq!(ws.propose_from(None, proposals).unwrap().proposals.len(), 1);
     }
 
     #[test]

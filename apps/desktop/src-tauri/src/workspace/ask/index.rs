@@ -162,6 +162,21 @@ impl Registry {
 }
 
 impl State {
+    /// Up to `limit` indexed paths (names only), none while paused or stopped.
+    pub(crate) fn paths(&self, limit: usize) -> Vec<String> {
+        if self.paused.load(Ordering::Relaxed) || self.cancelled.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        self.published.lock().map_or_else(
+            |_| Vec::new(),
+            |files| {
+                files.as_ref().map_or_else(Vec::new, |f| {
+                    f.documents.keys().take(limit).cloned().collect()
+                })
+            },
+        )
+    }
+
     pub(crate) fn retrieve(
         &self,
         root: &Dir,

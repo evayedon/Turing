@@ -90,6 +90,7 @@ fn main() {
             memory::commands::memory_import_pick,
             memory::commands::memory_export_preview,
             memory::commands::memory_export,
+            memory::commands::memory_draft_brief,
             extensions::extensions_list,
             extensions::extensions_pick,
             extensions::extensions_install,

@@ -110,13 +110,31 @@ pub(super) async fn approve(
     events
         .send(approval_event(passages, bytes))
         .map_err(|_| Error::Cancelled)?;
+    approve_review(
+        window,
+        "Send this Ask request to OpenRouter?",
+        payload,
+        review,
+        check,
+    )
+    .await
+}
+
+/// The native per-request consent dialog; returns `payload` only if the developer agrees.
+pub(crate) async fn approve_review(
+    window: &WebviewWindow,
+    title: &'static str,
+    payload: String,
+    review: String,
+    check: &impl Fn() -> Result<(), Error>,
+) -> Result<String, Error> {
     let window = window.clone();
     approved_payload(payload, review, check, |preview| async move {
         tauri::async_runtime::spawn_blocking(move || {
             window
                 .dialog()
                 .message(preview)
-                .title("Send this Ask request to OpenRouter?")
+                .title(title)
                 .parent(&window)
                 .kind(MessageDialogKind::Warning)
                 .buttons(MessageDialogButtons::OkCancelCustom(

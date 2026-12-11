@@ -52,4 +52,16 @@ export const memory = {
     invoke<string>("memory_export_preview", { workspaceId }),
   exportToAgents: (workspaceId: string, expected: number) =>
     invoke<MemoryView>("memory_export", { workspaceId, expected }),
+  draftBrief: (
+    workspaceId: string,
+    modelId: string,
+    localServer: string,
+    localModel: string | null,
+  ) =>
+    invoke<MemoryView>("memory_draft_brief", {
+      workspaceId,
+      modelId,
+      localServer,
+      localModel,
+    }),
 };
