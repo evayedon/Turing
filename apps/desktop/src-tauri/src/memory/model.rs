@@ -45,6 +45,7 @@ pub enum LessonStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub enum LessonSource {
     Hand,
     Proposal,
@@ -100,7 +101,7 @@ pub fn validate_brief(brief: &Brief) -> Result<(), MemoryError> {
 pub fn validate_lesson(lesson: &Lesson) -> Result<(), MemoryError> {
     checked(&lesson.text, MAX_LESSON_TEXT_BYTES, false)?;
     let Scope { paths, symbols } = &lesson.scope;
-    if paths.len() > MAX_SCOPE_ENTRIES || symbols.len() > MAX_SCOPE_ENTRIES {
+    if paths.len() + symbols.len() > MAX_SCOPE_ENTRIES {
         return Err(MemoryError::TooMany);
     }
     for path in paths {
@@ -109,10 +110,19 @@ pub fn validate_lesson(lesson: &Lesson) -> Result<(), MemoryError> {
         }
     }
     for symbol in symbols {
-        checked(symbol, MAX_SCOPE_PATH_BYTES, false)?;
+        single_line(symbol)?;
     }
     if let LessonSource::Import { file } = &lesson.source {
-        checked(file, MAX_SCOPE_PATH_BYTES, false)?;
+        single_line(file)?;
+    }
+    Ok(())
+}
+
+/// Non-empty, within the path cap, and free of every control character.
+fn single_line(s: &str) -> Result<(), MemoryError> {
+    checked(s, MAX_SCOPE_PATH_BYTES, false)?;
+    if s.chars().any(char::is_control) {
+        return Err(MemoryError::InvalidInput);
     }
     Ok(())
 }
@@ -122,14 +132,8 @@ pub fn normalize_scope_path(path: &str) -> Result<String, MemoryError> {
     if path.len() > MAX_SCOPE_PATH_BYTES {
         return Err(MemoryError::TooLarge);
     }
+    single_line(path)?;
     let path = path.replace('\\', "/");
-    let bytes = path.as_bytes();
-    if path.starts_with('/')
-        || path.contains('\0')
-        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-    {
-        return Err(MemoryError::InvalidInput);
-    }
     let mut parts = Vec::new();
     for part in path.split('/') {
         match part {
@@ -137,6 +141,14 @@ pub fn normalize_scope_path(path: &str) -> Result<String, MemoryError> {
             ".." => return Err(MemoryError::InvalidInput),
             p => parts.push(p),
         }
+    }
+    // Absolute (`/x`) or drive-prefixed (`C:`) paths are judged after
+    // cleanup, so `./C:/x` and `.//etc` cannot slip through.
+    let first_is_drive = parts.first().is_some_and(|p| {
+        p.as_bytes().get(1) == Some(&b':') && p.as_bytes()[0].is_ascii_alphabetic()
+    });
+    if path.trim_start_matches("./").starts_with('/') || first_is_drive {
+        return Err(MemoryError::InvalidInput);
     }
     if parts.is_empty() {
         return Err(MemoryError::InvalidInput);
@@ -176,6 +188,28 @@ mod tests {
             assert_eq!(normalize_scope_path(bad), Err(InvalidInput), "{bad:?}");
         }
         assert_eq!(normalize_scope_path(&"a".repeat(257)), Err(TooLarge));
+        for bad in [
+            "./C:/x",
+            ".//etc",
+            "./../x",
+            "src/a\rb",
+            "src/\u{1b}x",
+            "a\nb",
+            "a\tb",
+        ] {
+            assert_eq!(normalize_scope_path(bad), Err(InvalidInput), "{bad:?}");
+        }
+        for ok in [
+            "src/agent/",
+            "./src//x.rs",
+            "src\\x.rs",
+            "a/./b",
+            "x/y:z",
+            "a",
+        ] {
+            let n = normalize_scope_path(ok).unwrap();
+            assert_eq!(normalize_scope_path(&n), Ok(n.clone()), "{ok:?}");
+        }
     }
 
     #[test]
@@ -206,6 +240,24 @@ mod tests {
     }
 
     #[test]
+    fn scope_cap_is_combined_and_text_is_single_line() {
+        let mut l = lesson();
+        l.scope.paths = vec!["a".into(); 8];
+        l.scope.symbols = vec!["s".into(); 8];
+        assert_eq!(validate_lesson(&l), Ok(()));
+        l.scope.paths = vec!["a".into(); 9];
+        assert_eq!(validate_lesson(&l), Err(TooMany));
+        for bad in ["src/a\rb", "src/\u{1b}x"] {
+            let mut l = lesson();
+            l.scope.paths = vec![bad.into()];
+            assert_eq!(validate_lesson(&l), Err(InvalidInput), "{bad:?}");
+            let mut l = lesson();
+            l.scope.symbols = vec![bad.into()];
+            assert_eq!(validate_lesson(&l), Err(InvalidInput), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn unknown_fields_are_refused() {
         let mut v = serde_json::to_value(lesson()).unwrap();
         assert!(serde_json::from_value::<Lesson>(v.clone()).is_ok());
@@ -213,5 +265,7 @@ mod tests {
         assert!(serde_json::from_value::<Lesson>(v).is_err());
         let import = serde_json::to_value(LessonSource::Import { file: "a".into() }).unwrap();
         assert_eq!(import, serde_json::json!({ "import": { "file": "a" } }));
+        let extra = serde_json::json!({ "import": { "file": "a", "x": 1 } });
+        assert!(serde_json::from_value::<LessonSource>(extra).is_err());
     }
 }
