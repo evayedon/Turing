@@ -9,7 +9,7 @@ use crate::agent::checkpoint::atomic_write;
 use crate::drafts::{private_dir, sync_dir};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -469,11 +469,14 @@ impl MemoryStore {
         let created = !self.root.join(LOG).exists();
         let mut file = fs::OpenOptions::new()
             .create(true)
-            .append(true)
+            .write(true)
+            .truncate(false)
             .open(self.root.join(LOG))
             .map_err(io)?;
         // Drop a torn tail from an interrupted append before adding the new line.
+        // Not an append-mode handle: Windows refuses to resize those.
         file.set_len(valid as u64).map_err(io)?;
+        file.seek(io::SeekFrom::Start(valid as u64)).map_err(io)?;
         file.write_all(&line).map_err(io)?;
         file.sync_all().map_err(io)?;
         if created {
