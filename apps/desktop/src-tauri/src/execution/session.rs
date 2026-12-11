@@ -321,22 +321,10 @@ fn launch(
         };
         return Ok((spawned, Box::new(child.stderr)));
     }
+    #[cfg(not(windows))]
     let mut child = command.spawn()?;
-    // shortcut: an unsandboxed (user-approved) Windows server joins its job just after it
-    // starts, so a grandchild spawned in that microsecond window escapes the tree kill; spawn
-    // suspended if that ever matters.
     #[cfg(windows)]
-    let job = {
-        use std::os::windows::io::AsRawHandle;
-        match crate::terminal::platform::guard_handle(child.as_raw_handle()) {
-            Ok(job) => job,
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(io::Error::other("could not attach the server to a job"));
-            }
-        }
-    };
+    let (mut child, job) = process::spawn_guarded(command)?;
     let pipes = (child.stdin.take(), child.stdout.take(), child.stderr.take());
     let (Some(stdin), Some(stdout), Some(stderr)) = pipes else {
         kill_group(&child);
@@ -875,6 +863,62 @@ mod tests {
                 drop(process);
             }
             wait_until("process tree killed", || running(&marker) == 0);
+        }
+    }
+
+    #[test]
+    fn stop_and_drop_kill_descendants_after_the_leader_exits() {
+        let root = isolated_tempdir();
+        let path = root.path();
+        let cwd = Dir::open_ambient_dir(path, ambient_authority()).unwrap();
+        let args = [
+            "-c".to_owned(),
+            "(printf 'ready\\n'; exec /bin/sleep 60) & exit 7".to_owned(),
+        ];
+        for stop in [true, false] {
+            let mut process = ServerProcess::start_with(
+                SessionSpec {
+                    session_id: Uuid::new_v4(),
+                    program: Path::new("/bin/sh"),
+                    args: &args,
+                    cwd: &cwd,
+                    cwd_path: path,
+                    profile: ServerProfile {
+                        data: path,
+                        temp: path,
+                        workspace: None,
+                    },
+                    env: &[],
+                    record_grant: &mut |_| Ok(()),
+                },
+                &|_| true,
+                |_, _, _, _, _| Availability::Unavailable("forced for the test"),
+            )
+            .unwrap();
+            let (_, stdout) = process.take_io();
+            let (events, observed) = mpsc::channel();
+            let reader = thread::spawn(move || {
+                let mut stdout = BufReader::new(stdout);
+                let mut line = String::new();
+                stdout.read_line(&mut line).unwrap();
+                assert_eq!(line, "ready\n");
+                events.send(()).unwrap();
+                // Sleep inherits stdout, so EOF means the remaining descendant stopped.
+                assert_eq!(stdout.read_line(&mut line).unwrap(), 0);
+                events.send(()).unwrap();
+            });
+
+            let timeout = Duration::from_secs(5);
+            observed.recv_timeout(timeout).unwrap();
+            wait_until("leader exited", || process.exited());
+            assert_eq!(observed.try_recv(), Err(mpsc::TryRecvError::Empty));
+            if stop {
+                process.stop(&[]).unwrap();
+            } else {
+                drop(process);
+            }
+            observed.recv_timeout(timeout).unwrap();
+            reader.join().unwrap();
         }
     }
 

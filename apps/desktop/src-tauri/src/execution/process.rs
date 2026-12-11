@@ -34,11 +34,91 @@ pub(super) fn prepare(command: &mut Command, cwd: &Dir, _: &Path) {
 
 #[cfg(windows)]
 pub(super) fn prepare(command: &mut Command, _: &Dir, cwd_path: &Path) {
-    use std::os::windows::process::CommandExt;
-    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-    command
-        .current_dir(cwd_path)
-        .creation_flags(CREATE_NO_WINDOW);
+    command.current_dir(cwd_path);
+}
+
+#[cfg(windows)]
+pub(super) fn spawn_guarded(
+    command: &mut Command,
+) -> io::Result<(Child, crate::terminal::platform::ProcessGuard)> {
+    use std::os::windows::{io::AsRawHandle, process::CommandExt};
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+
+    let mut child = command
+        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+        .spawn()?;
+    let guarded = crate::terminal::platform::guard_handle(child.as_raw_handle())
+        .map_err(|_| io::Error::other("could not attach the process to a job"))
+        .and_then(|job| {
+            resume_primary_thread(child.id())?;
+            Ok(job)
+        });
+    match guarded {
+        Ok(job) => Ok((child, job)),
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(error)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn resume_primary_thread(pid: u32) -> io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD,
+                THREADENTRY32,
+            },
+            Threading::{
+                GetProcessIdOfThread, OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION,
+                THREAD_SUSPEND_RESUME,
+            },
+        },
+    };
+
+    // A newly created suspended process has only its primary thread.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let size = std::mem::size_of::<THREADENTRY32>() as u32;
+    let mut entry = THREADENTRY32 {
+        dwSize: size,
+        ..Default::default()
+    };
+    let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) };
+    while found != 0 {
+        if entry.dwSize >= size && entry.th32OwnerProcessID == pid {
+            let thread = unsafe {
+                OpenThread(
+                    THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+                    0,
+                    entry.th32ThreadID,
+                )
+            };
+            if thread.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+            // Recheck ownership in case the thread ID changed hands after the snapshot.
+            if unsafe { GetProcessIdOfThread(thread.as_raw_handle()) } != pid {
+                return Err(io::Error::other("the primary thread changed ownership"));
+            }
+            return match unsafe { ResumeThread(thread.as_raw_handle()) } {
+                1 => Ok(()),
+                u32::MAX => Err(io::Error::last_os_error()),
+                _ => Err(io::Error::other("unexpected primary thread suspend count")),
+            };
+        }
+        entry.dwSize = size;
+        found = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) };
+    }
+    Err(io::Error::last_os_error())
 }
 
 #[cfg(unix)]
@@ -202,18 +282,13 @@ pub(super) fn supervise(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
     let mut child = command
         .spawn()
         .map_err(|_| ExecutionError::ProcessUnavailable)?;
     #[cfg(windows)]
-    let guard = match crate::terminal::platform::guard(&child) {
-        Ok(guard) => Some(guard),
-        Err(_) if exited_during_job_assignment(&child) => None,
-        Err(_) => {
-            terminate(&mut child);
-            return Err(ExecutionError::ProcessUnavailable);
-        }
-    };
+    let (mut child, guard) =
+        spawn_guarded(command).map_err(|_| ExecutionError::ProcessUnavailable)?;
     let result = collect(&mut child, progress, stopped, building, timeout);
     #[cfg(windows)]
     drop(guard);
@@ -221,17 +296,6 @@ pub(super) fn supervise(
         terminate(&mut child);
     }
     result
-}
-
-#[cfg(windows)]
-fn exited_during_job_assignment(child: &Child) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
-
-    // Assignment can lose a race to a short-lived child that has begun
-    // exiting but whose process handle is not yet signalled. Do not continue
-    // with a live process outside the job.
-    unsafe { WaitForSingleObject(child.as_raw_handle(), 50) == WAIT_OBJECT_0 }
 }
 
 #[cfg(unix)]
@@ -360,6 +424,52 @@ mod tests {
             version_output(&captured.state()).as_deref(),
             Some("version\n")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn guarded_spawn_resumes_leader_and_cleans_up_its_descendant() {
+        use std::{
+            io::{BufRead, BufReader},
+            os::windows::io::AsRawHandle,
+            sync::mpsc,
+        };
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+        };
+
+        let node = super::super::session::resolve_server_program("node").unwrap();
+        let script = "require('node:child_process').spawn(process.execPath, ['-e', \
+            'console.log(\"ready\"); setInterval(() => {}, 1000)'], \
+            { stdio: ['ignore', 'inherit', 'ignore'] }); process.exit(7);";
+        let (mut leader, job) = spawn_guarded(
+            Command::new(node)
+                .args(["-e", script])
+                .stdout(Stdio::piped()),
+        )
+        .unwrap();
+        let mut stdout = BufReader::new(leader.stdout.take().unwrap());
+        let (events, observed) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            assert_eq!(line.trim_end(), "ready");
+            events.send(()).unwrap();
+            assert_eq!(stdout.read_line(&mut line).unwrap(), 0);
+            events.send(()).unwrap();
+        });
+
+        let timeout = Duration::from_secs(10);
+        observed.recv_timeout(timeout).unwrap();
+        assert_eq!(
+            unsafe { WaitForSingleObject(leader.as_raw_handle(), 10_000) },
+            WAIT_OBJECT_0
+        );
+        assert_eq!(leader.wait().unwrap().code(), Some(7));
+        assert_eq!(observed.try_recv(), Err(mpsc::TryRecvError::Empty));
+        drop(job);
+        observed.recv_timeout(timeout).unwrap();
+        reader.join().unwrap();
     }
 
     #[test]
