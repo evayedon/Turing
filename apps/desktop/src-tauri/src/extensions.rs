@@ -215,9 +215,11 @@ impl ExtensionService {
         let extension = root.join(&manifest.id);
         private_dir(&extension).map_err(|_| ExtensionError::Io)?;
         let destination = extension.join(&manifest.version);
-        if destination.symlink_metadata().is_ok() {
-            return Err(ExtensionError::InvalidSource);
-        }
+        let registered = pending
+            .prior
+            .as_ref()
+            .is_some_and(|prior| prior.manifest.version == manifest.version);
+        install::clear_orphan(root, &manifest.id, &manifest.version, registered)?;
         fs::rename(pending.staged.path(), &destination).map_err(|_| ExtensionError::Io)?;
         let entry = Installed {
             manifest,
@@ -452,6 +454,47 @@ mod tests {
         )
         .unwrap();
         folder
+    }
+
+    #[test]
+    fn retries_an_orphaned_install() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let destination = path.join("demo.tools/1.0.0");
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(destination.join("orphan"), b"old contents").unwrap();
+        assert!(load(path).unwrap().is_empty());
+
+        let service = ExtensionService::default();
+        let source = source("Demo", "1.0.0", serde_json::json!({}));
+        let preview = service.pick(path, source.path()).unwrap();
+        service.install(path, preview.preview_id, |_| true).unwrap();
+
+        assert_eq!(load(path).unwrap()["demo.tools"].manifest.version, "1.0.0");
+        assert!(destination.join("turing-extension.json").is_file());
+        assert!(!destination.join("orphan").exists());
+    }
+
+    #[test]
+    fn refuses_to_replace_a_registered_version() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let service = ExtensionService::default();
+        let original = source("Original", "1.0.0", serde_json::json!({}));
+        let preview = service.pick(path, original.path()).unwrap();
+        service.install(path, preview.preview_id, |_| true).unwrap();
+
+        let registry = fs::read(path.join(STATE)).unwrap();
+        let manifest = path.join("demo.tools/1.0.0/turing-extension.json");
+        let installed = fs::read(&manifest).unwrap();
+        let replacement = source("Replacement", "1.0.0", serde_json::json!({}));
+        let preview = service.pick(path, replacement.path()).unwrap();
+        assert!(matches!(
+            service.install(path, preview.preview_id, |_| true),
+            Err(ExtensionError::InvalidSource)
+        ));
+        assert_eq!(fs::read(path.join(STATE)).unwrap(), registry);
+        assert_eq!(fs::read(manifest).unwrap(), installed);
     }
 
     #[test]

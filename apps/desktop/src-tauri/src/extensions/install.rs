@@ -13,6 +13,29 @@ const MANIFEST: &str = "turing-extension.json";
 const MAX_ENTRIES: usize = 200;
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
 
+pub(super) fn clear_orphan(
+    root: &Path,
+    id: &str,
+    version: &str,
+    registered: bool,
+) -> Result<(), ExtensionError> {
+    let root = open_root(root, ExtensionError::Io)?;
+    let extension = root.open_dir_nofollow(id).map_err(|_| ExtensionError::Io)?;
+    let metadata = match extension.symlink_metadata(version) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(ExtensionError::Io),
+    };
+    if registered || is_link(&metadata) || !metadata.is_dir() {
+        return Err(ExtensionError::InvalidSource);
+    }
+    extension
+        .open_dir_nofollow(version)
+        .map_err(|_| ExtensionError::Io)?
+        .remove_open_dir_all()
+        .map_err(|_| ExtensionError::Io)
+}
+
 /// Copies into a fresh staging directory owned by the caller. The manifest is parsed
 /// from those staged bytes, so the approval describes exactly what would be installed.
 pub(crate) fn stage(source: &Path, staging: &Path) -> Result<manifest::Manifest, ExtensionError> {
@@ -215,6 +238,26 @@ mod tests {
             Err(ExtensionError::TooLarge)
         );
         assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orphan_cleanup_refuses_linked_destinations() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = source();
+        let extension = root.path().join("demo.theme");
+        fs::create_dir(&extension).unwrap();
+        let destination = extension.join("1.0.0");
+        symlink(outside.path(), &destination).unwrap();
+
+        assert_eq!(
+            clear_orphan(root.path(), "demo.theme", "1.0.0", false),
+            Err(ExtensionError::InvalidSource)
+        );
+        assert!(destination.symlink_metadata().unwrap().is_symlink());
+        assert!(outside.path().join(MANIFEST).is_file());
     }
 
     #[cfg(unix)]
