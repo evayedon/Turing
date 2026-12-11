@@ -164,6 +164,13 @@ fn proposal(source: ImportSource, name: &str, entry: &Value, vscode: bool) -> Pr
         {
             problems.push("Resolve command and argument variables before importing.".into());
         }
+        if args
+            .as_ref()
+            .and_then(Option::as_ref)
+            .is_some_and(|args| args.iter().any(|arg| arg_may_hold_credential(arg)))
+        {
+            warnings.push("An argument may contain a credential. Turing stores and shows arguments in plain text; prefer an environment secret if the server supports one.".into());
+        }
         (
             Transport::Stdio {
                 program: program.to_owned(),
@@ -226,21 +233,38 @@ fn proposal(source: ImportSource, name: &str, entry: &Value, vscode: bool) -> Pr
 /// rules cannot tell from an ordinary path: a segment naming a credential, or one that looks
 /// like a token (20+ characters of letters and digits).
 fn url_may_hold_credential(url: &reqwest::Url) -> bool {
-    let secret_segment = |segment: &str| {
-        let lower = segment.to_ascii_lowercase();
-        QUERY_WORDS.iter().any(|word| lower.contains(word))
-            || (segment.len() >= 20
-                && segment
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-                && segment.chars().any(|c| c.is_ascii_digit())
-                && segment.chars().any(|c| c.is_ascii_alphabetic()))
-    };
     url.path().contains(';')
         || url.query().is_some_and(|query| query.contains(';'))
         || url
             .path_segments()
-            .is_some_and(|mut segments| segments.any(secret_segment))
+            .is_some_and(|mut segments| segments.any(looks_like_credential))
+}
+
+fn looks_like_credential(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    QUERY_WORDS.iter().any(|word| lower.contains(word))
+        || (segment.len() >= 20
+            && segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && segment.chars().any(|c| c.is_ascii_digit())
+            && segment.chars().any(|c| c.is_ascii_alphabetic()))
+}
+
+/// A token passed as a flag (`--token`, `--api-key=…`), as a bare value, or inside a URL
+/// argument such as `mcp-remote https://host/sk-…` or `?apikey=…`.
+fn arg_may_hold_credential(arg: &str) -> bool {
+    match reqwest::Url::parse(arg) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => {
+            url_may_hold_credential(&url)
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.query_pairs().any(|(name, value)| {
+                    looks_like_credential(&name) || looks_like_credential(&value)
+                })
+        }
+        _ => arg.split('=').any(looks_like_credential),
+    }
 }
 
 #[cfg(test)]
@@ -325,6 +349,23 @@ mod tests {
                     .len(),
                 proposal.warnings.len()
             );
+        }
+    }
+
+    #[test]
+    fn warns_about_arguments_that_may_hold_credentials() {
+        let text = serde_json::json!({"mcpServers": {
+            "flag": {"command":"npx", "args":["-y","server","--token","abc"]},
+            "inline": {"command":"npx", "args":["server","--api-key=abc"]},
+            "bare": {"command":"npx", "args":["server","ghp_4f9a8b7c6d5e4f3a2b1c0d9e8f7a"]},
+            "url": {"command":"npx", "args":["mcp-remote","https://mcp.example.test/sse?apikey=abc"]},
+            "userinfo": {"command":"npx", "args":["mcp-remote","https://user:pw@mcp.example.test/sse"]},
+            "plain": {"command":"npx", "args":["-y","@modelcontextprotocol/server-github","https://mcp.example.test/v1/mcp?page=2","server.js"]}
+        }});
+        for proposal in parse(ImportSource::Cursor, &text.to_string()).unwrap() {
+            let name = &proposal.definition.name;
+            assert!(proposal.problems.is_empty(), "{name}");
+            assert_eq!(!proposal.warnings.is_empty(), name != "plain", "{name}");
         }
     }
 
