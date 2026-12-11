@@ -511,7 +511,7 @@ fn sync(dir: &Path) -> Result<()> {
     sync_dir(dir).map_err(|_| MemoryError::Io)
 }
 
-fn guard() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn guard() -> std::sync::MutexGuard<'static, ()> {
     MEMORY_CHANGES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

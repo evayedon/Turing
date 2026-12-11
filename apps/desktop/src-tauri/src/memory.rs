@@ -3,6 +3,7 @@
 // Unused until the store and commands land in later v0.5 tasks.
 #![allow(dead_code)]
 
+pub mod identity;
 pub mod model;
 pub mod store;
 

@@ -165,6 +165,26 @@ fn validate_pathspec(path: &str) -> Result<()> {
 
 // ── Subprocess ───────────────────────────────────────────────────────────────
 
+/// The smallest root commit hash, which names the project across clones and worktrees.
+/// `None` for shallow clones (their first commit is not the real root), empty
+/// repositories and any git failure.
+#[allow(dead_code)] // Used by the memory commands in a later v0.5 task.
+pub(crate) fn root_commit(root: &Path) -> Option<String> {
+    let text = |args: &[&str]| {
+        let out = run_git(root, args).ok().filter(|o| o.status.success())?;
+        String::from_utf8(out.stdout).ok()
+    };
+    if text(&["rev-parse", "--is-shallow-repository"])?.trim() != "false" {
+        return None;
+    }
+    text(&["rev-list", "--max-parents=0", "HEAD"])?
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .min()
+        .map(str::to_owned)
+}
+
 fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
     Command::new("git")
         .arg("-C")
@@ -658,6 +678,46 @@ mod tests {
             "git {args:?} failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn root_commit_reads_the_first_commit_and_ignores_shallow_clones() {
+        let empty = repository();
+        assert_eq!(root_commit(empty.path()), None);
+
+        let folder = repository();
+        let root = folder.path();
+        let head = |args: &[&str]| {
+            let out = run_git(root, args).unwrap();
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        fs::write(root.join("a"), "1").unwrap();
+        git(root, &["add", "."]);
+        git(root, &["commit", "--quiet", "-m", "first"]);
+        let first = head(&["rev-parse", "HEAD"]);
+        fs::write(root.join("a"), "2").unwrap();
+        git(root, &["commit", "--quiet", "-am", "second"]);
+        assert_eq!(root_commit(root), Some(first));
+
+        let clone = tempfile::tempdir().unwrap();
+        let path = root.display().to_string().replace('\\', "/");
+        let url = format!(
+            "file://{}{path}",
+            if path.starts_with('/') { "" } else { "/" }
+        );
+        let dest = clone.path().join("c");
+        git(
+            clone.path(),
+            &[
+                "clone",
+                "--quiet",
+                "--depth",
+                "1",
+                &url,
+                dest.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(root_commit(&dest), None);
     }
 
     fn repository() -> TempDir {
