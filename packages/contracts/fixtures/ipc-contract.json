@@ -919,6 +919,49 @@
       "yaml"
     ]
   },
+  "memory": {
+    "view": {
+      "status": "bound",
+      "version": 1,
+      "brief": { "sections": { "purpose": "An IDE" } },
+      "lessons": [
+        {
+          "id": "00000000-0000-0000-0000-000000000001",
+          "kind": "rule",
+          "text": "Use pnpm",
+          "scope": { "paths": ["src/a"], "symbols": [] },
+          "evidence": [],
+          "weight": 0,
+          "status": "active",
+          "source": "hand",
+          "created": 1,
+          "updated": 1
+        }
+      ],
+      "proposals": [
+        {
+          "id": "00000000-0000-0000-0000-000000000002",
+          "change": { "brief": { "section": "conventions", "text": "Tabs" } },
+          "origin": "Ask conventions",
+          "flags": [],
+          "created": 3
+        }
+      ],
+      "offer": null,
+      "boundFolders": 1,
+      "historyFrom": 0
+    },
+    "offerView": {
+      "status": "offer",
+      "version": 0,
+      "brief": { "sections": {} },
+      "lessons": [],
+      "proposals": [],
+      "offer": { "name": "turing", "lessons": 2, "lastUsed": 5 },
+      "boundFolders": 0,
+      "historyFrom": null
+    }
+  },
   "mcp": {
     "errors": [
       "INVALID_DEFINITION",

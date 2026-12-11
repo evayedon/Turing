@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-memory"
+description = "Read and change a project's memory in the workbench."
+commands.allow = ["memory_state", "memory_attach", "memory_brief_save", "memory_lesson_save", "memory_lesson_delete", "memory_proposal_approve", "memory_proposal_dismiss", "memory_history", "memory_restore", "memory_propose_conventions", "memory_unbind", "memory_clear"]

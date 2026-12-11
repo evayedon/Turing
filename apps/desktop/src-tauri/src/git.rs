@@ -168,7 +168,6 @@ fn validate_pathspec(path: &str) -> Result<()> {
 /// The smallest root commit hash, which names the project across clones and worktrees.
 /// `None` for shallow clones (their first commit is not the real root), empty
 /// repositories and any git failure.
-#[allow(dead_code)] // Used by the memory commands in a later v0.5 task.
 pub(crate) fn root_commit(root: &Path) -> Option<String> {
     let text = |args: &[&str]| {
         let out = run_git(root, args).ok().filter(|o| o.status.success())?;

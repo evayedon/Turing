@@ -97,38 +97,72 @@ pub struct Proposal {
     pub created: u64,
 }
 
+pub(crate) struct Snapshot {
+    pub(crate) version: u64,
+    pub(crate) brief: Brief,
+    pub(crate) lessons: Vec<Lesson>,
+    pub(crate) proposals: Vec<Proposal>,
+    /// Newest first.
+    pub(crate) history: Vec<LogEntry>,
+}
+
+/// Test setup standing in for `identity::create`, the only maker of a memory's root.
+#[cfg(test)]
+fn make_root(app_local_data: &Path, memory_id: Uuid) {
+    let dir = app_local_data.join("memory").join(memory_id.to_string());
+    fs::create_dir_all(dir).unwrap();
+}
+
 pub(crate) struct MemoryStore {
     root: PathBuf,
     log_cap: u64,
 }
 
 impl MemoryStore {
-    /// Creates only `memory/<memory_id>/`; other entries under `memory/` are not memories.
+    /// Opens an existing memory; see `make`.
     pub(crate) fn open(app_local_data: &Path, memory_id: Uuid) -> Result<Self> {
         Self::open_capped(app_local_data, memory_id, LOG_CAP_BYTES)
     }
 
     #[cfg(test)]
     fn open_with_log_cap(app_local_data: &Path, memory_id: Uuid, cap: u64) -> Result<Self> {
+        make_root(app_local_data, memory_id);
         Self::open_capped(app_local_data, memory_id, cap)
     }
 
     fn open_capped(app_local_data: &Path, memory_id: Uuid, log_cap: u64) -> Result<Self> {
-        fs::create_dir_all(app_local_data).map_err(|_| MemoryError::Io)?;
-        let parent = app_local_data.join("memory");
-        let root = parent.join(memory_id.to_string());
-        for dir in [
-            &parent,
-            &root,
-            &root.join("lessons"),
-            &root.join("proposals"),
-        ] {
-            private_dir(dir).map_err(|_| MemoryError::Io)?;
-        }
-        let store = Self { root, log_cap };
+        let store = Self::make(app_local_data, memory_id, log_cap)?;
         let _guard = guard();
         store.reconcile()?;
         Ok(store)
+    }
+
+    /// Only `identity::create` makes a memory's root folder; a missing root is
+    /// `NotFound`, never rebuilt, so a stale handle cannot bring an erased memory
+    /// back. The subfolders are made non-recursively for the same reason.
+    fn make(app_local_data: &Path, memory_id: Uuid, log_cap: u64) -> Result<Self> {
+        let root = app_local_data.join("memory").join(memory_id.to_string());
+        let store = Self { root, log_cap };
+        store.require_root()?;
+        for dir in ["lessons", "proposals"] {
+            private_dir(&store.root.join(dir)).map_err(|_| MemoryError::Io)?;
+        }
+        Ok(store)
+    }
+
+    fn require_root(&self) -> Result<()> {
+        match fs::symlink_metadata(&self.root) {
+            Ok(m) if m.is_dir() => Ok(()),
+            Ok(_) => Err(MemoryError::InvalidInput),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(MemoryError::NotFound),
+            Err(_) => Err(MemoryError::Io),
+        }
+    }
+
+    /// The folder handle without recovery, for callers that already hold the lock and
+    /// call `snapshot_locked`.
+    pub(super) fn handle(app_local_data: &Path, memory_id: Uuid) -> Result<Self> {
+        Self::make(app_local_data, memory_id, LOG_CAP_BYTES)
     }
 
     /// The log is written first, so a log entry ahead of `version` is a change that
@@ -136,6 +170,7 @@ impl MemoryStore {
     /// mutation, so no handle ever appends a version twice. A torn log tail is dropped
     /// and an approved proposal whose file survived the crash is removed.
     fn reconcile(&self) -> Result<()> {
+        self.require_root()?;
         let version = self.version()?;
         let (entries, valid) = self.read_log()?;
         let log = self.root.join(LOG);
@@ -163,6 +198,18 @@ impl MemoryStore {
         }
         // Recovery never trims: a restore in progress still needs its entries.
         Ok(())
+    }
+
+    /// Everything a view shows, read in one pass after recovery. Call with the lock held.
+    pub(super) fn snapshot_locked(&self) -> Result<Snapshot> {
+        self.reconcile()?;
+        Ok(Snapshot {
+            version: self.version()?,
+            brief: self.brief()?,
+            lessons: self.lessons()?,
+            proposals: self.proposals()?,
+            history: self.history()?,
+        })
     }
 
     pub(crate) fn version(&self) -> Result<u64> {
@@ -355,15 +402,6 @@ impl MemoryStore {
         }
         self.trim_log()?;
         Ok(version)
-    }
-
-    pub(crate) fn clear(self) -> Result<()> {
-        let _guard = guard();
-        match fs::remove_dir_all(&self.root) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(_) => Err(MemoryError::Io),
-        }
     }
 
     fn expect(&self, expected: u64) -> Result<u64> {
@@ -628,8 +666,43 @@ mod tests {
         }
     }
 
+    fn open_at(dir: &Path, id: Uuid) -> Result<MemoryStore> {
+        make_root(dir, id);
+        MemoryStore::open(dir, id)
+    }
+
+    #[test]
+    fn a_stale_handle_cannot_recreate_an_erased_memory_and_unknown_ids_are_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let unknown = Uuid::new_v4();
+        assert_eq!(
+            MemoryStore::open(dir.path(), unknown).err(),
+            Some(MemoryError::NotFound)
+        );
+        assert!(!dir.path().join("memory").exists());
+
+        let id = super::super::identity::create(dir.path(), "A", None, None).unwrap();
+        let stale = MemoryStore::open(dir.path(), id).unwrap();
+        super::super::identity::unbind_memory(dir.path(), id).unwrap();
+        super::super::identity::erase(dir.path(), id).unwrap();
+        let root = dir.path().join("memory").join(id.to_string());
+        assert!(stale.save_brief(0, &brief("x"), Actor::Developer).is_err());
+        assert!(stale
+            .save_lesson(0, &lesson("x"), Actor::Developer)
+            .is_err());
+        assert!(stale
+            .add_proposal(&proposal(ProposedChange::Brief {
+                section: BriefSection::Purpose,
+                text: "x".into()
+            }))
+            .is_err());
+        assert!(!root.exists());
+        assert!(MemoryStore::open(dir.path(), id).is_err());
+        assert!(!root.exists());
+    }
+
     fn open(dir: &Path) -> MemoryStore {
-        MemoryStore::open(dir, Uuid::new_v4()).unwrap()
+        open_at(dir, Uuid::new_v4()).unwrap()
     }
 
     fn proposal(change: ProposedChange) -> Proposal {
@@ -640,6 +713,25 @@ mod tests {
             flags: vec![],
             created: 1,
         }
+    }
+
+    #[test]
+    fn a_snapshot_matches_the_individual_getters() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_at(dir.path(), Uuid::new_v4()).unwrap();
+        store
+            .save_brief(0, &brief("Purpose"), Actor::Developer)
+            .unwrap();
+        let snap = {
+            let _guard = guard();
+            store.snapshot_locked().unwrap()
+        };
+        assert_eq!(snap.version, store.version().unwrap());
+        assert_eq!(snap.brief, store.brief().unwrap());
+        assert_eq!(snap.lessons, store.lessons().unwrap());
+        assert_eq!(snap.proposals, store.proposals().unwrap());
+        assert_eq!(snap.history, store.history().unwrap());
+        assert_eq!(snap.version, 1);
     }
 
     #[test]
@@ -810,7 +902,7 @@ mod tests {
     fn an_interrupted_write_is_finished_on_open() {
         let dir = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
-        let store = MemoryStore::open(dir.path(), id).unwrap();
+        let store = open_at(dir.path(), id).unwrap();
         store.save_brief(0, &brief("A"), Actor::Developer).unwrap();
         let l = lesson("x");
         store.save_lesson(1, &l, Actor::Developer).unwrap();
@@ -823,7 +915,7 @@ mod tests {
             .unwrap();
         log.write_all(b"{\"version\":3,").unwrap();
         drop(log);
-        let reopened = MemoryStore::open(dir.path(), id).unwrap();
+        let reopened = open_at(dir.path(), id).unwrap();
         assert_eq!(reopened.version(), Ok(2));
         assert_eq!(reopened.lessons().unwrap(), vec![l.clone()]);
         assert_eq!(reopened.history().unwrap().len(), 2);
@@ -839,18 +931,6 @@ mod tests {
         let store = open(dir.path());
         assert!(store.lessons().unwrap().is_empty());
         assert!(dir.path().join("memory/bindings.json").is_file());
-    }
-
-    #[test]
-    fn clear_removes_everything() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = open(dir.path());
-        store
-            .save_lesson(0, &lesson("x"), Actor::Developer)
-            .unwrap();
-        let root = store.root.clone();
-        store.clear().unwrap();
-        assert!(!root.exists());
     }
 
     fn fail_at(name: &'static str) {
@@ -915,7 +995,7 @@ mod tests {
     fn an_approved_proposal_is_removed_after_a_crash_before_the_unlink() {
         let dir = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
-        let store = MemoryStore::open(dir.path(), id).unwrap();
+        let store = open_at(dir.path(), id).unwrap();
         let p = proposal(ProposedChange::Lesson(lesson("keep")));
         store.add_proposal(&p).unwrap();
         fail_at("before_unlink");
@@ -929,7 +1009,7 @@ mod tests {
         store.add_proposal(&q).unwrap();
         fail_at("before_unlink");
         assert_eq!(store.approve_proposal(1, q.id, None), Err(Io));
-        let reopened = MemoryStore::open(dir.path(), id).unwrap();
+        let reopened = open_at(dir.path(), id).unwrap();
         assert!(reopened.proposals().unwrap().is_empty());
         assert_eq!(reopened.lessons().unwrap().len(), 2);
     }

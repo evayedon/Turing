@@ -1,0 +1,675 @@
+//! Memory commands: every call authorizes the workspace first, and the developer
+//! confirms natively before a memory is attached to a folder or erased.
+
+use super::identity::{self, ProjectIdentity, Resolution};
+use super::model::{normalize_scope_path, validate_brief, Brief, BriefSection, Lesson};
+use super::store::{Actor, LogEntry, MemoryStore, Proposal, ProposedChange};
+use super::MemoryError;
+use crate::mcp::approval::NativeMcpApprover;
+use crate::windows::workbench;
+use crate::workspace::Registry;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{Manager, WebviewWindow};
+use uuid::Uuid;
+
+type Result<T> = std::result::Result<T, MemoryError>;
+
+pub(crate) trait MemoryApprover {
+    fn attach(&self, name: &str, lessons: usize, last_used: u64) -> bool;
+    fn clear(&self, name: &str, lessons: usize) -> bool;
+}
+
+struct NativeMemoryApprover<'a>(NativeMcpApprover<'a>);
+
+impl MemoryApprover for NativeMemoryApprover<'_> {
+    fn attach(&self, name: &str, lessons: usize, last_used: u64) -> bool {
+        self.0.confirm(
+            "Use this project's memory?",
+            &format!(
+                "Use the memory from {name} ({lessons} lessons, last used {})?",
+                utc_date(last_used)
+            ),
+            "Use memory",
+        )
+    }
+
+    fn clear(&self, name: &str, lessons: usize) -> bool {
+        self.0.confirm(
+            "Clear this project's memory?",
+            &format!(
+                "Erase the memory of {name} ({lessons} lessons, its brief, proposals and history)? \
+                 Every folder using it will start without memory. This cannot be undone."
+            ),
+            "Clear memory",
+        )
+    }
+}
+
+/// `YYYY-MM-DD` in UTC (days-to-civil, no date dependency).
+fn utc_date(secs: u64) -> String {
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OfferView {
+    name: String,
+    lessons: usize,
+    last_used: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MemoryView {
+    status: &'static str,
+    version: u64,
+    brief: Brief,
+    lessons: Vec<Lesson>,
+    proposals: Vec<Proposal>,
+    offer: Option<OfferView>,
+    bound_folders: usize,
+    /// The oldest version a restore can still return to.
+    history_from: Option<u64>,
+}
+
+impl MemoryView {
+    fn empty(status: &'static str, offer: Option<OfferView>) -> Self {
+        Self {
+            status,
+            version: 0,
+            brief: Brief::default(),
+            lessons: Vec::new(),
+            proposals: Vec::new(),
+            offer,
+            bound_folders: 0,
+            history_from: None,
+        }
+    }
+}
+
+/// An authorized workspace: the verified key and root, never a caller-supplied path.
+struct Workspace {
+    local: PathBuf,
+    key: String,
+    name: String,
+    identity: Option<ProjectIdentity>,
+}
+
+fn authorize(registry: &Registry, label: &str, id: &str, local: &Path) -> Result<Workspace> {
+    let root = registry
+        .language_root(label, id)
+        .map_err(|_| MemoryError::WorkspaceDenied)?;
+    let (key, _) =
+        crate::drafts::approved(registry, label, id).map_err(|_| MemoryError::WorkspaceDenied)?;
+    let name = root
+        .file_name()
+        .map_or_else(|| "workspace".into(), |n| n.to_string_lossy().into_owned());
+    let identity = crate::git::root_commit(root).map(|root_commit| ProjectIdentity {
+        root_commit,
+        name: name.clone(),
+    });
+    Ok(Workspace {
+        local: local.to_owned(),
+        key,
+        name,
+        identity,
+    })
+}
+
+impl Workspace {
+    fn resolve(&self) -> Result<Resolution> {
+        identity::resolve(&self.local, &self.key, self.identity.as_ref())
+    }
+
+    fn view(&self) -> Result<MemoryView> {
+        if let Some((bound_folders, snap)) = identity::bound_snapshot(&self.local, &self.key)? {
+            return Ok(MemoryView {
+                status: "bound",
+                version: snap.version,
+                brief: snap.brief,
+                lessons: snap.lessons,
+                proposals: snap.proposals,
+                offer: None,
+                bound_folders,
+                history_from: snap.history.last().map(|e| e.version - 1),
+            });
+        }
+        match self.resolve()? {
+            Resolution::Bound(_) => Err(MemoryError::Conflict),
+            Resolution::Offer {
+                name,
+                lessons,
+                last_used,
+                ..
+            } => Ok(MemoryView::empty(
+                "offer",
+                Some(OfferView {
+                    name,
+                    lessons,
+                    last_used,
+                }),
+            )),
+            Resolution::Unbound => Ok(MemoryView::empty("none", None)),
+        }
+    }
+
+    /// The bound memory; an unbound workspace gets a new one, a pending offer is
+    /// refused so the UI asks first.
+    fn store_for_write(&self) -> Result<MemoryStore> {
+        let id = match self.resolve()? {
+            Resolution::Bound(id) => id,
+            Resolution::Unbound => {
+                identity::create(&self.local, &self.key, self.identity.clone(), None)?
+            }
+            Resolution::Offer { .. } => return Err(MemoryError::NotBound),
+        };
+        MemoryStore::open(&self.local, id)
+    }
+
+    fn bound_store(&self) -> Result<MemoryStore> {
+        match self.resolve()? {
+            Resolution::Bound(id) => MemoryStore::open(&self.local, id),
+            _ => Err(MemoryError::NotBound),
+        }
+    }
+
+    fn write(&self, change: impl FnOnce(&MemoryStore) -> Result<()>) -> Result<MemoryView> {
+        change(&self.store_for_write()?)?;
+        self.view()
+    }
+
+    fn attach(&self, approver: &dyn MemoryApprover, accept: bool) -> Result<MemoryView> {
+        let Resolution::Offer {
+            memory_id,
+            name,
+            lessons,
+            last_used,
+        } = self.resolve()?
+        else {
+            return Err(MemoryError::Conflict);
+        };
+        // An offer means the workspace is unbound, so the binding to replace is none.
+        if accept && approver.attach(&name, lessons, last_used) {
+            identity::bind(&self.local, &self.key, memory_id, None)?;
+        } else {
+            identity::create(&self.local, &self.key, self.identity.clone(), None)?;
+        }
+        self.view()
+    }
+
+    fn clear(&self, approver: &dyn MemoryApprover) -> Result<MemoryView> {
+        let Resolution::Bound(id) = self.resolve()? else {
+            return Err(MemoryError::NotBound);
+        };
+        let store = MemoryStore::open(&self.local, id)?;
+        let name = self.identity.as_ref().map_or(&self.name, |i| &i.name);
+        if !approver.clear(name, store.lessons()?.len()) {
+            return Err(MemoryError::ApprovalDeclined);
+        }
+        // Retire the memory in one locked change, then erase; a failed erase is
+        // finished by the next sweep.
+        identity::unbind_memory(&self.local, id)?;
+        drop(store);
+        identity::erase(&self.local, id)?;
+        self.view()
+    }
+}
+
+/// Scope paths are normalized here because the store only accepts normalized ones.
+fn normalized(mut lesson: Lesson) -> Result<Lesson> {
+    lesson.scope.paths = lesson
+        .scope
+        .paths
+        .iter()
+        .map(|p| normalize_scope_path(p))
+        .collect::<Result<_>>()?;
+    Ok(lesson)
+}
+
+fn normalized_change(change: ProposedChange) -> Result<ProposedChange> {
+    Ok(match change {
+        ProposedChange::Lesson(lesson) => ProposedChange::Lesson(normalized(lesson)?),
+        brief => brief,
+    })
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+async fn command<T: Send + 'static>(
+    window: WebviewWindow,
+    workspace_id: String,
+    operation: impl FnOnce(&Workspace, &dyn MemoryApprover) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let resources = workbench(&window).map_err(|_| MemoryError::WorkspaceDenied)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let local = window
+            .path()
+            .app_local_data_dir()
+            .map_err(|_| MemoryError::Io)?;
+        let workspace = {
+            let registry = resources
+                .workspace
+                .registry()
+                .map_err(|_| MemoryError::WorkspaceDenied)?;
+            authorize(&registry, window.label(), &workspace_id, &local)?
+        };
+        operation(
+            &workspace,
+            &NativeMemoryApprover(NativeMcpApprover(&window)),
+        )
+    })
+    .await
+    .map_err(|_| MemoryError::Io)?
+}
+
+#[tauri::command]
+pub(crate) async fn memory_state(
+    window: WebviewWindow,
+    workspace_id: String,
+) -> Result<MemoryView> {
+    command(window, workspace_id, |ws, _| {
+        // Finishes any interrupted erase; failure must not block reading.
+        let _ = identity::sweep(&ws.local);
+        ws.view()
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_attach(
+    window: WebviewWindow,
+    workspace_id: String,
+    accept: bool,
+) -> Result<MemoryView> {
+    command(window, workspace_id, move |ws, approver| {
+        ws.attach(approver, accept)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_brief_save(
+    window: WebviewWindow,
+    workspace_id: String,
+    expected: u64,
+    brief: Brief,
+) -> Result<MemoryView> {
+    command(window, workspace_id, move |ws, _| {
+        validate_brief(&brief)?;
+        ws.write(|s| s.save_brief(expected, &brief, Actor::Developer).map(drop))
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_lesson_save(
+    window: WebviewWindow,
+    workspace_id: String,
+    expected: u64,
+    lesson: Lesson,
+) -> Result<MemoryView> {
+    command(window, workspace_id, move |ws, _| {
+        let lesson = normalized(lesson)?;
+        ws.write(|s| s.save_lesson(expected, &lesson, Actor::Developer).map(drop))
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_lesson_delete(
+    window: WebviewWindow,
+    workspace_id: String,
+    expected: u64,
+    id: Uuid,
+) -> Result<MemoryView> {
+    command(window, workspace_id, move |ws, _| {
+        ws.write(|s| s.delete_lesson(expected, id, Actor::Developer).map(drop))
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_proposal_approve(
+    window: WebviewWindow,
+    workspace_id: String,
+    expected: u64,
+    id: Uuid,
+    edited: Option<ProposedChange>,
+) -> Result<MemoryView> {
+    command(window, workspace_id, move |ws, _| {
+        let edited = edited.map(normalized_change).transpose()?;
+        ws.write(|s| s.approve_proposal(expected, id, edited).map(drop))
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_proposal_dismiss(
+    window: WebviewWindow,
+    workspace_id: String,
+    id: Uuid,
+) -> Result<MemoryView> {
+    command(window, workspace_id, move |ws, _| {
+        ws.write(|s| s.dismiss_proposal(id))
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_history(
+    window: WebviewWindow,
+    workspace_id: String,
+) -> Result<Vec<LogEntry>> {
+    command(window, workspace_id, |ws, _| ws.bound_store()?.history()).await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_restore(
+    window: WebviewWindow,
+    workspace_id: String,
+    expected: u64,
+    to: u64,
+) -> Result<MemoryView> {
+    command(window, workspace_id, move |ws, _| {
+        ws.write(|s| s.restore(expected, to).map(drop))
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_propose_conventions(
+    window: WebviewWindow,
+    workspace_id: String,
+    text: String,
+) -> Result<MemoryView> {
+    command(window, workspace_id, move |ws, _| {
+        let proposal = Proposal {
+            id: Uuid::new_v4(),
+            change: ProposedChange::Brief {
+                section: BriefSection::Conventions,
+                text,
+            },
+            origin: "Ask conventions".into(),
+            flags: Vec::new(),
+            created: now(),
+        };
+        ws.write(|s| s.add_proposal(&proposal))
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_unbind(
+    window: WebviewWindow,
+    workspace_id: String,
+) -> Result<MemoryView> {
+    command(window, workspace_id, |ws, _| {
+        identity::unbind(&ws.local, &ws.key)?;
+        ws.view()
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_clear(
+    window: WebviewWindow,
+    workspace_id: String,
+) -> Result<MemoryView> {
+    command(window, workspace_id, |ws, approver| ws.clear(approver)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::model::{LessonKind, LessonSource, LessonStatus, Scope};
+    use crate::workspace::WorkspaceService;
+    use std::cell::Cell;
+
+    struct Approver {
+        answer: bool,
+        asked: Cell<usize>,
+    }
+
+    impl Approver {
+        fn new(answer: bool) -> Self {
+            Self {
+                answer,
+                asked: Cell::new(0),
+            }
+        }
+    }
+
+    impl MemoryApprover for Approver {
+        fn attach(&self, _: &str, _: usize, _: u64) -> bool {
+            self.asked.set(self.asked.get() + 1);
+            self.answer
+        }
+        fn clear(&self, _: &str, _: usize) -> bool {
+            self.asked.set(self.asked.get() + 1);
+            self.answer
+        }
+    }
+
+    fn folder(local: &Path, key: &str, name: &str) -> Workspace {
+        Workspace {
+            local: local.to_owned(),
+            key: key.into(),
+            name: name.into(),
+            identity: Some(ProjectIdentity {
+                root_commit: "c1".into(),
+                name: name.into(),
+            }),
+        }
+    }
+
+    fn lesson(text: &str, path: &str) -> Lesson {
+        Lesson {
+            id: Uuid::new_v4(),
+            kind: LessonKind::Rule,
+            text: text.into(),
+            scope: Scope {
+                paths: vec![path.into()],
+                symbols: Vec::new(),
+            },
+            evidence: Vec::new(),
+            weight: 0,
+            status: LessonStatus::Active,
+            source: LessonSource::Hand,
+            created: 1,
+            updated: 1,
+        }
+    }
+
+    fn save(ws: &Workspace, l: &Lesson) -> Result<MemoryView> {
+        let version = ws.view()?.version;
+        ws.write(|s| {
+            s.save_lesson(version, &normalized(l.clone())?, Actor::Developer)
+                .map(drop)
+        })
+    }
+
+    #[test]
+    fn memory_permissions_match_workbench_commands() {
+        crate::permission_tests::assert_workbench_only_permission(
+            include_str!("../../permissions/memory.toml"),
+            "allow-memory",
+            "memory::commands::",
+            12,
+        );
+    }
+
+    #[test]
+    fn memory_views_match_the_shared_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = folder(dir.path(), "A", "turing");
+        let mut l = lesson("Use pnpm", "src/a");
+        l.id = Uuid::from_u128(1);
+        save(&ws, &l).unwrap();
+        let mut view = ws.view().unwrap();
+        view.lessons[0].created = 1;
+        view.brief
+            .sections
+            .insert(BriefSection::Purpose, "An IDE".into());
+        view.proposals.push(Proposal {
+            id: Uuid::from_u128(2),
+            change: ProposedChange::Brief {
+                section: BriefSection::Conventions,
+                text: "Tabs".into(),
+            },
+            origin: "Ask conventions".into(),
+            flags: Vec::new(),
+            created: 3,
+        });
+        view.history_from = Some(0);
+        assert_eq!(
+            serde_json::to_value(&view).unwrap(),
+            *crate::contract_fixtures::at("/memory/view")
+        );
+        let offer = MemoryView::empty(
+            "offer",
+            Some(OfferView {
+                name: "turing".into(),
+                lessons: 2,
+                last_used: 5,
+            }),
+        );
+        assert_eq!(
+            serde_json::to_value(&offer).unwrap(),
+            *crate::contract_fixtures::at("/memory/offerView")
+        );
+    }
+
+    #[test]
+    fn an_unauthorized_workspace_is_denied() {
+        let service = WorkspaceService::for_window("main");
+        let folder_dir = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let id = service
+            .registry()
+            .unwrap()
+            .register("main", folder_dir.path())
+            .unwrap()
+            .id;
+        let registry = service.registry().unwrap();
+        assert!(authorize(&registry, "main", &id, local.path()).is_ok());
+        for (label, id) in [("main", "nope"), ("other", id.as_str())] {
+            assert!(matches!(
+                authorize(&registry, label, id, local.path()),
+                Err(MemoryError::WorkspaceDenied)
+            ));
+        }
+        // Denial happens before any memory is touched.
+        assert!(!local.path().join("memory").exists());
+    }
+
+    #[test]
+    fn dates_are_formatted_in_utc() {
+        assert_eq!(utc_date(0), "1970-01-01");
+        assert_eq!(utc_date(1_781_136_000), "2026-06-11");
+    }
+
+    #[test]
+    fn attach_binds_only_after_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let a = folder(p, "A", "turing");
+        save(&a, &lesson("Use pnpm", "src")).unwrap();
+        let b = folder(p, "B", "turing");
+        assert_eq!(b.view().unwrap().status, "offer");
+        // Viewing never binds.
+        assert_eq!(b.view().unwrap().status, "offer");
+
+        let no = Approver::new(false);
+        let fresh = b.attach(&no, true).unwrap();
+        assert_eq!(no.asked.get(), 1);
+        assert_eq!((fresh.status, fresh.lessons.len()), ("bound", 0));
+
+        let c = folder(p, "C", "turing");
+        let yes = Approver::new(true);
+        let joined = c.attach(&yes, true).unwrap();
+        assert_eq!((joined.status, joined.lessons.len()), ("bound", 1));
+        assert_eq!(joined.bound_folders, 2);
+
+        let d = folder(p, "D", "turing");
+        let never = Approver::new(true);
+        assert_eq!(d.attach(&never, false).unwrap().lessons.len(), 0);
+        assert_eq!(never.asked.get(), 0);
+        assert!(matches!(d.attach(&yes, true), Err(MemoryError::Conflict)));
+    }
+
+    #[test]
+    fn a_write_while_an_offer_is_pending_is_not_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        save(&folder(p, "A", "turing"), &lesson("Use pnpm", "src")).unwrap();
+        let b = folder(p, "B", "turing");
+        assert!(matches!(
+            save(&b, &lesson("Other", "src")),
+            Err(MemoryError::NotBound)
+        ));
+        assert_eq!(b.view().unwrap().status, "offer");
+        assert!(matches!(b.bound_store(), Err(MemoryError::NotBound)));
+        // An unbound folder with no matching memory gets one on first write.
+        let lone = folder(p, "L", "other");
+        let lone = Workspace {
+            identity: None,
+            ..lone
+        };
+        assert_eq!(lone.view().unwrap().status, "none");
+        assert_eq!(save(&lone, &lesson("Hi", "src")).unwrap().status, "bound");
+    }
+
+    #[test]
+    fn scope_paths_are_normalized_and_bad_ones_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = folder(dir.path(), "A", "turing");
+        let view = save(&ws, &lesson("Use pnpm", ".\\src\\a")).unwrap();
+        assert_eq!(view.lessons[0].scope.paths, ["src/a"]);
+        assert!(matches!(
+            save(&ws, &lesson("Escape", "../etc")),
+            Err(MemoryError::InvalidInput)
+        ));
+    }
+
+    #[test]
+    fn clear_asks_first_and_removes_every_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let a = folder(p, "A", "turing");
+        save(&a, &lesson("Use pnpm", "src")).unwrap();
+        let b = folder(p, "B", "turing");
+        b.attach(&Approver::new(true), true).unwrap();
+        let id = match a.resolve().unwrap() {
+            Resolution::Bound(id) => id,
+            other => panic!("{other:?}"),
+        };
+
+        let no = Approver::new(false);
+        assert!(matches!(a.clear(&no), Err(MemoryError::ApprovalDeclined)));
+        assert_eq!(no.asked.get(), 1);
+        assert_eq!(a.view().unwrap().lessons.len(), 1);
+
+        let yes = Approver::new(true);
+        let cleared = a.clear(&yes).unwrap();
+        assert_ne!(cleared.status, "bound");
+        assert_eq!(identity::bound_folders(p, id).unwrap(), 0);
+        assert!(!p.join("memory").join(id.to_string()).exists());
+        assert_ne!(b.view().unwrap().status, "bound");
+        assert!(matches!(a.clear(&yes), Err(MemoryError::NotBound)));
+    }
+}

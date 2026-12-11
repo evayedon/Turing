@@ -40,3 +40,45 @@ export interface Lesson {
   created: number;
   updated: number;
 }
+
+export type ProposedChange =
+  { brief: { section: BriefSection; text: string } } | { lesson: Lesson };
+
+export interface MemoryProposal {
+  id: string;
+  change: ProposedChange;
+  origin: string;
+  flags: string[];
+  created: number;
+}
+
+export type MemoryActor = "developer" | "proposal" | "import" | "restore";
+
+export interface MemoryLogEntry {
+  version: number;
+  at: number;
+  actor: MemoryActor;
+  target: "brief" | { lesson: string };
+  before: unknown;
+  after: unknown;
+  proposal?: string;
+}
+
+export interface MemoryOffer {
+  name: string;
+  lessons: number;
+  lastUsed: number;
+}
+
+export interface MemoryView {
+  /** "offer": a memory of the same Git project exists; nothing is bound yet. */
+  status: "bound" | "offer" | "none";
+  version: number;
+  brief: Brief;
+  lessons: Lesson[];
+  proposals: MemoryProposal[];
+  offer: MemoryOffer | null;
+  boundFolders: number;
+  /** The oldest version a restore can still return to. */
+  historyFrom: number | null;
+}

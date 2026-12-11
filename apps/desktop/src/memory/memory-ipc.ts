@@ -1,0 +1,45 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  Brief,
+  Lesson,
+  MemoryLogEntry,
+  MemoryView,
+  ProposedChange,
+} from "@turing/contracts";
+
+export const memory = {
+  state: (workspaceId: string) =>
+    invoke<MemoryView>("memory_state", { workspaceId }),
+  attach: (workspaceId: string, accept: boolean) =>
+    invoke<MemoryView>("memory_attach", { workspaceId, accept }),
+  saveBrief: (workspaceId: string, expected: number, brief: Brief) =>
+    invoke<MemoryView>("memory_brief_save", { workspaceId, expected, brief }),
+  saveLesson: (workspaceId: string, expected: number, lesson: Lesson) =>
+    invoke<MemoryView>("memory_lesson_save", { workspaceId, expected, lesson }),
+  deleteLesson: (workspaceId: string, expected: number, id: string) =>
+    invoke<MemoryView>("memory_lesson_delete", { workspaceId, expected, id }),
+  approveProposal: (
+    workspaceId: string,
+    expected: number,
+    id: string,
+    edited: ProposedChange | null,
+  ) =>
+    invoke<MemoryView>("memory_proposal_approve", {
+      workspaceId,
+      expected,
+      id,
+      edited,
+    }),
+  dismissProposal: (workspaceId: string, id: string) =>
+    invoke<MemoryView>("memory_proposal_dismiss", { workspaceId, id }),
+  history: (workspaceId: string) =>
+    invoke<MemoryLogEntry[]>("memory_history", { workspaceId }),
+  restore: (workspaceId: string, expected: number, to: number) =>
+    invoke<MemoryView>("memory_restore", { workspaceId, expected, to }),
+  proposeConventions: (workspaceId: string, text: string) =>
+    invoke<MemoryView>("memory_propose_conventions", { workspaceId, text }),
+  unbind: (workspaceId: string) =>
+    invoke<MemoryView>("memory_unbind", { workspaceId }),
+  clear: (workspaceId: string) =>
+    invoke<MemoryView>("memory_clear", { workspaceId }),
+};

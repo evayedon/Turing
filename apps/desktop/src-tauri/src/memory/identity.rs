@@ -1,12 +1,12 @@
 //! Ties memory to the Git project (root commit and folder name), not the folder.
 //! A workspace is only bound after the developer confirms; `resolve` never binds.
 
-use super::store::{guard, MemoryStore};
+use super::store::{guard, MemoryStore, Snapshot};
 use super::MemoryError;
 use crate::agent::checkpoint::atomic_write;
 use crate::drafts::private_dir;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -30,6 +30,9 @@ pub struct ProjectIdentity {
 struct Bindings {
     workspaces: BTreeMap<String, Uuid>,
     projects: BTreeMap<Uuid, Option<ProjectIdentity>>,
+    /// Retired memories whose folder may still exist; only these are ever swept.
+    #[serde(default)]
+    clearing: BTreeSet<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,6 +218,69 @@ pub fn unbind(app_local_data: &Path, key: &str) -> Result<()> {
     })
 }
 
+/// Retires a memory in one locked change: every folder binding, its index entry and a
+/// tombstone for its folder. A late `bind` then fails with `NotFound`.
+pub fn unbind_memory(app_local_data: &Path, memory_id: Uuid) -> Result<()> {
+    change(app_local_data, |b| {
+        b.workspaces.retain(|_, id| *id != memory_id);
+        b.projects.remove(&memory_id);
+        b.clearing.insert(memory_id);
+        Ok(())
+    })
+}
+
+fn erase_dir(app_local_data: &Path, id: Uuid) -> Result<()> {
+    match fs::remove_dir_all(memory_dir(app_local_data, id)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(MemoryError::Io),
+    }
+}
+
+/// Erases a retired memory's folder and drops its tombstone, all under the lock. On
+/// failure the tombstone stays, so `sweep` retries later.
+pub fn erase(app_local_data: &Path, memory_id: Uuid) -> Result<()> {
+    change(app_local_data, |b| {
+        erase_dir(app_local_data, memory_id)?;
+        b.clearing.remove(&memory_id);
+        Ok(())
+    })
+}
+
+/// Best effort: finishes erases that failed or were interrupted. Only folders named in
+/// `clearing` are deleted, so a lost or damaged index never erases memories. `create`
+/// makes its folder and writes the index under the same lock, so they cannot race.
+pub fn sweep(app_local_data: &Path) -> Result<()> {
+    if read(app_local_data)?.clearing.is_empty() {
+        return Ok(());
+    }
+    change(app_local_data, |b| {
+        b.clearing
+            .retain(|id| erase_dir(app_local_data, *id).is_err());
+        Ok(())
+    })
+}
+
+/// The bound memory of `key`, its folder count and a store snapshot, all read under one
+/// lock so they agree. `None` when the workspace is not bound.
+pub(crate) fn bound_snapshot(
+    app_local_data: &Path,
+    key: &str,
+) -> Result<Option<(usize, Snapshot)>> {
+    let _guard = guard();
+    let bindings = read(app_local_data)?;
+    let Some(id) = bindings.workspaces.get(key).copied() else {
+        return Ok(None);
+    };
+    if !bindings.projects.contains_key(&id) || !memory_dir(app_local_data, id).is_dir() {
+        return Err(MemoryError::InvalidInput);
+    }
+    let folders = bindings.workspaces.values().filter(|m| **m == id).count();
+    let snapshot = MemoryStore::handle(app_local_data, id)?.snapshot_locked()?;
+    Ok(Some((folders, snapshot)))
+}
+
+#[cfg(test)]
 pub fn bound_folders(app_local_data: &Path, memory_id: Uuid) -> Result<usize> {
     Ok(read(app_local_data)?
         .workspaces
@@ -276,6 +342,64 @@ mod tests {
         unbind(p, "A").unwrap();
         assert_eq!(resolve(p, "B", None).unwrap(), Resolution::Bound(m));
         assert_eq!(bound_folders(p, m).unwrap(), 1);
+    }
+
+    #[test]
+    fn unbinding_a_memory_unbinds_every_folder_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let m = create(p, "A", None, None).unwrap();
+        bind(p, "B", m, None).unwrap();
+        let other = create(p, "C", None, None).unwrap();
+        unbind_memory(p, m).unwrap();
+        assert_eq!(bound_folders(p, m).unwrap(), 0);
+        assert_eq!(resolve(p, "C", None).unwrap(), Resolution::Bound(other));
+        assert_eq!(bind(p, "D", m, None), Err(MemoryError::NotFound));
+    }
+
+    #[test]
+    fn a_retired_memory_is_not_offered_again_and_sweep_deletes_only_tombstoned_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let i = id("c1", "turing");
+        let m = create(p, "A", Some(i.clone()), None).unwrap();
+        let kept = create(p, "K", None, None).unwrap();
+        unbind_memory(p, m).unwrap();
+        assert_eq!(bind(p, "A", m, None), Err(MemoryError::NotFound));
+        assert_eq!(resolve(p, "A", Some(&i)).unwrap(), Resolution::Unbound);
+        let orphan = memory_dir(p, Uuid::new_v4());
+        fs::create_dir(&orphan).unwrap();
+        sweep(p).unwrap();
+        assert!(!memory_dir(p, m).exists());
+        assert!(memory_dir(p, kept).is_dir() && orphan.is_dir());
+        assert!(read(p).unwrap().clearing.is_empty());
+    }
+
+    #[test]
+    fn a_missing_index_never_makes_sweep_erase_memories() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let a = create(p, "A", None, None).unwrap();
+        let b = create(p, "B", None, None).unwrap();
+        fs::remove_file(path(p)).unwrap();
+        sweep(p).unwrap();
+        assert!(memory_dir(p, a).is_dir() && memory_dir(p, b).is_dir());
+    }
+
+    #[test]
+    fn erase_removes_the_folder_and_a_failed_one_keeps_its_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let m = create(p, "A", None, None).unwrap();
+        unbind_memory(p, m).unwrap();
+        // A file where the folder should be makes the erase fail.
+        fs::remove_dir_all(memory_dir(p, m)).unwrap();
+        fs::write(memory_dir(p, m), "x").unwrap();
+        assert_eq!(erase(p, m), Err(MemoryError::Io));
+        assert!(read(p).unwrap().clearing.contains(&m));
+        fs::remove_file(memory_dir(p, m)).unwrap();
+        sweep(p).unwrap();
+        assert!(read(p).unwrap().clearing.is_empty());
     }
 
     #[test]
