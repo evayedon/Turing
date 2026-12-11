@@ -161,9 +161,7 @@ impl MemoryStore {
         if pending {
             self.write_version(last.version)?;
         }
-        if pending || torn {
-            self.trim_log()?;
-        }
+        // Recovery never trims: a restore in progress still needs its entries.
         Ok(())
     }
 
@@ -240,6 +238,10 @@ impl MemoryStore {
         check_proposal(p)?;
         let _guard = guard();
         self.reconcile()?;
+        // An approved proposal's ID is spent: reusing it would confuse recovery.
+        if self.read_log()?.0.iter().any(|e| e.proposal == Some(p.id)) {
+            return Err(MemoryError::InvalidInput);
+        }
         let all = self.proposals()?;
         if all.len() >= MAX_PROPOSALS && !all.iter().any(|q| q.id == p.id) {
             return Err(MemoryError::TooMany);
@@ -307,8 +309,10 @@ impl MemoryStore {
     fn remove_proposal(&self, id: Uuid) -> Result<()> {
         let dir = self.root.join("proposals");
         match fs::remove_file(dir.join(format!("{id}.json"))) {
-            Ok(()) => sync_dir(&dir).map_err(|_| MemoryError::Io),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(MemoryError::NotFound),
+            Ok(()) => sync(&dir),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                sync(&dir).and(Err(MemoryError::NotFound))
+            }
             Err(_) => Err(MemoryError::Io),
         }
     }
@@ -399,10 +403,14 @@ impl MemoryStore {
             after,
             proposal,
         };
-        self.append_log(&entry, trim)?;
+        self.append_log(&entry)?;
         failpoint("after_log")?;
         self.apply(&entry.target, &entry.after)?;
         self.write_version(version)?;
+        if trim {
+            // The change is committed; a failed trim only leaves the log longer.
+            let _ = self.trim_log();
+        }
         Ok(version)
     }
 
@@ -415,8 +423,9 @@ impl MemoryStore {
         match after {
             Some(value) => write_json(&dir, &name, value),
             None => match fs::remove_file(dir.join(name)) {
-                Ok(()) => sync_dir(&dir).map_err(|_| MemoryError::Io),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Ok(()) => sync(&dir),
+                // A replay may follow an unlink whose sync never happened.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => sync(&dir),
                 Err(_) => Err(MemoryError::Io),
             },
         }
@@ -452,7 +461,7 @@ impl MemoryStore {
         Ok((entries, end))
     }
 
-    fn append_log(&self, entry: &LogEntry, trim: bool) -> Result<()> {
+    fn append_log(&self, entry: &LogEntry) -> Result<()> {
         let (_, valid) = self.read_log()?;
         let mut line = serde_json::to_vec(entry).map_err(|_| MemoryError::Io)?;
         line.push(b'\n');
@@ -469,9 +478,6 @@ impl MemoryStore {
         file.sync_all().map_err(io)?;
         if created {
             sync_dir(&self.root).map_err(io)?;
-        }
-        if trim {
-            self.trim_log()?;
         }
         Ok(())
     }
@@ -495,6 +501,11 @@ impl MemoryStore {
         }
         atomic_write(&self.root, LOG, &lines[skip..].concat()).map_err(|_| MemoryError::Io)
     }
+}
+
+fn sync(dir: &Path) -> Result<()> {
+    failpoint("sync")?;
+    sync_dir(dir).map_err(|_| MemoryError::Io)
 }
 
 fn guard() -> std::sync::MutexGuard<'static, ()> {
@@ -921,7 +932,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_bounds_an_over_cap_log() {
+    fn recovery_leaves_an_over_cap_log_until_the_next_normal_save() {
         let dir = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4();
         let store = MemoryStore::open_with_log_cap(dir.path(), id, 1 << 20).unwrap();
@@ -930,7 +941,6 @@ mod tests {
                 .save_lesson(v, &lesson(&"a".repeat(500)), Actor::Developer)
                 .unwrap();
         }
-        assert!(fs::metadata(store.root.join(LOG)).unwrap().len() > 4096);
         let mut log = fs::OpenOptions::new()
             .append(true)
             .open(store.root.join(LOG))
@@ -938,9 +948,98 @@ mod tests {
         log.write_all(b"{\"torn\"").unwrap();
         drop(log);
         let reopened = MemoryStore::open_with_log_cap(dir.path(), id, 4096).unwrap();
-        assert!(fs::metadata(reopened.root.join(LOG)).unwrap().len() <= 4096);
-        assert_eq!(reopened.history().unwrap()[0].version, 20);
-        assert_eq!(reopened.version(), Ok(20));
+        let size = || fs::metadata(reopened.root.join(LOG)).unwrap().len();
+        assert!(size() > 4096);
+        assert_eq!(reopened.history().unwrap().len(), 20);
+        reopened
+            .save_lesson(20, &lesson("next"), Actor::Developer)
+            .unwrap();
+        assert!(size() <= 4096);
+        assert_eq!(reopened.history().unwrap()[0].version, 21);
+    }
+
+    fn near_cap(dir: &Path, id: Uuid) -> (MemoryStore, Vec<Lesson>, u64) {
+        let store = MemoryStore::open_with_log_cap(dir, id, 4096).unwrap();
+        let ls: Vec<Lesson> = (0..5).map(|_| lesson(&"a".repeat(300))).collect();
+        for (v, l) in ls.iter().enumerate() {
+            store.save_lesson(v as u64, l, Actor::Developer).unwrap();
+        }
+        let to = store.history().unwrap().last().unwrap().version - 1;
+        (store, ls, to)
+    }
+
+    fn assert_restored(store: &MemoryStore, ls: &[Lesson], to: u64) {
+        let mut got: Vec<Uuid> = store.lessons().unwrap().iter().map(|l| l.id).collect();
+        let mut want: Vec<Uuid> = ls[..to as usize].iter().map(|l| l.id).collect();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_restore_interrupted_after_an_inverse_append_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let (store, ls, to) = near_cap(dir.path(), id);
+        fail_at("after_log");
+        assert_eq!(store.restore(5, to), Err(Io));
+        let reopened = MemoryStore::open_with_log_cap(dir.path(), id, 4096).unwrap();
+        assert_eq!(reopened.version(), Ok(6));
+        let current = reopened.version().unwrap();
+        assert!(reopened.restore(current, to).is_ok());
+        assert_restored(&reopened, &ls, to);
+    }
+
+    #[test]
+    fn a_restore_with_a_torn_inverse_append_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let (store, ls, to) = near_cap(dir.path(), id);
+        fail_at("after_first_inverse");
+        assert_eq!(store.restore(5, to), Err(Io));
+        let mut log = fs::OpenOptions::new()
+            .append(true)
+            .open(store.root.join(LOG))
+            .unwrap();
+        log.write_all(b"{\"version\":7,\"at\"").unwrap();
+        drop(log);
+        let reopened = MemoryStore::open_with_log_cap(dir.path(), id, 4096).unwrap();
+        let current = reopened.version().unwrap();
+        assert!(reopened.restore(current, to).is_ok());
+        assert_restored(&reopened, &ls, to);
+    }
+
+    #[test]
+    fn replay_syncs_the_directory_before_publishing_the_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let l = lesson("x");
+        store.save_lesson(0, &l, Actor::Developer).unwrap();
+        fail_at("sync");
+        assert_eq!(store.delete_lesson(1, l.id, Actor::Developer), Err(Io));
+        assert!(store.lessons().unwrap().is_empty());
+        assert_eq!(store.version(), Ok(1));
+        // The file is already gone, but replay must still sync before the version moves.
+        fail_at("sync");
+        assert_eq!(store.save_brief(2, &brief("A"), Actor::Developer), Err(Io));
+        assert_eq!(store.version(), Ok(1));
+        assert_eq!(store.save_brief(2, &brief("A"), Actor::Developer), Ok(3));
+    }
+
+    #[test]
+    fn an_approved_proposal_id_cannot_be_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let p = proposal(ProposedChange::Lesson(lesson("keep")));
+        store.add_proposal(&p).unwrap();
+        store.approve_proposal(0, p.id, None).unwrap();
+        let reuse = Proposal {
+            change: ProposedChange::Lesson(lesson("again")),
+            ..p.clone()
+        };
+        assert_eq!(store.add_proposal(&reuse), Err(InvalidInput));
+        store.save_brief(1, &brief("A"), Actor::Developer).unwrap();
+        assert_eq!(store.add_proposal(&reuse), Err(InvalidInput));
     }
 
     #[test]
