@@ -11,6 +11,7 @@ mod extensions;
 mod git;
 mod language;
 mod mcp;
+mod memory;
 #[cfg(test)]
 mod permission_tests;
 #[cfg(feature = "smoke")]

@@ -4,7 +4,7 @@
 
 Turing is a cross-platform, AI-native IDE with a professional editor and the **Turing Nebula** dark workbench. Build a dependable, secure IDE foundation before adding AI features.
 
-**Current phase:** Turing **v0.4 Alpha: Ecosystem (MCP first)** (MCP servers over stdio and HTTP with per-workspace tool rules behind the agent policy gate, a declarative extension foundation, and a VS Code compatibility report). v0.3 is implemented; v0.4 acceptance requires `docs/testing/v0.4-acceptance.md` on native builds. Do not assume a milestone is accepted solely because code was generated.
+**Current phase:** Turing **v0.5 Beta: Evolution** (outcome-backed, reversible, local-first memory; see `docs/superpowers/specs/2026-12-11-v0.5-evolution-design.md`). v0.4 is implemented; v0.4 acceptance still requires `docs/testing/v0.4-acceptance.md` on native builds. Do not assume a milestone is accepted solely because code was generated.
 
 ## Stack and repository
 
@@ -61,6 +61,6 @@ The security, architecture, quality, and Git requirements in this file apply thr
 
 ## Scope and Git discipline
 
-- Implement **only the requested work package**. Do not preemptively implement Edit Mode, Supervised Agent Mode, extension code execution or a VS Code extension host, MCP OAuth, learning beyond local preferences and feedback, debugging, or other features outside the active task.
+- Implement **only the requested work package**. Do not preemptively implement Edit Mode, Supervised Agent Mode, extension code execution or a VS Code extension host, MCP OAuth, learning beyond the approved v0.5 design (no fine-tuning, no server or upload, no self-modification), debugging, or other features outside the active task.
 - Preserve unrelated work. Obtain explicit user approval for destructive changes outside the approved scope. Never commit, push, create releases, or modify remote repositories without **explicit user approval**.
 - Before handoff, show a concise change summary and any decisions requiring review.

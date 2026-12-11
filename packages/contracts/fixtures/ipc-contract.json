@@ -50,6 +50,20 @@
       ],
       "clientOnly": ["START_TIMEOUT"]
     },
+    "memory": {
+      "native": [
+        "WORKSPACE_DENIED",
+        "NOT_FOUND",
+        "INVALID_INPUT",
+        "TOO_LARGE",
+        "TOO_MANY",
+        "CONFLICT",
+        "APPROVAL_DECLINED",
+        "NOT_BOUND",
+        "IO"
+      ],
+      "clientOnly": []
+    },
     "git": {
       "native": [
         "NO_GIT",

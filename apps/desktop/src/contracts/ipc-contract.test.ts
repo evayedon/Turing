@@ -1,5 +1,6 @@
 import type {
   AgentError,
+  MemoryError,
   AgentEvent,
   AgentRecoveryReply,
   AgentRefusalCode,
@@ -158,6 +159,17 @@ const errors = {
     "PTY_UNAVAILABLE",
     "IO_ERROR",
     "START_TIMEOUT",
+  ]),
+  memory: every<MemoryError>()([
+    "WORKSPACE_DENIED",
+    "NOT_FOUND",
+    "INVALID_INPUT",
+    "TOO_LARGE",
+    "TOO_MANY",
+    "CONFLICT",
+    "APPROVAL_DECLINED",
+    "NOT_BOUND",
+    "IO",
   ]),
   git: every<GitError>()([
     "NO_GIT",

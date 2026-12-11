@@ -81,3 +81,5 @@ export * from "./agent";
 export type * from "./mcp";
 
 export type * from "./extensions";
+
+export type * from "./memory";
