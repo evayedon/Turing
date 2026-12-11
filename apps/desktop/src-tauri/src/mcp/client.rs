@@ -74,6 +74,9 @@ pub(crate) struct Connection {
     secrets: Vec<String>,
     /// Bounds a tools/list as it bounded initialize.
     list_timeout: Duration,
+    /// Each tool's identity as this session last listed it. Calls on this session are checked
+    /// against it, never against the cache another workspace's session may have overwritten.
+    identities: Mutex<std::collections::BTreeMap<String, String>>,
 }
 
 impl Connection {
@@ -112,6 +115,7 @@ impl Connection {
             stderr,
             secrets,
             list_timeout: init_timeout,
+            identities: Mutex::default(),
         })
     }
 
@@ -164,6 +168,7 @@ impl Connection {
             stderr: StderrTail::default(),
             secrets: headers.into_iter().map(|(_, value)| value).collect(),
             list_timeout: init_timeout,
+            identities: Mutex::default(),
         })
     }
 
@@ -225,6 +230,37 @@ impl Connection {
     }
 
     /// Whether the server signalled a changed tool list since the last call; clears the flag.
+    /// Records the identities of the tools this session just listed, replacing the last list.
+    pub(crate) fn remember_tools<'a>(&self, tools: impl IntoIterator<Item = (&'a str, &'a str)>) {
+        let listed = tools
+            .into_iter()
+            .map(|(name, identity)| (name.to_owned(), identity.to_owned()))
+            .collect();
+        *self
+            .identities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = listed;
+    }
+
+    /// Every tool this session last listed, with its identity, sorted by name.
+    pub(crate) fn listed_tools(&self) -> Vec<(String, String)> {
+        self.identities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(name, identity)| (name.clone(), identity.clone()))
+            .collect()
+    }
+
+    /// The identity of `tool` as this session last listed it; `None` if it was not listed.
+    pub(crate) fn tool_identity(&self, tool: &str) -> Option<String> {
+        self.identities
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(tool)
+            .cloned()
+    }
+
     pub(crate) fn take_list_changed(&self) -> bool {
         self.list_changed.swap(false, SeqCst)
     }

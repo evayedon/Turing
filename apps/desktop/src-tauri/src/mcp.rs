@@ -293,6 +293,11 @@ impl McpService {
         };
         let listed = connection.list_tools().await?;
         let tools = tools::sanitize(listed.iter().map(ToolInfo::from_rmcp).collect());
+        connection.remember_tools(
+            tools
+                .iter()
+                .map(|tool| (tool.name.as_str(), tool.identity.as_str())),
+        );
         let (sandboxed, sandbox_label) = match connection.sandbox() {
             None => (None, None),
             Some(SessionSandbox::Sandboxed { label }) => (Some(true), Some(label.to_owned())),

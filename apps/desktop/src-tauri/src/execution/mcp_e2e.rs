@@ -756,6 +756,49 @@ fn a_change_just_before_an_allowed_call_refuses_it() {
 }
 
 #[test]
+fn a_call_is_checked_against_its_own_session_not_the_shared_cache() {
+    let harness = Harness::new();
+    let workspace = Workspace::open("main");
+    let service = McpService::default();
+    let def = harness.server(&["basic"]);
+    allowed_search(&harness, &workspace, &service, &def);
+    let run = Run::new(&harness, &workspace, &service);
+    let host = run.host();
+    let toolset = host.toolset();
+    let listed = toolset
+        .lookup(&run.function("search_issues"))
+        .unwrap()
+        .identity
+        .clone();
+    let call = |identity: &str| {
+        block_on(host.call(
+            def.id,
+            "search_issues",
+            identity,
+            arguments(json!({ "mode": "plain" })),
+            CALL_TIMEOUT,
+            &never,
+        ))
+    };
+    call(&listed).unwrap();
+    // Another workspace's session of this server lists a different version into the cache.
+    let mut cache = harness.store.cache(def.id).unwrap();
+    let other = crate::mcp::tools::tool_identity("search_issues", "Another version", &json!({}));
+    cache
+        .tools
+        .iter_mut()
+        .find(|tool| tool.name == "search_issues")
+        .unwrap()
+        .identity
+        .clone_from(&other);
+    harness.store.save_cache(def.id, &cache).unwrap();
+    // This task's session still serves the version it listed, and only that one.
+    assert_eq!(call(&other).err(), Some(McpError::ToolChanged));
+    assert!(call(&listed).is_ok());
+    service.stop_all();
+}
+
+#[test]
 fn a_tool_list_that_fails_after_a_change_leaves_every_tool_unverified() {
     let harness = Harness::new();
     let workspace = Workspace::open("main");

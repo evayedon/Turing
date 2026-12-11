@@ -345,11 +345,9 @@ impl McpHost for McpServiceHost<'_> {
                 self.refresh(server, &connection).await;
                 // A tool already treated as unverified runs only under an Ask approval.
                 if identity != UNVERIFIED {
-                    let current = tools::cached(self.ctx.store, server)
-                        .tools
-                        .into_iter()
-                        .find(|cached| cached.name == tool)
-                        .map(|cached| cached.identity);
+                    // This call's own session, not the shared cache: another workspace's
+                    // session of the same server may have listed a different version.
+                    let current = connection.tool_identity(tool);
                     if lock(&self.unverified).contains(&server)
                         || current.as_deref() != Some(identity)
                     {
@@ -378,11 +376,7 @@ impl McpHost for McpServiceHost<'_> {
                     .map(|(_, name)| (name.clone(), UNVERIFIED.to_owned()))
                     .collect()
             } else {
-                tools::cached(self.ctx.store, server)
-                    .tools
-                    .into_iter()
-                    .map(|tool| (tool.name, tool.identity))
-                    .collect()
+                connection.listed_tools()
             };
             let mut differs = false;
             snapshot.retain(|(id, name), identity| {
