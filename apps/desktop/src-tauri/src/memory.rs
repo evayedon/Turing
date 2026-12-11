@@ -3,6 +3,7 @@
 pub mod commands;
 pub mod identity;
 pub mod model;
+mod section;
 pub mod store;
 
 use serde::Serialize;
