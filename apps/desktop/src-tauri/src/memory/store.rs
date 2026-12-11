@@ -6,7 +6,7 @@
 use super::model::{validate_brief, validate_lesson, Brief, BriefSection, Lesson, LessonSource};
 use super::MemoryError;
 use crate::agent::checkpoint::atomic_write;
-use crate::drafts::private_dir;
+use crate::drafts::{private_dir, sync_dir};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::io::Write;
@@ -29,6 +29,26 @@ const VERSION: &str = "version";
 static MEMORY_CHANGES: Mutex<()> = Mutex::new(());
 
 type Result<T> = std::result::Result<T, MemoryError>;
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Test hook: fails once, with `Io`, at the named step.
+#[cfg(test)]
+fn failpoint(name: &'static str) -> Result<()> {
+    if FAIL_AT.with(|f| f.get()) == Some(name) {
+        FAIL_AT.with(|f| f.set(None));
+        return Err(MemoryError::Io);
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn failpoint(_name: &'static str) -> Result<()> {
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,10 +75,13 @@ pub struct LogEntry {
     pub target: Target,
     pub before: Option<Value>,
     pub after: Option<Value>,
+    /// The proposal this change approved; its file is removed with the change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum ProposedChange {
     Brief { section: BriefSection, text: String },
     Lesson(Lesson),
@@ -104,18 +127,42 @@ impl MemoryStore {
         }
         let store = Self { root, log_cap };
         let _guard = guard();
-        store.finish_interrupted_write()?;
+        store.reconcile()?;
         Ok(store)
     }
 
     /// The log is written first, so a log entry ahead of `version` is a change that
-    /// was interrupted: finish it.
-    fn finish_interrupted_write(&self) -> Result<()> {
+    /// was interrupted: finish it. Call with the lock held, at the start of every
+    /// mutation, so no handle ever appends a version twice. A torn log tail is dropped
+    /// and an approved proposal whose file survived the crash is removed.
+    fn reconcile(&self) -> Result<()> {
         let version = self.version()?;
-        let (entries, _) = self.read_log()?;
-        if let Some(last) = entries.last().filter(|e| e.version > version) {
+        let (entries, valid) = self.read_log()?;
+        let log = self.root.join(LOG);
+        let torn = fs::metadata(&log).is_ok_and(|m| m.len() > valid as u64);
+        if torn {
+            let file = fs::OpenOptions::new().write(true).open(&log);
+            file.and_then(|f| f.set_len(valid as u64).and_then(|()| f.sync_all()))
+                .map_err(|_| MemoryError::Io)?;
+        }
+        let Some(last) = entries.last() else {
+            return Ok(());
+        };
+        let pending = last.version > version;
+        if pending {
             self.apply(&last.target, &last.after)?;
+        }
+        if let Some(id) = last.proposal {
+            match self.remove_proposal(id) {
+                Ok(()) | Err(MemoryError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if pending {
             self.write_version(last.version)?;
+        }
+        if pending || torn {
+            self.trim_log()?;
         }
         Ok(())
     }
@@ -149,7 +196,7 @@ impl MemoryStore {
 
     fn save_brief_locked(&self, expected: u64, brief: &Brief, actor: Actor) -> Result<u64> {
         self.expect(expected)?;
-        self.commit(actor, Target::Brief, Some(to_value(brief)?))
+        self.commit(actor, Target::Brief, Some(to_value(brief)?), None, true)
     }
 
     pub(crate) fn save_lesson(&self, expected: u64, lesson: &Lesson, actor: Actor) -> Result<u64> {
@@ -158,12 +205,18 @@ impl MemoryStore {
     }
 
     fn save_lesson_locked(&self, expected: u64, lesson: &Lesson, actor: Actor) -> Result<u64> {
+        self.check_lesson_cap(expected, lesson)?;
+        let target = Target::Lesson(lesson.id);
+        self.commit(actor, target, Some(to_value(lesson)?), None, true)
+    }
+
+    fn check_lesson_cap(&self, expected: u64, lesson: &Lesson) -> Result<()> {
         self.expect(expected)?;
         let existing = self.lessons()?;
         if existing.len() >= MAX_LESSONS && !existing.iter().any(|l| l.id == lesson.id) {
             return Err(MemoryError::TooMany);
         }
-        self.commit(actor, Target::Lesson(lesson.id), Some(to_value(lesson)?))
+        Ok(())
     }
 
     pub(crate) fn delete_lesson(&self, expected: u64, id: Uuid, actor: Actor) -> Result<u64> {
@@ -172,7 +225,7 @@ impl MemoryStore {
         if self.lesson_value(id)?.is_none() {
             return Err(MemoryError::NotFound);
         }
-        self.commit(actor, Target::Lesson(id), None)
+        self.commit(actor, Target::Lesson(id), None, None, true)
     }
 
     pub(crate) fn proposals(&self) -> Result<Vec<Proposal>> {
@@ -186,6 +239,7 @@ impl MemoryStore {
     pub(crate) fn add_proposal(&self, p: &Proposal) -> Result<()> {
         check_proposal(p)?;
         let _guard = guard();
+        self.reconcile()?;
         let all = self.proposals()?;
         if all.len() >= MAX_PROPOSALS && !all.iter().any(|q| q.id == p.id) {
             return Err(MemoryError::TooMany);
@@ -200,6 +254,14 @@ impl MemoryStore {
         edited: Option<ProposedChange>,
     ) -> Result<u64> {
         let _guard = guard();
+        self.reconcile()?;
+        // Already approved before an interruption: only the file removal is left.
+        if self.read_log()?.0.iter().any(|e| e.proposal == Some(id)) {
+            return match self.remove_proposal(id) {
+                Ok(()) | Err(MemoryError::NotFound) => self.version(),
+                Err(e) => Err(e),
+            };
+        }
         let proposal = self
             .proposals()?
             .into_iter()
@@ -209,25 +271,43 @@ impl MemoryStore {
             ProposedChange::Brief { section, text } => {
                 let mut brief = self.brief()?;
                 brief.sections.insert(section, text);
-                self.save_brief_locked(expected, &brief, Actor::Proposal)?
+                self.expect(expected)?;
+                self.commit(
+                    Actor::Proposal,
+                    Target::Brief,
+                    Some(to_value(&brief)?),
+                    Some(id),
+                    true,
+                )?
             }
             ProposedChange::Lesson(mut lesson) => {
                 lesson.source = LessonSource::Proposal;
-                self.save_lesson_locked(expected, &lesson, Actor::Proposal)?
+                self.check_lesson_cap(expected, &lesson)?;
+                let target = Target::Lesson(lesson.id);
+                self.commit(
+                    Actor::Proposal,
+                    target,
+                    Some(to_value(&lesson)?),
+                    Some(id),
+                    true,
+                )?
             }
         };
+        failpoint("before_unlink")?;
         self.remove_proposal(id)?;
         Ok(version)
     }
 
     pub(crate) fn dismiss_proposal(&self, id: Uuid) -> Result<()> {
         let _guard = guard();
+        self.reconcile()?;
         self.remove_proposal(id)
     }
 
     fn remove_proposal(&self, id: Uuid) -> Result<()> {
-        match fs::remove_file(self.root.join("proposals").join(format!("{id}.json"))) {
-            Ok(()) => Ok(()),
+        let dir = self.root.join("proposals");
+        match fs::remove_file(dir.join(format!("{id}.json"))) {
+            Ok(()) => sync_dir(&dir).map_err(|_| MemoryError::Io),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Err(MemoryError::NotFound),
             Err(_) => Err(MemoryError::Io),
         }
@@ -247,6 +327,9 @@ impl MemoryStore {
         if to > current {
             return Err(MemoryError::InvalidInput);
         }
+        if to == current {
+            return Ok(current);
+        }
         let mut undo: Vec<LogEntry> = self
             .read_log()?
             .0
@@ -254,14 +337,19 @@ impl MemoryStore {
             .filter(|e| e.version > to)
             .collect();
         // The log is contiguous, so the oldest change to undo being present is enough.
-        if undo.first().map(|e| e.version) != (to < current).then_some(to + 1) {
+        if undo.first().map(|e| e.version) != Some(to + 1) {
             return Err(MemoryError::NotFound);
         }
         undo.reverse();
         let mut version = current;
-        for entry in undo {
-            version = self.commit(Actor::Restore, entry.target, entry.before)?;
+        // Trimming waits until the end: an interrupted restore can be retried.
+        for (i, entry) in undo.into_iter().enumerate() {
+            version = self.commit(Actor::Restore, entry.target, entry.before, None, false)?;
+            if i == 0 {
+                failpoint("after_first_inverse")?;
+            }
         }
+        self.trim_log()?;
         Ok(version)
     }
 
@@ -275,6 +363,7 @@ impl MemoryStore {
     }
 
     fn expect(&self, expected: u64) -> Result<u64> {
+        self.reconcile()?;
         let version = self.version()?;
         if version == expected {
             Ok(version)
@@ -284,9 +373,19 @@ impl MemoryStore {
     }
 
     /// Call with the lock held: log first, then the file, then `version`.
-    fn commit(&self, actor: Actor, target: Target, after: Option<Value>) -> Result<u64> {
+    fn commit(
+        &self,
+        actor: Actor,
+        target: Target,
+        after: Option<Value>,
+        proposal: Option<Uuid>,
+        trim: bool,
+    ) -> Result<u64> {
         check_value(&target, &after)?;
-        let version = self.version()? + 1;
+        let version = self
+            .version()?
+            .checked_add(1)
+            .ok_or(MemoryError::TooLarge)?;
         let before = match target {
             Target::Brief => Some(to_value(&self.brief()?)?),
             Target::Lesson(id) => self.lesson_value(id)?,
@@ -298,8 +397,10 @@ impl MemoryStore {
             target,
             before,
             after,
+            proposal,
         };
-        self.append_log(&entry)?;
+        self.append_log(&entry, trim)?;
+        failpoint("after_log")?;
         self.apply(&entry.target, &entry.after)?;
         self.write_version(version)?;
         Ok(version)
@@ -314,7 +415,7 @@ impl MemoryStore {
         match after {
             Some(value) => write_json(&dir, &name, value),
             None => match fs::remove_file(dir.join(name)) {
-                Ok(()) => Ok(()),
+                Ok(()) => sync_dir(&dir).map_err(|_| MemoryError::Io),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
                 Err(_) => Err(MemoryError::Io),
             },
@@ -351,11 +452,12 @@ impl MemoryStore {
         Ok((entries, end))
     }
 
-    fn append_log(&self, entry: &LogEntry) -> Result<()> {
+    fn append_log(&self, entry: &LogEntry, trim: bool) -> Result<()> {
         let (_, valid) = self.read_log()?;
         let mut line = serde_json::to_vec(entry).map_err(|_| MemoryError::Io)?;
         line.push(b'\n');
         let io = |_| MemoryError::Io;
+        let created = !self.root.join(LOG).exists();
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -365,8 +467,10 @@ impl MemoryStore {
         file.set_len(valid as u64).map_err(io)?;
         file.write_all(&line).map_err(io)?;
         file.sync_all().map_err(io)?;
-        let len = file.metadata().map_err(io)?.len();
-        if len > self.log_cap {
+        if created {
+            sync_dir(&self.root).map_err(io)?;
+        }
+        if trim {
             self.trim_log()?;
         }
         Ok(())
@@ -374,7 +478,14 @@ impl MemoryStore {
 
     /// Drops the oldest entries until the log fits its cap; the newest always stays.
     fn trim_log(&self) -> Result<()> {
-        let bytes = fs::read(self.root.join(LOG)).map_err(|_| MemoryError::Io)?;
+        let bytes = match fs::read(self.root.join(LOG)) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(MemoryError::Io),
+        };
+        if bytes.len() as u64 <= self.log_cap {
+            return Ok(());
+        }
         let lines: Vec<&[u8]> = bytes.split_inclusive(|b| *b == b'\n').collect();
         let mut total = bytes.len() as u64;
         let mut skip = 0;
@@ -554,17 +665,25 @@ mod tests {
     fn the_lesson_cap_is_enforced() {
         let dir = tempfile::tempdir().unwrap();
         let store = open(dir.path());
-        let mut last = lesson("x");
-        for v in 0..500 {
-            last = lesson("x");
-            store.save_lesson(v, &last, Actor::Import).unwrap();
+        let mut seeded = Vec::new();
+        for _ in 0..499 {
+            let l = lesson("x");
+            write_json(&store.root.join("lessons"), &format!("{}.json", l.id), &l).unwrap();
+            seeded.push(l);
         }
+        store.write_version(499).unwrap();
+        let last = lesson("last");
+        assert_eq!(store.save_lesson(499, &last, Actor::Import), Ok(500));
         assert_eq!(
             store.save_lesson(500, &lesson("y"), Actor::Import),
             Err(TooMany)
         );
         // Updating an existing lesson is still allowed at the cap.
-        assert_eq!(store.save_lesson(500, &last, Actor::Developer), Ok(501));
+        assert_eq!(
+            store.save_lesson(500, &seeded[0], Actor::Developer),
+            Ok(501)
+        );
+        assert_eq!(store.lessons().unwrap().len(), 500);
     }
 
     #[test]
@@ -718,5 +837,136 @@ mod tests {
         let root = store.root.clone();
         store.clear().unwrap();
         assert!(!root.exists());
+    }
+
+    fn fail_at(name: &'static str) {
+        FAIL_AT.with(|f| f.set(Some(name)));
+    }
+
+    #[test]
+    fn a_failed_apply_is_finished_before_the_next_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let first = lesson("first");
+        fail_at("after_log");
+        assert_eq!(store.save_lesson(0, &first, Actor::Developer), Err(Io));
+        assert_eq!(store.version(), Ok(0));
+        assert_eq!(store.save_brief(1, &brief("A"), Actor::Developer), Ok(2));
+        assert_eq!(store.lessons().unwrap(), vec![first]);
+        let versions: Vec<u64> = store.history().unwrap().iter().map(|e| e.version).collect();
+        assert_eq!(versions, vec![2, 1]);
+    }
+
+    #[test]
+    fn an_interrupted_restore_can_be_retried_after_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let store = MemoryStore::open_with_log_cap(dir.path(), id, 4096).unwrap();
+        let ls: Vec<Lesson> = (0..5).map(|_| lesson(&"a".repeat(300))).collect();
+        for (v, l) in ls.iter().enumerate() {
+            store.save_lesson(v as u64, l, Actor::Developer).unwrap();
+        }
+        let oldest = store.history().unwrap().last().unwrap().version;
+        let to = oldest - 1;
+        fail_at("after_first_inverse");
+        assert_eq!(store.restore(5, to), Err(Io));
+        let reopened = MemoryStore::open_with_log_cap(dir.path(), id, 4096).unwrap();
+        let current = reopened.version().unwrap();
+        assert!(reopened.restore(current, to).is_ok());
+        let expected: Vec<Uuid> = ls[..to as usize].iter().map(|l| l.id).collect();
+        let mut got: Vec<Uuid> = reopened.lessons().unwrap().iter().map(|l| l.id).collect();
+        let mut want = expected;
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn restore_needs_the_entry_after_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open_with_log_cap(dir.path(), Uuid::new_v4(), 4096).unwrap();
+        for v in 0..12 {
+            store
+                .save_lesson(v, &lesson(&"a".repeat(500)), Actor::Developer)
+                .unwrap();
+        }
+        let oldest = store.history().unwrap().last().unwrap().version;
+        assert!(oldest > 2);
+        assert_eq!(store.restore(12, oldest - 2), Err(NotFound));
+        assert_eq!(store.restore(12, 12), Ok(12));
+        assert!(store.restore(12, oldest - 1).is_ok());
+    }
+
+    #[test]
+    fn an_approved_proposal_is_removed_after_a_crash_before_the_unlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let store = MemoryStore::open(dir.path(), id).unwrap();
+        let p = proposal(ProposedChange::Lesson(lesson("keep")));
+        store.add_proposal(&p).unwrap();
+        fail_at("before_unlink");
+        assert_eq!(store.approve_proposal(0, p.id, None), Err(Io));
+        assert_eq!(store.proposals().unwrap().len(), 1);
+        // Approving again is a no-op that removes the file.
+        assert_eq!(store.approve_proposal(1, p.id, None), Ok(1));
+        assert!(store.proposals().unwrap().is_empty());
+        // Reopening after the same crash removes it, too.
+        let q = proposal(ProposedChange::Lesson(lesson("again")));
+        store.add_proposal(&q).unwrap();
+        fail_at("before_unlink");
+        assert_eq!(store.approve_proposal(1, q.id, None), Err(Io));
+        let reopened = MemoryStore::open(dir.path(), id).unwrap();
+        assert!(reopened.proposals().unwrap().is_empty());
+        assert_eq!(reopened.lessons().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn recovery_bounds_an_over_cap_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let store = MemoryStore::open_with_log_cap(dir.path(), id, 1 << 20).unwrap();
+        for v in 0..20 {
+            store
+                .save_lesson(v, &lesson(&"a".repeat(500)), Actor::Developer)
+                .unwrap();
+        }
+        assert!(fs::metadata(store.root.join(LOG)).unwrap().len() > 4096);
+        let mut log = fs::OpenOptions::new()
+            .append(true)
+            .open(store.root.join(LOG))
+            .unwrap();
+        log.write_all(b"{\"torn\"").unwrap();
+        drop(log);
+        let reopened = MemoryStore::open_with_log_cap(dir.path(), id, 4096).unwrap();
+        assert!(fs::metadata(reopened.root.join(LOG)).unwrap().len() <= 4096);
+        assert_eq!(reopened.history().unwrap()[0].version, 20);
+        assert_eq!(reopened.version(), Ok(20));
+    }
+
+    #[test]
+    fn a_version_at_the_maximum_is_refused_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        fs::write(store.root.join(VERSION), u64::MAX.to_string()).unwrap();
+        assert_eq!(
+            store.save_brief(u64::MAX, &brief("A"), Actor::Developer),
+            Err(TooLarge)
+        );
+    }
+
+    #[test]
+    fn proposals_with_unknown_nested_fields_fail_to_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let p = proposal(ProposedChange::Brief {
+            section: BriefSection::Purpose,
+            text: "P".into(),
+        });
+        store.add_proposal(&p).unwrap();
+        let file = store.root.join("proposals").join(format!("{}.json", p.id));
+        let mut value: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        value["change"]["brief"]["extra"] = 1.into();
+        fs::write(&file, value.to_string()).unwrap();
+        assert_eq!(store.proposals(), Err(InvalidInput));
     }
 }
