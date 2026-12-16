@@ -7,7 +7,9 @@ export type MemoryError =
   | "CONFLICT"
   | "APPROVAL_DECLINED"
   | "NOT_BOUND"
-  | "IO";
+  | "IO"
+  /** The text may hold a key, token or password; it is never saved as memory. */
+  | "CREDENTIAL";
 
 export type BriefSection =
   "purpose" | "structure" | "decisions" | "invariants" | "conventions";
@@ -78,6 +80,8 @@ export interface MemoryView {
   taskHistoryFull?: boolean;
   /** "offer": a memory of the same Git project exists; nothing is bound yet. */
   status: "bound" | "offer" | "none";
+  /** The bound memory; versioned writes send it back so a rebind is a conflict. */
+  memoryId: string | null;
   version: number;
   brief: Brief;
   lessons: Lesson[];
@@ -118,4 +122,17 @@ export interface LearningEvidence {
     startHead?: string | null;
     rejected: string[];
   } | null;
+}
+
+/** What a write expects to change: the memory and version the developer viewed. */
+export interface MemoryExpected {
+  memoryId: string | null;
+  version: number;
+}
+
+/** The export text, with the memory and version it was read from. */
+export interface MemoryExportPreview {
+  text: string;
+  memoryId: string;
+  version: number;
 }

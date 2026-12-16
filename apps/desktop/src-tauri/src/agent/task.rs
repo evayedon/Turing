@@ -49,12 +49,20 @@ const RESULT_BYTES: usize = 32 * 1024;
 #[cfg(test)]
 thread_local! {
     pub(crate) static TEST_MCP_CALL_SECS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// Lets a cloud task reach the plain-HTTP fake server.
+    pub(crate) static TEST_PLAIN_CLOUD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(crate) trait Approver: Send + Sync {
     /// Task-start consent naming every place task data may go: the cloud model, if any, and
-    /// every MCP server the task may call (all of them have network access).
-    fn task_scope(&self, cloud: Option<&CloudScope>, mcp: &[McpServerScope]) -> bool;
+    /// every MCP server the task may call (all of them have network access). `memory` is
+    /// the project memory a cloud task sends, listed in full; it is `None` for local models.
+    fn task_scope(
+        &self,
+        cloud: Option<&CloudScope>,
+        mcp: &[McpServerScope],
+        memory: Option<&MemorySection>,
+    ) -> bool;
     #[allow(clippy::too_many_arguments)]
     fn plan(
         &self,
@@ -284,8 +292,11 @@ pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
     }
     let mcp = ctx.mcp.toolset();
     let scopes = mcp.scopes();
+    let cloud_memory = ctx.memory.as_ref().filter(|_| ctx.cloud.is_some());
     if (ctx.cloud.is_some() || !scopes.is_empty())
-        && !ctx.approver.task_scope(ctx.cloud.as_ref(), &scopes)
+        && !ctx
+            .approver
+            .task_scope(ctx.cloud.as_ref(), &scopes, cloud_memory)
     {
         return Err(AgentError::CloudConsentDeclined);
     }
@@ -305,7 +316,10 @@ pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
     messages.push(json!({"role":"user","content":ctx.request}));
     let memory_used = ctx.memory.as_ref().map(MemorySection::used);
     let memory_bytes = ctx.memory.as_ref().map_or(0, |m| m.text.len());
-    let client = model::client(ctx.cloud.is_some())?;
+    let https = ctx.cloud.is_some();
+    #[cfg(test)]
+    let https = https && !TEST_PLAIN_CLOUD.get();
+    let client = model::client(https)?;
     let memory_root = ctx.memory.as_ref().and_then(|m| m.binding.clone());
     let start_head = memory_root.as_ref().and_then(|_| {
         let root = ctx
@@ -924,8 +938,12 @@ impl Task<'_> {
     }
 
     /// Lessons scoped to the planned files that the model has not seen yet. A broken
-    /// memory sends nothing.
+    /// memory sends nothing, and neither does a cloud task: only the lessons its start
+    /// consent listed may reach the cloud.
     fn memory_followup(&self, key: &str, files: &[String]) -> Option<MemorySection> {
+        if self.ctx.cloud.is_some() {
+            return None;
+        }
         let used = self.memory_used.as_ref()?;
         let store = crate::memory::for_workspace(self.ctx.app_data, key)?;
         if self.memory_root.as_ref() != Some(&store.root) {

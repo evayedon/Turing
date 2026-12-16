@@ -51,7 +51,12 @@ impl Host for Panel {
 }
 
 impl Approver for Panel {
-    fn task_scope(&self, _: Option<&CloudScope>, _: &[crate::agent::mcp::McpServerScope]) -> bool {
+    fn task_scope(
+        &self,
+        _: Option<&CloudScope>,
+        _: &[crate::agent::mcp::McpServerScope],
+        _: Option<&crate::memory::MemorySection>,
+    ) -> bool {
         false
     }
     fn plan(

@@ -4,7 +4,10 @@
 //! `lessons/<id>.json`, `proposals/<id>.json`, `log.jsonl` and `version`.
 
 pub(crate) mod learning;
-use super::model::{validate_brief, validate_lesson, Brief, BriefSection, Lesson, LessonSource};
+use super::model::{
+    validate_brief, validate_brief_shape, validate_lesson, validate_lesson_shape, Brief,
+    BriefSection, Lesson, LessonSource,
+};
 use super::MemoryError;
 use crate::agent::checkpoint::atomic_write;
 use crate::drafts::{private_dir, sync_dir};
@@ -26,8 +29,10 @@ const BRIEF: &str = "brief.json";
 const LOG: &str = "log.jsonl";
 const VERSION: &str = "version";
 
-/// Guards every write: two worktrees can share one memory.
+/// Guards every write: two worktrees can share one memory. `MemoryGuard` adds a file
+/// lock so two app instances sharing app data are serialized too.
 static MEMORY_CHANGES: Mutex<()> = Mutex::new(());
+const LOCK: &str = ".lock";
 
 type Result<T> = std::result::Result<T, MemoryError>;
 
@@ -119,8 +124,12 @@ fn make_root(app_local_data: &Path, memory_id: Uuid) {
 }
 
 pub(crate) struct MemoryStore {
+    app_local_data: PathBuf,
+    id: Uuid,
     pub(crate) root: PathBuf,
     log_cap: u64,
+    /// Set by `bound_to`: every change first checks this workspace is still bound here.
+    bound_key: Option<String>,
 }
 
 impl MemoryStore {
@@ -137,7 +146,7 @@ impl MemoryStore {
 
     fn open_capped(app_local_data: &Path, memory_id: Uuid, log_cap: u64) -> Result<Self> {
         let store = Self::make(app_local_data, memory_id, log_cap)?;
-        let _guard = guard();
+        let _guard = store.lock()?;
         store.reconcile()?;
         Ok(store)
     }
@@ -147,12 +156,34 @@ impl MemoryStore {
     /// back. The subfolders are made non-recursively for the same reason.
     fn make(app_local_data: &Path, memory_id: Uuid, log_cap: u64) -> Result<Self> {
         let root = app_local_data.join("memory").join(memory_id.to_string());
-        let store = Self { root, log_cap };
+        let store = Self {
+            app_local_data: app_local_data.to_owned(),
+            id: memory_id,
+            root,
+            log_cap,
+            bound_key: None,
+        };
         store.require_root()?;
         for dir in ["lessons", "proposals", "turns"] {
             private_dir(&store.root.join(dir)).map_err(|_| MemoryError::Io)?;
         }
         Ok(store)
+    }
+
+    /// Every later change must find `key` still bound to this memory, checked under the
+    /// same lock as the change itself; otherwise it is a `Conflict` and nothing is written.
+    pub(crate) fn bound_to(mut self, key: &str) -> Self {
+        self.bound_key = Some(key.to_owned());
+        self
+    }
+
+    /// The shared lock, then the binding precondition, if any.
+    fn lock(&self) -> Result<MemoryGuard> {
+        let guard = guard(&self.app_local_data)?;
+        if let Some(key) = &self.bound_key {
+            super::identity::check_bound(&self.app_local_data, key, self.id)?;
+        }
+        Ok(guard)
     }
 
     fn require_root(&self) -> Result<()> {
@@ -221,14 +252,14 @@ impl MemoryStore {
 
     /// Version, brief and lessons read together after recovery, under the lock.
     pub(crate) fn prompt_inputs(&self) -> Result<(u64, Brief, Vec<Lesson>)> {
-        let _guard = guard();
+        let _guard = self.lock()?;
         self.reconcile()?;
         Ok((self.version()?, self.brief()?, self.lessons()?))
     }
 
     /// Writes `turns/<id>.json` after recovery and keeps the newest `keep` files.
     pub(super) fn write_turn(&self, id: Uuid, body: &[u8], keep: usize) -> Result<()> {
-        let _guard = guard();
+        let _guard = self.lock()?;
         self.reconcile()?;
         let dir = self.root.join("turns");
         private_dir(&dir).map_err(|_| MemoryError::Io)?;
@@ -277,7 +308,7 @@ impl MemoryStore {
     }
 
     pub(crate) fn save_brief(&self, expected: u64, brief: &Brief, actor: Actor) -> Result<u64> {
-        let _guard = guard();
+        let _guard = self.lock()?;
         self.save_brief_locked(expected, brief, actor)
     }
 
@@ -287,7 +318,7 @@ impl MemoryStore {
     }
 
     pub(crate) fn save_lesson(&self, expected: u64, lesson: &Lesson, actor: Actor) -> Result<u64> {
-        let _guard = guard();
+        let _guard = self.lock()?;
         self.save_lesson_locked(expected, lesson, actor)
     }
 
@@ -307,7 +338,7 @@ impl MemoryStore {
     }
 
     pub(crate) fn delete_lesson(&self, expected: u64, id: Uuid, actor: Actor) -> Result<u64> {
-        let _guard = guard();
+        let _guard = self.lock()?;
         self.expect(expected)?;
         if self.lesson_value(id)?.is_none() {
             return Err(MemoryError::NotFound);
@@ -325,7 +356,7 @@ impl MemoryStore {
 
     pub(crate) fn add_proposal(&self, p: &Proposal) -> Result<()> {
         check_proposal(p)?;
-        let _guard = guard();
+        let _guard = self.lock()?;
         self.reconcile()?;
         // An approved proposal's ID is spent: reusing it would confuse recovery.
         if self.read_log()?.0.iter().any(|e| e.proposal == Some(p.id)) {
@@ -342,7 +373,7 @@ impl MemoryStore {
     /// before anything is written. A crash while writing can leave some behind, which is
     /// harmless because proposals are only pending suggestions.
     pub(crate) fn add_proposals(&self, batch: &[Proposal]) -> Result<()> {
-        let _guard = guard();
+        let _guard = self.lock()?;
         self.add_proposals_locked(batch)
     }
     fn add_proposals_locked(&self, batch: &[Proposal]) -> Result<()> {
@@ -375,7 +406,7 @@ impl MemoryStore {
         id: Uuid,
         edited: Option<ProposedChange>,
     ) -> Result<u64> {
-        let _guard = guard();
+        let _guard = self.lock()?;
         self.reconcile()?;
         // Already approved before an interruption: only the file removal is left.
         if self.read_log()?.0.iter().any(|e| e.proposal == Some(id)) {
@@ -421,7 +452,7 @@ impl MemoryStore {
     }
 
     pub(crate) fn dismiss_proposal(&self, id: Uuid) -> Result<()> {
-        let _guard = guard();
+        let _guard = self.lock()?;
         self.reconcile()?;
         self.log_dismissal(id)?;
         self.remove_proposal(id)
@@ -447,7 +478,7 @@ impl MemoryStore {
 
     /// Undoes every change after `to`, newest first, each as a new logged change.
     pub(crate) fn restore(&self, expected: u64, to: u64) -> Result<u64> {
-        let _guard = guard();
+        let _guard = self.lock()?;
         let current = self.expect(expected)?;
         if to > current {
             return Err(MemoryError::InvalidInput);
@@ -623,10 +654,32 @@ fn sync(dir: &Path) -> Result<()> {
     sync_dir(dir).map_err(|_| MemoryError::Io)
 }
 
-pub(super) fn guard() -> std::sync::MutexGuard<'static, ()> {
-    MEMORY_CHANGES
+/// Both locks over all memory state, released together. Fields drop in order, so the
+/// file lock is released before the process mutex.
+pub(super) struct MemoryGuard {
+    _file: fs::File,
+    _process: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Takes the process mutex, then an OS lock on `<app_local_data>/memory/.lock`, making
+/// `memory/` if needed. Not reentrant: never call while holding a guard.
+pub(super) fn guard(app_local_data: &Path) -> Result<MemoryGuard> {
+    let process = MEMORY_CHANGES
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = app_local_data.join("memory");
+    private_dir(&dir).map_err(|_| MemoryError::Io)?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(LOCK))
+        .map_err(|_| MemoryError::Io)?;
+    file.lock().map_err(|_| MemoryError::Io)?;
+    Ok(MemoryGuard {
+        _file: file,
+        _process: process,
+    })
 }
 
 fn now() -> u64 {
@@ -666,10 +719,11 @@ fn check_proposal(p: &Proposal) -> Result<()> {
         return Err(MemoryError::TooLarge);
     }
     match &p.change {
-        ProposedChange::Brief { section, text } => validate_brief(&Brief {
+        // Approval validates fully; a pending proposal may hold a flagged credential.
+        ProposedChange::Brief { section, text } => validate_brief_shape(&Brief {
             sections: [(*section, text.clone())].into(),
         }),
-        ProposedChange::Lesson(l) => validate_lesson(l),
+        ProposedChange::Lesson(l) => validate_lesson_shape(l),
     }
 }
 
@@ -798,7 +852,7 @@ mod tests {
             .save_brief(0, &brief("Purpose"), Actor::Developer)
             .unwrap();
         let snap = {
-            let _guard = guard();
+            let _guard = guard(dir.path()).unwrap();
             store.snapshot_locked().unwrap()
         };
         assert_eq!(snap.version, store.version().unwrap());
@@ -807,6 +861,31 @@ mod tests {
         assert_eq!(snap.proposals, store.proposals().unwrap());
         assert_eq!(snap.history, store.history().unwrap());
         assert_eq!(snap.version, 1);
+    }
+
+    /// Another app instance holding `memory/.lock` (here a second, independent handle)
+    /// blocks every change until it lets go.
+    #[test]
+    fn a_change_waits_for_the_cross_process_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let other = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join("memory").join(LOCK))
+            .unwrap();
+        other.lock().unwrap();
+        let (sent, done) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            sent.send(store.save_brief(0, &brief("A"), Actor::Developer))
+                .unwrap();
+            store
+        });
+        let wait = std::time::Duration::from_millis(300);
+        assert!(done.recv_timeout(wait).is_err());
+        other.unlock().unwrap();
+        let long = std::time::Duration::from_secs(30);
+        assert_eq!(done.recv_timeout(long).unwrap(), Ok(1));
+        assert_eq!(writer.join().unwrap().version(), Ok(1));
     }
 
     #[test]

@@ -102,24 +102,29 @@ pub(super) fn denied(error: WorkspaceError) -> MemoryError {
     }
 }
 
-/// Writes `block` into AGENTS.md through the workspace handle once `confirm` agrees.
+/// AGENTS.md with `block` merged in, and the version it was read at (`None` = absent).
 /// A symlinked AGENTS.md is refused before anything is asked or written.
-pub(super) fn write(
+pub(super) fn prepare(
     workspace: &Dir,
     block: &str,
-    confirm: impl FnOnce() -> bool,
-) -> Result<(), MemoryError> {
+) -> Result<(String, Option<String>), MemoryError> {
     let current = match read_text(workspace, TARGET, MAX_TEXT_BYTES) {
         Ok((text, version)) => Some((text, version)),
         Err(WorkspaceError::NotFound) => None,
         Err(error) => return Err(denied(error)),
     };
     let merged = merge(current.as_ref().map_or("", |(t, _)| t), block)?;
-    if !confirm() {
-        return Err(MemoryError::ApprovalDeclined);
-    }
-    let version = current.as_ref().map(|(_, v)| v.as_str());
-    write_text(workspace, TARGET, version, &merged).map_err(denied)
+    Ok((merged, current.map(|(_, v)| v)))
+}
+
+/// Writes what `prepare` made through the checked workspace writer; a file changed since
+/// is a `Conflict`.
+pub(super) fn commit(
+    workspace: &Dir,
+    merged: &str,
+    version: Option<&str>,
+) -> Result<(), MemoryError> {
+    write_text(workspace, TARGET, version, merged).map_err(denied)
 }
 
 #[cfg(test)]
@@ -128,6 +133,18 @@ mod tests {
     use crate::memory::model::{LessonSource, Scope};
     use cap_std::ambient_authority;
     use uuid::Uuid;
+
+    fn write(
+        workspace: &Dir,
+        block: &str,
+        confirm: impl FnOnce() -> bool,
+    ) -> Result<(), MemoryError> {
+        let (merged, version) = prepare(workspace, block)?;
+        if !confirm() {
+            return Err(MemoryError::ApprovalDeclined);
+        }
+        commit(workspace, &merged, version.as_deref())
+    }
 
     fn lesson(kind: LessonKind, text: &str, status: LessonStatus) -> Lesson {
         Lesson {

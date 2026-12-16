@@ -93,7 +93,11 @@ export function AskProjectPreferences({
     setMoving(true);
     try {
       const before = await memory.state(id);
-      const after = await memory.proposeConventions(id, text.trim());
+      const after = await memory.proposeConventions(
+        id,
+        before.memoryId,
+        text.trim(),
+      );
       const known = new Set(before.proposals.map((proposal) => proposal.id));
       const created = after.proposals.find(
         (proposal) =>

@@ -7,6 +7,7 @@ use super::{
 use crate::{
     ask::cloud::dialog_text,
     mcp::{approval::McpApprover, store::ServerDefinition, tools::ToolRule},
+    memory::MemorySection,
 };
 use tauri::WebviewWindow;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -98,7 +99,12 @@ impl McpApprover for NativeApprover {
 }
 
 impl Approver for NativeApprover {
-    fn task_scope(&self, cloud: Option<&CloudScope>, mcp: &[McpServerScope]) -> bool {
+    fn task_scope(
+        &self,
+        cloud: Option<&CloudScope>,
+        mcp: &[McpServerScope],
+        memory: Option<&MemorySection>,
+    ) -> bool {
         let title = match (cloud.is_some(), mcp.is_empty()) {
             (true, true) => "Let this agent task use OpenRouter?",
             (true, false) => "Let this agent task use OpenRouter and MCP servers?",
@@ -106,7 +112,7 @@ impl Approver for NativeApprover {
         };
         self.dialog(
             title,
-            scope_text(cloud, mcp),
+            scope_text(cloud, mcp, memory),
             "Allow for this task",
             "Cancel",
         )
@@ -193,10 +199,23 @@ fn more(total: usize) -> String {
     }
 }
 
-fn scope_text(cloud: Option<&CloudScope>, mcp: &[McpServerScope]) -> String {
+fn scope_text(
+    cloud: Option<&CloudScope>,
+    mcp: &[McpServerScope],
+    memory: Option<&MemorySection>,
+) -> String {
     let mut parts = Vec::new();
     if let Some(scope) = cloud {
-        parts.push(cloud_text(scope));
+        let mut text = cloud_text(scope);
+        if let Some(memory) = memory {
+            // Listed in full, as cloud Ask does: the developer approves exactly what is sent.
+            text.push_str(&format!(
+                "\n\nProject memory (brief and {} lessons): {}",
+                memory.lesson_ids.len(),
+                dialog_text(&memory.text)
+            ));
+        }
+        parts.push(text);
     }
     if !mcp.is_empty() {
         // Every server is named: consent comes before anything else can list them. There are
@@ -437,7 +456,7 @@ mod tests {
             remote: true,
             target: "https://mcp.example.com/mcp".into(),
         };
-        let text = scope_text(None, &[local, remote]);
+        let text = scope_text(None, &[local, remote], None);
         assert!(text.contains("Issues (local): node server.js"));
         assert!(text.contains("(remote): https://mcp.example.com/mcp"));
         assert!(text.contains("network access"));
@@ -509,6 +528,26 @@ mod tests {
     }
 
     #[test]
+    fn the_cloud_consent_lists_the_memory_it_sends() {
+        let scope = CloudScope {
+            model: "m",
+            provider: "p",
+            max_calls: 1,
+            max_tokens: 2,
+        };
+        let memory = MemorySection {
+            binding: None,
+            text: "Project memory approved.\n\n- Use 50% <tabs>.".into(),
+            brief_version: 1,
+            lesson_ids: vec![uuid::Uuid::nil()],
+        };
+        let text = scope_text(Some(&scope), &[], Some(&memory));
+        assert!(text.contains("Project memory (brief and 1 lessons): Project memory approved."));
+        assert!(text.contains(r"Use 50\u{25} \u{3c}tabs\u{3e}."));
+        assert!(!scope_text(Some(&scope), &[], None).contains("Project memory"));
+    }
+
+    #[test]
     fn cloud_text_states_model_provider_and_caps() {
         assert_eq!(
             scope_text(
@@ -518,7 +557,8 @@ mod tests {
                     max_calls: 1,
                     max_tokens: 2,
                 }),
-                &[]
+                &[],
+                None
             ),
             cloud_text(&CloudScope {
                 model: "m",

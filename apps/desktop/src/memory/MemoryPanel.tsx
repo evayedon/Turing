@@ -1,4 +1,9 @@
-import type { MemoryLogEntry, MemoryView } from "@turing/contracts";
+import type {
+  MemoryExpected,
+  MemoryExportPreview,
+  MemoryLogEntry,
+  MemoryView,
+} from "@turing/contracts";
 import { FolderPlus } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { loadLocalServer, loadProjectAsk } from "../ask/ask-history";
@@ -17,9 +22,9 @@ function destination(focus?: LessonFocus): Tab {
 const tabs = ["Brief", "Lessons", "Proposals", "History"] as const;
 type Tab = (typeof tabs)[number];
 
-/** Runs a write with the current version; reports whether it succeeded. */
+/** Runs a write against the viewed memory and version; reports whether it succeeded. */
 export type Act = (
-  call: (expected: number) => Promise<MemoryView>,
+  call: (expected: MemoryExpected) => Promise<MemoryView>,
   done?: string,
 ) => Promise<boolean>;
 
@@ -88,7 +93,7 @@ function BoundMemory({
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [imports, setImports] = useState<string[]>();
-  const [preview, setPreview] = useState<{ text: string; version: number }>();
+  const [preview, setPreview] = useState<MemoryExportPreview>();
 
   const show = useCallback((next: MemoryView) => {
     latest.current = next;
@@ -128,7 +133,12 @@ function BoundMemory({
     setBusy(true);
     setStatus("");
     try {
-      show(await call(latest.current?.version ?? 0));
+      show(
+        await call({
+          memoryId: latest.current?.memoryId ?? null,
+          version: latest.current?.version ?? 0,
+        }),
+      );
       window.dispatchEvent(new Event(memoryChanged));
       setStatus(done ?? "");
       return true;
@@ -157,11 +167,7 @@ function BoundMemory({
   async function showExport() {
     setStatus("");
     try {
-      const version = latest.current?.version ?? 0;
-      setPreview({
-        text: await memory.exportPreview(workspaceId),
-        version,
-      });
+      setPreview(await memory.exportPreview(workspaceId));
     } catch (error) {
       setStatus(memoryErrorMessage(error) ?? "");
     }
@@ -244,7 +250,7 @@ function BoundMemory({
             onChange={(event) => {
               const on = event.currentTarget.checked;
               void act(
-                () => memory.learning(workspaceId, on),
+                (expected) => memory.learning(workspaceId, expected, on),
                 on ? "Learning enabled." : "Learning paused.",
               );
             }}
@@ -347,7 +353,7 @@ function BoundMemory({
                 void act(
                   () =>
                     memory
-                      .exportToAgents(workspaceId, preview.version)
+                      .exportToAgents(workspaceId, preview)
                       .catch((error: unknown) => {
                         // Close at once; the reload that follows may fail.
                         if (error === "CONFLICT") setPreview(undefined);
@@ -384,7 +390,8 @@ function BoundMemory({
                   onClick={() => {
                     setImports(undefined);
                     void act(
-                      () => memory.importFile(workspaceId, file),
+                      (expected) =>
+                        memory.importFile(workspaceId, expected, file),
                       "Import proposals are ready to review.",
                     );
                   }}
@@ -400,7 +407,7 @@ function BoundMemory({
                 onClick={() => {
                   setImports(undefined);
                   void act(
-                    () => memory.importPick(workspaceId),
+                    (expected) => memory.importPick(workspaceId, expected),
                     "Import proposals are ready to review.",
                   );
                 }}

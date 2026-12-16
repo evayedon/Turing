@@ -7,6 +7,7 @@ const messages: Record<string, string> = {
   CONFLICT: "Memory changed in another window. Your edit was not saved.",
   NOT_BOUND: "This folder has no project memory yet.",
   IO: "Couldn't read or write project memory.",
+  CREDENTIAL: "This text may contain a credential. Remove it before saving.",
 };
 
 /** A declined native dialog is a choice, not a failure: it returns undefined. */

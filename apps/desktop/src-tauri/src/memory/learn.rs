@@ -1,8 +1,8 @@
 //! A model may suggest changes, never choose IDs, weights, provenance or approval.
 use super::{
     model::{
-        normalize_scope_path, validate_lesson, BriefSection, Lesson, LessonKind, LessonSource,
-        LessonStatus, Scope,
+        normalize_scope_path, validate_lesson_shape, BriefSection, Lesson, LessonKind,
+        LessonSource, LessonStatus, Scope,
     },
     store::{
         learning::{excerpt, Evidence},
@@ -84,12 +84,16 @@ pub(super) fn parse(e: &Evidence, reply: &str) -> Result<Vec<Proposal>, MemoryEr
         created,
         updated: created,
     };
-    validate_lesson(&lesson)?;
+    // Shape only: a credential is flagged like an import, and approval refuses it.
+    validate_lesson_shape(&lesson)?;
     let proposal = |change| Proposal {
         id: Uuid::new_v4(),
-        flags: super::import::flags_for(match &change {
-            ProposedChange::Brief { text, .. } => text,
-            ProposedChange::Lesson(l) => &l.text,
+        flags: super::import::flags_for(&match &change {
+            ProposedChange::Brief { text, .. } => text.clone(),
+            ProposedChange::Lesson(l) => {
+                let command = l.command.as_deref().unwrap_or_default().join(" ");
+                format!("{} {command}", l.text)
+            }
         }),
         change,
         origin: format!("Teach Turing · {} · {}", e.outcome, e.id),

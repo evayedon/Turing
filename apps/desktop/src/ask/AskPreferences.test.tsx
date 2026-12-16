@@ -22,6 +22,7 @@ const proposal: MemoryProposal = {
 };
 const base: MemoryView = {
   status: "bound",
+  memoryId: "m1",
   version: 1,
   brief: { sections: {} },
   lessons: [],

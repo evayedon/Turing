@@ -90,7 +90,12 @@ impl Host for Panel<'_> {
 }
 
 impl TaskApprover for Panel<'_> {
-    fn task_scope(&self, cloud: Option<&CloudScope>, mcp: &[McpServerScope]) -> bool {
+    fn task_scope(
+        &self,
+        cloud: Option<&CloudScope>,
+        mcp: &[McpServerScope],
+        _: Option<&crate::memory::MemorySection>,
+    ) -> bool {
         assert!(cloud.is_none());
         *self.scoped.lock().unwrap() = mcp.to_vec();
         true

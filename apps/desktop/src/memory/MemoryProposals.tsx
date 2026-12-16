@@ -171,7 +171,8 @@ function Proposal({
           type="button"
           onClick={() =>
             void act(
-              () => memory.dismissProposal(workspaceId, proposal.id),
+              (expected) =>
+                memory.dismissProposal(workspaceId, expected, proposal.id),
               "Proposal dismissed.",
             )
           }

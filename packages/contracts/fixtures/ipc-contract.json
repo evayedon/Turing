@@ -60,7 +60,8 @@
         "CONFLICT",
         "APPROVAL_DECLINED",
         "NOT_BOUND",
-        "IO"
+        "IO",
+        "CREDENTIAL"
       ],
       "clientOnly": []
     },
@@ -933,6 +934,7 @@
   "memory": {
     "view": {
       "status": "bound",
+      "memoryId": "00000000-0000-0000-0000-000000000009",
       "version": 1,
       "brief": { "sections": { "purpose": "An IDE" } },
       "lessons": [
@@ -964,6 +966,7 @@
     },
     "offerView": {
       "status": "offer",
+      "memoryId": null,
       "version": 0,
       "brief": { "sections": {} },
       "lessons": [],

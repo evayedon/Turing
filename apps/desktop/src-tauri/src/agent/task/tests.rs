@@ -27,6 +27,8 @@ struct Stub {
     planned: Mutex<Option<Planned>>,
     /// What `task_scope` saw: whether a cloud scope came, and the MCP servers.
     scoped: Mutex<Option<(bool, Vec<McpServerScope>)>>,
+    /// The memory text `task_scope` was asked to approve.
+    scoped_memory: Mutex<Option<String>>,
     planned_mcp: Mutex<Vec<McpToolView>>,
     decision: ReviewDecision,
     on_action: Option<Hook>,
@@ -51,6 +53,7 @@ impl Default for Stub {
             prompts: Mutex::default(),
             planned: Mutex::default(),
             scoped: Mutex::default(),
+            scoped_memory: Mutex::default(),
             planned_mcp: Mutex::default(),
             decision: ReviewDecision::Keep,
             on_action: None,
@@ -103,8 +106,14 @@ impl Host for Stub {
 }
 
 impl Approver for Stub {
-    fn task_scope(&self, cloud: Option<&CloudScope>, mcp: &[McpServerScope]) -> bool {
+    fn task_scope(
+        &self,
+        cloud: Option<&CloudScope>,
+        mcp: &[McpServerScope],
+        memory: Option<&MemorySection>,
+    ) -> bool {
         *self.scoped.lock().unwrap() = Some((cloud.is_some(), mcp.to_vec()));
+        *self.scoped_memory.lock().unwrap() = memory.map(|m| m.text.clone());
         self.approve_cloud
     }
     fn plan(
@@ -2243,6 +2252,59 @@ fn planned_files_add_their_lessons_once() {
     let events = stub.events();
     let used = &review(&events)["memory"]["lessonIds"];
     assert_eq!(used, &json!([ids[0], ids[1]]));
+}
+
+/// A cloud task gets only the memory its start consent listed: no follow-up lessons.
+#[test]
+fn a_cloud_task_lists_memory_in_its_consent_and_sends_no_followup() {
+    let fixture = Fixture::new(&[("src/a.rs", "fn a() {}\n")]);
+    let ids = fixture.bind_memory(&[("General rule.", &[]), ("Rule for a.", &["src/a.rs"])]);
+    let stub = Stub::default();
+    let plan_a = one(
+        "submit_plan",
+        json!({"summary":"s","steps":["s"],"files":["src/a.rs"]}),
+    );
+    let script = Script::new(vec![plan_a, one("list_files", json!({})), finish()]);
+    let scope = CloudScope {
+        model: "qwen/qwen3-coder",
+        provider: "OpenRouter",
+        max_calls: 30,
+        max_tokens: 400_000,
+    };
+    TEST_PLAIN_CLOUD.set(true);
+    let result = fixture.run_at(
+        Endpoint::test_cloud(&script.url),
+        Some(scope),
+        &stub,
+        &mut FakeVerifier::new(true, &[]),
+        &NoMcp,
+    );
+    TEST_PLAIN_CLOUD.set(false);
+    assert_eq!(result, Ok(()));
+    let consented = stub.scoped_memory.lock().unwrap().clone().unwrap();
+    assert!(consented.contains("General rule."));
+    let requests = script.requests();
+    assert!(requests.len() > 1);
+    for request in &requests {
+        assert!(!request.contains("Rule for a."));
+        assert_eq!(request.matches(crate::memory::MEMORY_HEADER).count(), 1);
+    }
+    let events = stub.events();
+    assert_eq!(review(&events)["memory"]["lessonIds"], json!([ids[0]]));
+}
+
+#[test]
+fn a_local_task_with_memory_asks_no_memory_consent() {
+    let fixture = Fixture::new(&[("a.txt", "a\n")]);
+    fixture.bind_memory(&[("Prefer small functions.", &[])]);
+    let stub = Stub::default();
+    let (result, _) = fixture.run(
+        vec![plan(None), finish()],
+        &stub,
+        &mut FakeVerifier::new(true, &[]),
+    );
+    assert_eq!(result, Ok(()));
+    assert!(stub.scoped_memory.lock().unwrap().is_none());
 }
 
 #[test]

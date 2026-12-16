@@ -170,6 +170,7 @@ const errors = {
     "APPROVAL_DECLINED",
     "NOT_BOUND",
     "IO",
+    "CREDENTIAL",
   ]),
   git: every<GitError>()([
     "NO_GIT",

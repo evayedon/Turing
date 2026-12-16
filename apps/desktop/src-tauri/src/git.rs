@@ -194,6 +194,22 @@ pub(crate) fn replay_head(root: &Path) -> Option<String> {
     .then(|| oid.to_owned())
 }
 
+/// The main checkout's folder name, so a linked worktree keeps its project's name: the
+/// parent of the common `.git` directory. `None` without Git or for other layouts.
+pub(crate) fn project_name(root: &Path) -> Option<String> {
+    let out = run_git(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()
+    .filter(|o| o.status.success())?;
+    let common = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+    if common.file_name()? != ".git" {
+        return None;
+    }
+    Some(common.parent()?.file_name()?.to_string_lossy().into_owned())
+}
+
 fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
     Command::new("git")
         .arg("-C")

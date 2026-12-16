@@ -57,7 +57,7 @@ impl MemoryStore {
         Ok(read_json(&self.root.join("learning.json"))?.unwrap_or(true))
     }
     pub(crate) fn set_learning(&self, on: bool) -> Result<()> {
-        let _lock = guard();
+        let _lock = self.lock()?;
         self.reconcile()?;
         write_json(&self.root, "learning.json", &on)
     }
@@ -94,7 +94,7 @@ impl MemoryStore {
         Ok(())
     }
     pub(crate) fn record_task(&self, e: &Evidence) -> Result<()> {
-        let _lock = guard();
+        let _lock = self.lock()?;
         self.reconcile()?;
         let dir = self.root.join("tasks");
         private_dir(&dir).map_err(|_| MemoryError::Io)?;
@@ -202,7 +202,7 @@ impl MemoryStore {
     }
 
     pub(crate) fn inspect_evidence(&self, id: Uuid) -> Result<Evidence> {
-        let _lock = guard();
+        let _lock = self.lock()?;
         self.reconcile()?;
         match self.evidence(id, false) {
             Err(MemoryError::NotFound) => self.evidence(id, true),
@@ -216,7 +216,7 @@ impl MemoryStore {
         vote: Option<bool>,
         note: &str,
     ) -> Result<Option<Evidence>> {
-        let _lock = guard();
+        let _lock = self.lock()?;
         self.reconcile()?;
         let (dir, name, mut e) = self.evidence(id, vote.is_some())?;
         if !self.learning()? {
@@ -235,7 +235,7 @@ impl MemoryStore {
     }
 
     pub(crate) fn finish_draft(&self, original: &Evidence, proposals: &[Proposal]) -> Result<()> {
-        let _lock = guard();
+        let _lock = self.lock()?;
         self.reconcile()?;
         let (dir, name, mut e) = self.evidence(original.id, original.vote.is_some())?;
         if !self.learning()? || e.drafted || e.vote != original.vote || e.at != original.at {
@@ -457,6 +457,27 @@ mod tests {
     }
 
     #[test]
+    fn a_taught_credential_is_flagged_and_never_approved_unedited() {
+        let (_dir, s, e) = fixture();
+        let flagged = |draft: serde_json::Value| {
+            let proposals = learn::parse(&e, &draft.to_string()).unwrap();
+            assert_eq!(proposals[0].flags, [crate::memory::import::CREDENTIAL]);
+            s.add_proposals(&proposals).unwrap();
+            assert_eq!(
+                s.approve_proposal(s.version().unwrap(), proposals[0].id, None),
+                Err(MemoryError::Credential)
+            );
+        };
+        flagged(
+            serde_json::json!({"kind":"rule","text":"Call it with FAKE-TOKEN-0123456789abcdef","scope":{"paths":["src"],"symbols":[]}}),
+        );
+        flagged(
+            serde_json::json!({"kind":"check","command":["cargo","test","--token=abc123"],"text":"Run the tests","scope":{"paths":["src"],"symbols":[]}}),
+        );
+        assert_eq!(s.lessons().unwrap().len(), 1);
+    }
+
+    #[test]
     fn pruning_preserves_cited_tasks_and_refuses_oversized_records() {
         let (_dir, s, mut e) = fixture();
         let pinned = e.id;
@@ -477,7 +498,8 @@ mod tests {
         );
         assert!(!s.snapshot_locked().unwrap().task_history_full);
         // Once every kept record is cited, new outcomes are refused and the panel is told.
-        lesson.evidence = fs::read_dir(s.root.join("tasks"))
+        // A lesson cites at most 16 records, so the 128 are spread over 8 lessons.
+        let records: Vec<String> = fs::read_dir(s.root.join("tasks"))
             .unwrap()
             .map(|f| {
                 f.unwrap()
@@ -489,8 +511,17 @@ mod tests {
                     .to_owned()
             })
             .collect();
-        s.save_lesson(s.version().unwrap(), &lesson, Actor::Developer)
-            .unwrap();
+        for (i, chunk) in records
+            .chunks(crate::memory::model::MAX_EVIDENCE)
+            .enumerate()
+        {
+            if i > 0 {
+                lesson.id = Uuid::new_v4();
+            }
+            lesson.evidence = chunk.to_vec();
+            s.save_lesson(s.version().unwrap(), &lesson, Actor::Developer)
+                .unwrap();
+        }
         assert!(s.snapshot_locked().unwrap().task_history_full);
         e.id = Uuid::new_v4();
         assert_eq!(s.record_task(&e), Err(MemoryError::TooMany));

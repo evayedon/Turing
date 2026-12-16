@@ -1499,14 +1499,30 @@ data, never in the workspace. Each memory has a folder `memory/<uuid>/` holding
 IDs, records each project's identity, and lists clearing tombstones for
 retired memories so only those folders are ever swept.
 
-A project's identity is its Git root commit plus the folder name. When a
+All memory state (bindings and every memory folder) is changed under one
+non-reentrant guard: a process mutex, then an OS file lock on
+`memory/.lock` (`std::fs::File::lock`), released together. Two app instances
+sharing app data are therefore serialized too. The guard is the only thing
+besides creating a memory that may make the `memory/` folder.
+
+A project's identity is its Git root commit plus the main checkout's folder
+name (the parent of `git rev-parse --git-common-dir`), so a linked worktree
+keeps its project's identity. When a
 workspace has no binding but a memory with the same identity exists, the view
 reports an offer. Rust shows a native confirmation before attaching; choosing
 **Start fresh** creates an empty memory instead.
 
 Brief saves, lesson saves and deletes, proposal approval and restore are
-versioned: each new change passes the store the version the caller last saw,
-fails on a mismatch, and appends to `log.jsonl`. Two calls change nothing and
+versioned: each new change passes the memory ID and version the caller last
+saw, fails with a conflict if the workspace is now bound to another memory or
+the version differs, and appends to `log.jsonl`. The binding is re-checked
+under the same guard as the change, so an unbind or rebind in between writes
+nothing. Proposal add and dismiss and the **Learn from outcomes** switch check
+the memory ID too. Every other write to a memory holds the same guard and
+re-checks that the workspace is still bound to the memory it resolved: task
+records, Ask turn records, ratings and Teach Turing feedback, weight changes,
+and drafted proposals, which are also refused unless the memory is still the one
+the draft started from. Two calls change nothing and
 log nothing: retrying the approval of a proposal already in the log returns
 the current version, and restoring the current version only checks it. Adding
 or dismissing a proposal writes proposal files only, with no version bump or
@@ -1520,9 +1536,12 @@ logged versions, so an interrupted restore can be retried.
 Ask builds a memory section of at most 24 KiB from the brief and the lessons
 scoped to the question. It is sent as its own system message after the Ask
 policy and before the user message. The Agent does the same at task start, and
-may send one extra memory system message after plan approval, for the planned
-files. That follow-up gets only what the first section left of the 24 KiB, so
-one task never sends more than 24 KiB of memory in total. The budget is a fixed
+with a local model may send one extra memory system message after plan
+approval, for the planned files. That follow-up gets only what the first
+section left of the 24 KiB, so one task never sends more than 24 KiB of memory
+in total. A cloud Agent task lists the memory section in full in its task-start
+consent and never sends the follow-up, so only lessons the developer approved
+for the cloud reach it. The budget is a fixed
 size, not a share of the model's context window, which Turing does not know.
 Both show the brief version and lesson IDs under "Used memory".
 
@@ -1570,9 +1589,23 @@ proposals with flags for risky text. Proposals are persisted immediately, and
 import may create and bind a memory to hold them. The approved brief and
 lessons change only when a proposal is approved. Export writes approved memory
 into `AGENTS.md` between `<!-- turing-memory:start -->` and
-`<!-- turing-memory:end -->` and leaves the rest of the file unchanged. "Draft
-brief" reuses the Ask model route and its per-request cloud consent, and its
-output only becomes proposals.
+`<!-- turing-memory:end -->` and leaves the rest of the file unchanged. Export
+writes exactly the previewed memory ID and version: after the native dialog it
+authorizes the workspace again and writes through that fresh handle with the
+checked workspace writer, re-checking the binding and version under the guard.
+"Draft brief" reuses the Ask model route and its per-request cloud consent, and
+its output only becomes proposals.
+
+Approved memory never holds a credential: brief sections, lesson text,
+evidence and a check lesson's command with a long token-like value (20 or more
+of `[A-Za-z0-9._-]` with a digit and a letter) or a `name=value` /
+`name: value` assignment whose name names a secret (token, secret, password,
+passwd, API key, auth, bearer) and whose value is not a placeholder are refused
+(`CREDENTIAL`). An evidence entry that is a task record's UUID is a citation,
+not a secret. Imported, drafted and Teach Turing proposals may carry such text,
+flagged "May contain a credential."; approving one unedited is refused. Lesson
+evidence is capped at 16 entries of 1 KiB without control characters, and a
+lesson record at 32 KiB.
 
 The 21 `memory_*` commands (state, attach, brief save, lesson save and delete,
 proposal approve and dismiss, history, restore, propose conventions, import
@@ -1582,8 +1615,8 @@ frontend workspace ID alone grants nothing.
 
 Known limits:
 
-- Writes are serialized by a process-local lock. Two running app instances can
-  race on the same memory.
+- The credential check is a heuristic: a secret written as plain prose, or a
+  short value outside an assignment, is not detected.
 - Directory sync is a no-op on Windows, so a crash there may lose the last
   write's durability.
 - The editor save path on Windows has a window where the target name is briefly

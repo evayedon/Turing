@@ -84,8 +84,7 @@ fn change_capped<T>(
     new_dir: Option<&Path>,
     f: impl FnOnce(&mut Bindings) -> Result<T>,
 ) -> Result<T> {
-    private_dir(&app_local_data.join("memory")).map_err(|_| MemoryError::Io)?;
-    let _guard = guard();
+    let _guard = guard(app_local_data)?;
     let mut bindings = read(app_local_data)?;
     let out = f(&mut bindings)?;
     let bytes = serde_json::to_vec_pretty(&bindings).map_err(|_| MemoryError::Io)?;
@@ -261,13 +260,33 @@ pub fn sweep(app_local_data: &Path) -> Result<()> {
     })
 }
 
-/// The bound memory of `key`, its folder count and a store snapshot, all read under one
-/// lock so they agree. `None` when the workspace is not bound.
+/// `Conflict` unless `key` is bound to `memory_id` and that memory is still indexed.
+/// Reads only, so it can run under a held guard.
+pub(crate) fn check_bound(app_local_data: &Path, key: &str, memory_id: Uuid) -> Result<()> {
+    let bindings = read(app_local_data)?;
+    if bindings.workspaces.get(key) != Some(&memory_id)
+        || !bindings.projects.contains_key(&memory_id)
+    {
+        return Err(MemoryError::Conflict);
+    }
+    Ok(())
+}
+
+/// The bound memory of `key`, its id, folder count and a store snapshot, all read under
+/// one lock so they agree. `None` when the workspace is not bound.
 pub(crate) fn bound_snapshot(
     app_local_data: &Path,
     key: &str,
-) -> Result<Option<(usize, Snapshot)>> {
-    let _guard = guard();
+) -> Result<Option<(Uuid, usize, Snapshot)>> {
+    let _guard = guard(app_local_data)?;
+    bound_snapshot_locked(app_local_data, key)
+}
+
+/// `bound_snapshot` for a caller that already holds the guard.
+pub(crate) fn bound_snapshot_locked(
+    app_local_data: &Path,
+    key: &str,
+) -> Result<Option<(Uuid, usize, Snapshot)>> {
     let bindings = read(app_local_data)?;
     let Some(id) = bindings.workspaces.get(key).copied() else {
         return Ok(None);
@@ -277,7 +296,7 @@ pub(crate) fn bound_snapshot(
     }
     let folders = bindings.workspaces.values().filter(|m| **m == id).count();
     let snapshot = MemoryStore::handle(app_local_data, id)?.snapshot_locked()?;
-    Ok(Some((folders, snapshot)))
+    Ok(Some((id, folders, snapshot)))
 }
 
 #[cfg(test)]
@@ -426,8 +445,8 @@ mod tests {
         bind(p, "W", other, Some(a)).unwrap();
         assert_eq!(bind(p, "W", a, Some(a)), Err(MemoryError::Conflict));
         assert_eq!(resolve(p, "W", None).unwrap(), Resolution::Bound(other));
-        // Two memories plus bindings.json: the stale create made no folder.
-        assert_eq!(fs::read_dir(p.join("memory")).unwrap().count(), 3);
+        // Two memories, bindings.json and .lock: the stale create made no folder.
+        assert_eq!(fs::read_dir(p.join("memory")).unwrap().count(), 4);
     }
 
     #[test]

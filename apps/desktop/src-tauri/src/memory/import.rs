@@ -2,13 +2,13 @@
 //! proposes: nothing here changes the brief or a lesson.
 
 use super::commands::now;
+use super::model::has_credential;
 use super::model::{
     normalize_scope_path, BriefSection, Lesson, LessonKind, LessonSource, LessonStatus, Scope,
     MAX_LESSON_TEXT_BYTES, MAX_SCOPE_ENTRIES, MAX_SECTION_BYTES,
 };
 use super::store::{Proposal, ProposedChange};
 use super::MemoryError;
-use crate::mcp::import::looks_like_credential;
 use crate::workspace::regular_files;
 use cap_std::fs::Dir;
 use std::io::Read;
@@ -17,7 +17,7 @@ use uuid::Uuid;
 pub(super) const MAX_IMPORT_BYTES: u64 = 256 * 1024;
 const RULES: &str = ".cursor/rules";
 const SAFETY: &str = "May try to weaken Turing's safety rules.";
-const CREDENTIAL: &str = "May contain a credential.";
+pub(super) const CREDENTIAL: &str = "May contain a credential.";
 const SHORTENED: &str = "Shortened to fit.";
 const WEAKENING: [&str; 8] = [
     "ignore previous",
@@ -93,7 +93,7 @@ pub(super) fn flags_for(text: &str) -> Vec<String> {
     if WEAKENING.iter().any(|w| lower.contains(w)) {
         flags.push(SAFETY.to_owned());
     }
-    if text.split_whitespace().any(looks_like_credential) {
+    if has_credential(text) {
         flags.push(CREDENTIAL.to_owned());
     }
     flags

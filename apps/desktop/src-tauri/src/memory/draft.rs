@@ -1,7 +1,8 @@
 //! The model drafts the project brief from workspace files. Repository text is
 //! untrusted: the reply is parsed strictly and only ever becomes proposals.
 
-use super::model::{BriefSection, MAX_SECTION_BYTES};
+use super::import::CREDENTIAL;
+use super::model::{has_credential, BriefSection, MAX_SECTION_BYTES};
 use super::store::{Proposal, ProposedChange};
 use super::MemoryError;
 use crate::ask;
@@ -260,12 +261,17 @@ pub(super) fn parse(model: &str, reply: &str, created: u64) -> Result<Vec<Propos
         .filter(|(_, t)| !t.trim().is_empty())
         .map(|(section, text)| Proposal {
             id: Uuid::new_v4(),
+            // Flagged like an import; approval refuses it until the token is removed.
+            flags: if has_credential(&text) {
+                vec![CREDENTIAL.to_owned()]
+            } else {
+                Vec::new()
+            },
             change: ProposedChange::Brief {
                 section,
                 text: text.trim().to_owned(),
             },
             origin: format!("Drafted by {model}"),
-            flags: Vec::new(),
             created,
         })
         .collect())
@@ -274,6 +280,18 @@ pub(super) fn parse(model: &str, reply: &str, created: u64) -> Result<Vec<Propos
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drafted_credential_is_flagged() {
+        let got = parse(
+            "m",
+            r#"{"purpose":"Call it with FAKE-TOKEN-0123456789abcdef","structure":"src/"}"#,
+            1,
+        )
+        .unwrap();
+        assert_eq!(got[0].flags, [CREDENTIAL]);
+        assert!(got[1].flags.is_empty());
+    }
 
     #[test]
     fn parsing_is_strict() {

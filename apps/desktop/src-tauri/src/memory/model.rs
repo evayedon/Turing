@@ -9,6 +9,9 @@ pub const MAX_LESSON_TEXT_BYTES: usize = 1024;
 pub const MAX_SECTION_BYTES: usize = 4096;
 pub const MAX_SCOPE_ENTRIES: usize = 16;
 pub const MAX_SCOPE_PATH_BYTES: usize = 256;
+pub const MAX_EVIDENCE: usize = 16;
+pub const MAX_EVIDENCE_BYTES: usize = 1024;
+pub const MAX_LESSON_JSON_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -94,7 +97,66 @@ fn checked(s: &str, max: usize, allow_empty: bool) -> Result<(), MemoryError> {
     Ok(())
 }
 
+/// True when any whitespace-separated token looks like a key, token or password.
+/// True for a long token-like value, or a `name=value` / `name: value` assignment whose
+/// name names a secret and whose value is not a placeholder. Prose words such as
+/// "design" or "authorization" pass.
+pub(crate) fn has_credential(text: &str) -> bool {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    tokens.iter().enumerate().any(|(i, token)| {
+        crate::mcp::import::looks_like_secret_value(token)
+            || assignment(token, tokens.get(i + 1).copied())
+    })
+}
+
+const SECRET_NAMES: [&str; 7] = [
+    "token", "secret", "password", "passwd", "apikey", "auth", "bearer",
+];
+
+/// `name=value` or `name:value` in one token, or `name:` followed by the value.
+fn assignment(token: &str, next: Option<&str>) -> bool {
+    let Some(at) = token.find(['=', ':']) else {
+        return false;
+    };
+    let (name, value) = (&token[..at], &token[at + 1..]);
+    let value = if value.is_empty() {
+        next.unwrap_or("")
+    } else {
+        value
+    };
+    // `api_key` and `API-Key` both become `apikey`.
+    let name: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    !name.is_empty() && SECRET_NAMES.iter().any(|w| name.contains(w)) && real_value(value)
+}
+
+fn real_value(value: &str) -> bool {
+    let value = value.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';'));
+    let lower = value.to_ascii_lowercase();
+    !value.is_empty()
+        && !value.starts_with('<')
+        && !value.chars().all(|c| c == '*')
+        && !lower.starts_with("your")
+}
+
+fn no_credential(text: &str) -> Result<(), MemoryError> {
+    if has_credential(text) {
+        return Err(MemoryError::Credential);
+    }
+    Ok(())
+}
+
+/// What approved memory may hold: a valid shape and no credential.
 pub fn validate_brief(brief: &Brief) -> Result<(), MemoryError> {
+    validate_brief_shape(brief)?;
+    brief.sections.values().try_for_each(|t| no_credential(t))
+}
+
+/// Shape and size only: proposals may still carry a flagged credential for review.
+pub fn validate_brief_shape(brief: &Brief) -> Result<(), MemoryError> {
     brief
         .sections
         .values()
@@ -102,6 +164,22 @@ pub fn validate_brief(brief: &Brief) -> Result<(), MemoryError> {
 }
 
 pub fn validate_lesson(lesson: &Lesson) -> Result<(), MemoryError> {
+    validate_lesson_shape(lesson)?;
+    no_credential(&lesson.text)?;
+    // An evidence entry may cite a task record by its UUID, which is not a secret.
+    lesson
+        .evidence
+        .iter()
+        .filter(|e| Uuid::parse_str(e).is_err())
+        .try_for_each(|e| no_credential(e))?;
+    lesson
+        .command
+        .iter()
+        .flatten()
+        .try_for_each(|a| no_credential(a))
+}
+
+pub fn validate_lesson_shape(lesson: &Lesson) -> Result<(), MemoryError> {
     if let Some(argv) = &lesson.command {
         if lesson.kind != LessonKind::Check
             || !crate::agent::tools::valid_argv(argv)
@@ -118,6 +196,17 @@ pub fn validate_lesson(lesson: &Lesson) -> Result<(), MemoryError> {
         }
     }
     checked(&lesson.text, MAX_LESSON_TEXT_BYTES, false)?;
+    if lesson.evidence.len() > MAX_EVIDENCE {
+        return Err(MemoryError::TooMany);
+    }
+    for evidence in &lesson.evidence {
+        if evidence.len() > MAX_EVIDENCE_BYTES {
+            return Err(MemoryError::TooLarge);
+        }
+        if evidence.chars().any(char::is_control) {
+            return Err(MemoryError::InvalidInput);
+        }
+    }
     let Scope { paths, symbols } = &lesson.scope;
     if paths.len() + symbols.len() > MAX_SCOPE_ENTRIES {
         return Err(MemoryError::TooMany);
@@ -132,6 +221,10 @@ pub fn validate_lesson(lesson: &Lesson) -> Result<(), MemoryError> {
     }
     if let LessonSource::Import { file } = &lesson.source {
         single_line(file)?;
+    }
+    let bytes = serde_json::to_vec(lesson).map_err(|_| MemoryError::InvalidInput)?;
+    if bytes.len() > MAX_LESSON_JSON_BYTES {
+        return Err(MemoryError::TooLarge);
     }
     Ok(())
 }
@@ -274,6 +367,74 @@ mod tests {
             l.scope.symbols = vec![bad.into()];
             assert_eq!(validate_lesson(&l), Err(InvalidInput), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn only_secret_values_and_assignments_count_as_credentials() {
+        for prose in [
+            "Follow the design system.",
+            "Keyboard shortcuts live in the registry.",
+            "Rust owns workspace authorization.",
+            "Keys live in the OS credential store",
+            "token: <your token>",
+            "password=*** in examples",
+            "api_key: your-key-here",
+            "See https://example.com/docs for the session flow.",
+        ] {
+            assert!(!has_credential(prose), "{prose:?}");
+        }
+        for secret in [
+            "Use FAKE-TOKEN-0123456789abcdef here",
+            "api_key: abc123",
+            "password=hunter2",
+            "API-KEY=abc",
+            "Authorization: Bearer abc",
+        ] {
+            assert!(has_credential(secret), "{secret:?}");
+        }
+        let mut l = lesson();
+        for prose in [
+            "Follow the design system.",
+            "Keyboard shortcuts live in the registry.",
+            "Rust owns workspace authorization.",
+            "Keys live in the OS credential store",
+        ] {
+            l.text = prose.into();
+            assert_eq!(validate_lesson(&l), Ok(()), "{prose:?}");
+        }
+    }
+
+    #[test]
+    fn credentials_are_refused_but_proposals_may_carry_them() {
+        let mut l = lesson();
+        l.text = "Use FAKE-TOKEN-0123456789abcdef for the API.".into();
+        assert_eq!(validate_lesson(&l), Err(Credential));
+        assert_eq!(validate_lesson_shape(&l), Ok(()));
+        let mut l = lesson();
+        l.evidence = vec!["sk-live-0123456789abcdefABCD".into()];
+        assert_eq!(validate_lesson(&l), Err(Credential));
+        let mut brief = Brief::default();
+        brief
+            .sections
+            .insert(BriefSection::Purpose, "password=hunter2".into());
+        assert_eq!(validate_brief(&brief), Err(Credential));
+        assert_eq!(validate_brief_shape(&brief), Ok(()));
+    }
+
+    #[test]
+    fn evidence_is_bounded() {
+        let mut l = lesson();
+        l.evidence = vec!["seen in review".into(); 16];
+        assert_eq!(validate_lesson(&l), Ok(()));
+        l.evidence.push("one more".into());
+        assert_eq!(validate_lesson(&l), Err(TooMany));
+        l.evidence = vec!["a".repeat(1025)];
+        assert_eq!(validate_lesson(&l), Err(TooLarge));
+        l.evidence = vec!["line\nbreak".into()];
+        assert_eq!(validate_lesson(&l), Err(InvalidInput));
+        // Sixteen full entries of escaped characters pass the entry caps but not the record cap.
+        l.evidence = vec!["\"".repeat(1024); 16];
+        assert_eq!(validate_lesson(&l), Err(TooLarge));
     }
 
     #[test]

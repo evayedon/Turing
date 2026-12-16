@@ -6,14 +6,15 @@ use super::export;
 use super::identity::{self, ProjectIdentity, Resolution};
 use super::import;
 use super::model::{normalize_scope_path, validate_brief, Brief, BriefSection, Lesson};
-use super::store::{Actor, LogEntry, MemoryStore, Proposal, ProposedChange};
+use super::store::{guard, Actor, LogEntry, MemoryStore, Proposal, ProposedChange};
 use super::MemoryError;
 use crate::mcp::approval::NativeMcpApprover;
-use crate::windows::workbench;
+use crate::windows::{workbench, Resources};
 use crate::workspace::Registry;
 use cap_std::fs::Dir;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Manager, WebviewWindow};
 use uuid::Uuid;
@@ -105,6 +106,8 @@ struct OfferView {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MemoryView {
     status: &'static str,
+    /// The bound memory; versioned writes send it back so a rebind is a `Conflict`.
+    memory_id: Option<Uuid>,
     version: u64,
     brief: Brief,
     lessons: Vec<Lesson>,
@@ -124,6 +127,7 @@ impl MemoryView {
     fn empty(status: &'static str, offer: Option<OfferView>) -> Self {
         Self {
             status,
+            memory_id: None,
             version: 0,
             brief: Brief::default(),
             lessons: Vec::new(),
@@ -146,19 +150,71 @@ struct Workspace {
     /// The approved root handle: every workspace file is reached through it.
     dir: Dir,
     display: String,
+    /// Authorizes the same owner, workspace and directory (`key`) again, for writes after
+    /// a native dialog.
+    reauthorize: Reauthorize,
 }
 
-fn authorize(registry: &Registry, label: &str, id: &str, local: &Path) -> Result<Workspace> {
+type Reauthorize = Box<dyn Fn(&str) -> Result<Dir>>;
+
+/// `fresh_dir` against the window's live registry.
+fn live(resources: Arc<Resources>, label: String, id: String) -> Reauthorize {
+    Box::new(move |key| {
+        let registry = resources
+            .workspace
+            .registry()
+            .map_err(|_| MemoryError::WorkspaceDenied)?;
+        fresh_dir(&registry, &label, &id, key)
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExportPreview {
+    text: String,
+    memory_id: Uuid,
+    version: u64,
+}
+
+/// The root handle of `label`'s active workspace `id`, only while it is still the
+/// approved directory `key` names.
+fn fresh_dir(registry: &Registry, label: &str, id: &str, key: &str) -> Result<Dir> {
+    registry
+        .language_root(label, id)
+        .map_err(|_| MemoryError::WorkspaceDenied)?;
+    let (now, _) =
+        crate::drafts::approved(registry, label, id).map_err(|_| MemoryError::WorkspaceDenied)?;
+    if now != key {
+        return Err(MemoryError::WorkspaceDenied);
+    }
+    registry
+        .authorize(label, id)
+        .map_err(|_| MemoryError::WorkspaceDenied)?
+        .try_clone()
+        .map_err(|_| MemoryError::Io)
+}
+
+/// A Git project's identity; the name is the main checkout's, so worktrees share it.
+fn project_identity(root: &Path, folder: &str) -> Option<ProjectIdentity> {
+    crate::git::root_commit(root).map(|root_commit| ProjectIdentity {
+        root_commit,
+        name: crate::git::project_name(root).unwrap_or_else(|| folder.to_owned()),
+    })
+}
+
+fn authorize(
+    registry: &Registry,
+    label: &str,
+    id: &str,
+    local: &Path,
+    reauthorize: Reauthorize,
+) -> Result<Workspace> {
     let root = registry
         .language_root(label, id)
         .map_err(|_| MemoryError::WorkspaceDenied)?;
     let (key, _) =
         crate::drafts::approved(registry, label, id).map_err(|_| MemoryError::WorkspaceDenied)?;
-    let dir = registry
-        .authorize(label, id)
-        .map_err(|_| MemoryError::WorkspaceDenied)?
-        .try_clone()
-        .map_err(|_| MemoryError::Io)?;
+    let dir = fresh_dir(registry, label, id, &key)?;
     let display = registry
         .workspace_display_path(label, id)
         .map_err(|_| MemoryError::WorkspaceDenied)?
@@ -166,10 +222,7 @@ fn authorize(registry: &Registry, label: &str, id: &str, local: &Path) -> Result
     let name = root
         .file_name()
         .map_or_else(|| "workspace".into(), |n| n.to_string_lossy().into_owned());
-    let identity = crate::git::root_commit(root).map(|root_commit| ProjectIdentity {
-        root_commit,
-        name: name.clone(),
-    });
+    let identity = project_identity(root, &name);
     Ok(Workspace {
         local: local.to_owned(),
         key,
@@ -177,6 +230,7 @@ fn authorize(registry: &Registry, label: &str, id: &str, local: &Path) -> Result
         identity,
         dir,
         display,
+        reauthorize,
     })
 }
 
@@ -186,9 +240,10 @@ impl Workspace {
     }
 
     fn view(&self) -> Result<MemoryView> {
-        if let Some((bound_folders, snap)) = identity::bound_snapshot(&self.local, &self.key)? {
+        if let Some((id, bound_folders, snap)) = identity::bound_snapshot(&self.local, &self.key)? {
             return Ok(MemoryView {
                 status: "bound",
+                memory_id: Some(id),
                 version: snap.version,
                 brief: snap.brief,
                 lessons: snap.lessons,
@@ -219,28 +274,35 @@ impl Workspace {
         }
     }
 
-    /// The bound memory; an unbound workspace gets a new one, a pending offer is
-    /// refused so the UI asks first.
-    fn store_for_write(&self) -> Result<MemoryStore> {
-        let id = match self.resolve()? {
-            Resolution::Bound(id) => id,
-            Resolution::Unbound => {
+    /// The memory `expected` names (`None` = the caller saw none), bound so every change
+    /// re-checks the binding under its own lock. An unbound workspace expecting none gets
+    /// a new memory; a pending offer is refused so the UI asks first.
+    fn store_for(&self, expected: Option<Uuid>) -> Result<MemoryStore> {
+        let id = match (expected, self.resolve()?) {
+            (_, Resolution::Offer { .. }) => return Err(MemoryError::NotBound),
+            (Some(want), Resolution::Bound(id)) if id == want => id,
+            (None, Resolution::Unbound) => {
                 identity::create(&self.local, &self.key, self.identity.clone(), None)?
             }
-            Resolution::Offer { .. } => return Err(MemoryError::NotBound),
+            _ => return Err(MemoryError::Conflict),
         };
-        MemoryStore::open(&self.local, id)
+        Ok(MemoryStore::open(&self.local, id)?.bound_to(&self.key))
     }
 
+    /// The bound memory; every change re-checks the binding under its own lock.
     fn bound_store(&self) -> Result<MemoryStore> {
         match self.resolve()? {
-            Resolution::Bound(id) => MemoryStore::open(&self.local, id),
+            Resolution::Bound(id) => Ok(MemoryStore::open(&self.local, id)?.bound_to(&self.key)),
             _ => Err(MemoryError::NotBound),
         }
     }
 
-    fn write(&self, change: impl FnOnce(&MemoryStore) -> Result<()>) -> Result<MemoryView> {
-        change(&self.store_for_write()?)?;
+    fn write(
+        &self,
+        expected: Option<Uuid>,
+        change: impl FnOnce(&MemoryStore) -> Result<()>,
+    ) -> Result<MemoryView> {
+        change(&self.store_for(expected)?)?;
         self.view()
     }
 
@@ -321,7 +383,12 @@ async fn command<T: Send + 'static>(
                 .workspace
                 .registry()
                 .map_err(|_| MemoryError::WorkspaceDenied)?;
-            authorize(&registry, window.label(), &workspace_id, &local)?
+            let fresh = live(
+                resources.clone(),
+                window.label().into(),
+                workspace_id.clone(),
+            );
+            authorize(&registry, window.label(), &workspace_id, &local, fresh)?
         };
         operation(
             &workspace,
@@ -352,10 +419,11 @@ pub(crate) async fn memory_evidence(
 pub(crate) async fn memory_learning(
     window: WebviewWindow,
     workspace_id: String,
+    expected_memory: Option<Uuid>,
     on: bool,
 ) -> Result<MemoryView> {
     command(window, workspace_id, move |ws, _| {
-        ws.write(|s| s.set_learning(on))
+        ws.write(expected_memory, |s| s.set_learning(on))
     })
     .await
 }
@@ -468,12 +536,15 @@ pub(crate) async fn memory_attach(
 pub(crate) async fn memory_brief_save(
     window: WebviewWindow,
     workspace_id: String,
+    expected_memory: Option<Uuid>,
     expected: u64,
     brief: Brief,
 ) -> Result<MemoryView> {
     command(window, workspace_id, move |ws, _| {
         validate_brief(&brief)?;
-        ws.write(|s| s.save_brief(expected, &brief, Actor::Developer).map(drop))
+        ws.write(expected_memory, |s| {
+            s.save_brief(expected, &brief, Actor::Developer).map(drop)
+        })
     })
     .await
 }
@@ -482,12 +553,15 @@ pub(crate) async fn memory_brief_save(
 pub(crate) async fn memory_lesson_save(
     window: WebviewWindow,
     workspace_id: String,
+    expected_memory: Option<Uuid>,
     expected: u64,
     lesson: Lesson,
 ) -> Result<MemoryView> {
     command(window, workspace_id, move |ws, _| {
         let lesson = normalized(lesson)?;
-        ws.write(|s| s.save_lesson(expected, &lesson, Actor::Developer).map(drop))
+        ws.write(expected_memory, |s| {
+            s.save_lesson(expected, &lesson, Actor::Developer).map(drop)
+        })
     })
     .await
 }
@@ -496,11 +570,14 @@ pub(crate) async fn memory_lesson_save(
 pub(crate) async fn memory_lesson_delete(
     window: WebviewWindow,
     workspace_id: String,
+    expected_memory: Option<Uuid>,
     expected: u64,
     id: Uuid,
 ) -> Result<MemoryView> {
     command(window, workspace_id, move |ws, _| {
-        ws.write(|s| s.delete_lesson(expected, id, Actor::Developer).map(drop))
+        ws.write(expected_memory, |s| {
+            s.delete_lesson(expected, id, Actor::Developer).map(drop)
+        })
     })
     .await
 }
@@ -509,13 +586,16 @@ pub(crate) async fn memory_lesson_delete(
 pub(crate) async fn memory_proposal_approve(
     window: WebviewWindow,
     workspace_id: String,
+    expected_memory: Option<Uuid>,
     expected: u64,
     id: Uuid,
     edited: Option<ProposedChange>,
 ) -> Result<MemoryView> {
     command(window, workspace_id, move |ws, _| {
         let edited = edited.map(normalized_change).transpose()?;
-        ws.write(|s| s.approve_proposal(expected, id, edited).map(drop))
+        ws.write(expected_memory, |s| {
+            s.approve_proposal(expected, id, edited).map(drop)
+        })
     })
     .await
 }
@@ -524,10 +604,11 @@ pub(crate) async fn memory_proposal_approve(
 pub(crate) async fn memory_proposal_dismiss(
     window: WebviewWindow,
     workspace_id: String,
+    expected_memory: Option<Uuid>,
     id: Uuid,
 ) -> Result<MemoryView> {
     command(window, workspace_id, move |ws, _| {
-        ws.write(|s| s.dismiss_proposal(id))
+        ws.write(expected_memory, |s| s.dismiss_proposal(id))
     })
     .await
 }
@@ -544,11 +625,12 @@ pub(crate) async fn memory_history(
 pub(crate) async fn memory_restore(
     window: WebviewWindow,
     workspace_id: String,
+    expected_memory: Option<Uuid>,
     expected: u64,
     to: u64,
 ) -> Result<MemoryView> {
     command(window, workspace_id, move |ws, _| {
-        ws.write(|s| s.restore(expected, to).map(drop))
+        ws.write(expected_memory, |s| s.restore(expected, to).map(drop))
     })
     .await
 }
@@ -557,6 +639,7 @@ pub(crate) async fn memory_restore(
 pub(crate) async fn memory_propose_conventions(
     window: WebviewWindow,
     workspace_id: String,
+    expected_memory: Option<Uuid>,
     text: String,
 ) -> Result<MemoryView> {
     command(window, workspace_id, move |ws, _| {
@@ -570,48 +653,37 @@ pub(crate) async fn memory_propose_conventions(
             flags: Vec::new(),
             created: now(),
         };
-        ws.write(|s| s.add_proposal(&proposal))
+        ws.write(expected_memory, |s| s.add_proposal(&proposal))
     })
     .await
 }
 
 impl Workspace {
-    /// Adds proposals only, all or none: an import that would pass the cap adds nothing.
-    fn propose(&self, proposals: Vec<Proposal>) -> Result<MemoryView> {
-        if proposals.is_empty() {
-            return self.view();
+    /// Adds proposals only, all or none, to the memory `expected` names (`None` = the
+    /// caller saw none): if it was cleared or rebound meanwhile nothing is written or
+    /// created. An import that would pass the cap adds nothing.
+    fn propose(&self, expected: Option<Uuid>, proposals: Vec<Proposal>) -> Result<MemoryView> {
+        if !proposals.is_empty() {
+            self.store_for(expected)?.add_proposals(&proposals)?;
         }
-        let store = self.store_for_write()?;
-        store.add_proposals(&proposals)?;
         self.view()
     }
 
-    /// Adds proposals only to the memory that was bound (or absent) when the work
-    /// began; if it was cleared or bound meanwhile nothing is written or created.
-    fn propose_from(&self, was: Option<Uuid>, proposals: Vec<Proposal>) -> Result<MemoryView> {
-        let id = match (was, self.resolve()?) {
-            (Some(was), Resolution::Bound(now)) if was == now => now,
-            (None, Resolution::Unbound) if !proposals.is_empty() => {
-                identity::create(&self.local, &self.key, self.identity.clone(), None)?
-            }
-            (None, Resolution::Unbound) => return self.view(),
-            _ => return Err(MemoryError::Conflict),
-        };
-        MemoryStore::open(&self.local, id)?.add_proposals(&proposals)?;
-        self.view()
-    }
-
-    fn import_file(&self, file: &str) -> Result<MemoryView> {
+    fn import_file(&self, expected: Option<Uuid>, file: &str) -> Result<MemoryView> {
         if !import::listing(&self.dir).iter().any(|(c, _)| c == file) {
             return Err(MemoryError::NotFound);
         }
         let (text, _) = crate::workspace::read_text(&self.dir, file, import::MAX_IMPORT_BYTES)
             .map_err(export::denied)?;
-        self.propose(import::parse(file, &text))
+        self.propose(expected, import::parse(file, &text))
     }
 
     /// The path is read once and dropped: only the base name is kept, for labels.
-    fn import_picked(&self, approver: &dyn MemoryApprover) -> Result<MemoryView> {
+    fn import_picked(
+        &self,
+        approver: &dyn MemoryApprover,
+        expected: Option<Uuid>,
+    ) -> Result<MemoryView> {
         let Some(path) = approver.pick_markdown() else {
             return self.view();
         };
@@ -626,27 +698,51 @@ impl Workspace {
             .filter(|c| !c.is_control())
             .take(100)
             .collect();
-        self.propose(import::parse(&name, &text))
+        self.propose(expected, import::parse(&name, &text))
     }
 
-    fn export_block(&self) -> Result<(u64, String)> {
-        let Some((_, snap)) = identity::bound_snapshot(&self.local, &self.key)? else {
+    fn export_preview(&self) -> Result<ExportPreview> {
+        let Some((memory_id, _, snap)) = identity::bound_snapshot(&self.local, &self.key)? else {
             return Err(MemoryError::NotBound);
         };
-        Ok((snap.version, export::block(&snap.brief, &snap.lessons)))
+        Ok(ExportPreview {
+            text: export::block(&snap.brief, &snap.lessons),
+            memory_id,
+            version: snap.version,
+        })
     }
 
-    fn export(&self, approver: &dyn MemoryApprover, expected: u64) -> Result<MemoryView> {
-        let (version, block) = self.export_block()?;
-        if version != expected {
+    /// Exports exactly the previewed memory and version. The dialog can outlast the
+    /// workspace, so the file is written only through a freshly authorized handle, with
+    /// the binding and version checked again under the memory lock held for the write.
+    fn export(
+        &self,
+        approver: &dyn MemoryApprover,
+        expected_memory: Uuid,
+        expected: u64,
+    ) -> Result<MemoryView> {
+        let preview = self.export_preview()?;
+        if (preview.memory_id, preview.version) != (expected_memory, expected) {
             return Err(MemoryError::Conflict);
         }
+        let (merged, version) = export::prepare(&self.dir, &preview.text)?;
         let target = format!(
             "{}/{}",
             self.display.trim_end_matches(['/', '\\']),
             export::TARGET
         );
-        export::write(&self.dir, &block, || approver.export(&target, true))?;
+        if !approver.export(&target, true) {
+            return Err(MemoryError::ApprovalDeclined);
+        }
+        let dir = (self.reauthorize)(&self.key)?;
+        {
+            let _guard = guard(&self.local)?;
+            match identity::bound_snapshot_locked(&self.local, &self.key)? {
+                Some((id, _, snap)) if (id, snap.version) == (expected_memory, expected) => {}
+                _ => return Err(MemoryError::Conflict),
+            }
+            export::commit(&dir, &merged, version.as_deref())?;
+        }
         self.view()
     }
 }
@@ -666,18 +762,23 @@ pub(crate) async fn memory_import_scan(
 pub(crate) async fn memory_import(
     window: WebviewWindow,
     workspace_id: String,
+    expected_memory: Option<Uuid>,
     file: String,
 ) -> Result<MemoryView> {
-    command(window, workspace_id, move |ws, _| ws.import_file(&file)).await
+    command(window, workspace_id, move |ws, _| {
+        ws.import_file(expected_memory, &file)
+    })
+    .await
 }
 
 #[tauri::command]
 pub(crate) async fn memory_import_pick(
     window: WebviewWindow,
     workspace_id: String,
+    expected_memory: Option<Uuid>,
 ) -> Result<MemoryView> {
-    command(window, workspace_id, |ws, approver| {
-        ws.import_picked(approver)
+    command(window, workspace_id, move |ws, approver| {
+        ws.import_picked(approver, expected_memory)
     })
     .await
 }
@@ -686,18 +787,19 @@ pub(crate) async fn memory_import_pick(
 pub(crate) async fn memory_export_preview(
     window: WebviewWindow,
     workspace_id: String,
-) -> Result<String> {
-    command(window, workspace_id, |ws, _| Ok(ws.export_block()?.1)).await
+) -> Result<ExportPreview> {
+    command(window, workspace_id, |ws, _| ws.export_preview()).await
 }
 
 #[tauri::command]
 pub(crate) async fn memory_export(
     window: WebviewWindow,
     workspace_id: String,
+    expected_memory: Uuid,
     expected: u64,
 ) -> Result<MemoryView> {
     command(window, workspace_id, move |ws, approver| {
-        ws.export(approver, expected)
+        ws.export(approver, expected_memory, expected)
     })
     .await
 }
@@ -743,7 +845,8 @@ pub(crate) async fn memory_draft_brief(
                 .workspace
                 .registry()
                 .map_err(|_| MemoryError::WorkspaceDenied)?;
-            let ws = authorize(&registry, window.label(), &id, &local)?;
+            let fresh = live(resources.clone(), window.label().into(), id.clone());
+            let ws = authorize(&registry, window.label(), &id, &local, fresh)?;
             // Ask before reading anything out: a pending offer must be answered first.
             let captured = match ws.resolve()? {
                 Resolution::Offer { .. } => return Err(MemoryError::NotBound),
@@ -809,7 +912,7 @@ pub(crate) async fn memory_draft_brief(
     )
     .await?;
     command(window, workspace_id, move |ws, _| {
-        ws.propose_from(captured, draft::parse(&model, &reply, now())?)
+        ws.propose(captured, draft::parse(&model, &reply, now())?)
     })
     .await
 }
@@ -845,6 +948,8 @@ mod tests {
         answer: bool,
         asked: Cell<usize>,
         picked: Option<PathBuf>,
+        /// Runs while the export dialog is open.
+        during_export: Option<Box<dyn Fn()>>,
     }
 
     impl Approver {
@@ -853,6 +958,7 @@ mod tests {
                 answer,
                 asked: Cell::new(0),
                 picked: None,
+                during_export: None,
             }
         }
     }
@@ -868,6 +974,9 @@ mod tests {
         }
         fn export(&self, _: &str, _: bool) -> bool {
             self.asked.set(self.asked.get() + 1);
+            if let Some(hook) = &self.during_export {
+                hook();
+            }
             self.answer
         }
         fn pick_markdown(&self) -> Option<PathBuf> {
@@ -886,7 +995,19 @@ mod tests {
             }),
             dir: Dir::open_ambient_dir(local, cap_std::ambient_authority()).unwrap(),
             display: local.display().to_string(),
+            reauthorize: ambient(local),
         }
+    }
+
+    fn ambient(path: &Path) -> Reauthorize {
+        let path = path.to_owned();
+        Box::new(move |_| {
+            Dir::open_ambient_dir(&path, cap_std::ambient_authority()).map_err(|_| MemoryError::Io)
+        })
+    }
+
+    fn memory_id(ws: &Workspace) -> Option<Uuid> {
+        ws.view().unwrap().memory_id
     }
 
     fn lesson(text: &str, path: &str) -> Lesson {
@@ -909,8 +1030,9 @@ mod tests {
     }
 
     fn save(ws: &Workspace, l: &Lesson) -> Result<MemoryView> {
-        let version = ws.view()?.version;
-        ws.write(|s| {
+        let view = ws.view()?;
+        let version = view.version;
+        ws.write(view.memory_id, |s| {
             s.save_lesson(version, &normalized(l.clone())?, Actor::Developer)
                 .map(drop)
         })
@@ -949,6 +1071,7 @@ mod tests {
             created: 3,
         });
         view.history_from = Some(0);
+        view.memory_id = Some(Uuid::from_u128(9));
         assert_eq!(
             serde_json::to_value(&view).unwrap(),
             *crate::contract_fixtures::at("/memory/view")
@@ -979,10 +1102,11 @@ mod tests {
             .unwrap()
             .id;
         let registry = service.registry().unwrap();
-        assert!(authorize(&registry, "main", &id, local.path()).is_ok());
+        let denied = || -> Reauthorize { Box::new(|_| Err(MemoryError::WorkspaceDenied)) };
+        assert!(authorize(&registry, "main", &id, local.path(), denied()).is_ok());
         for (label, id) in [("main", "nope"), ("other", id.as_str())] {
             assert!(matches!(
-                authorize(&registry, label, id, local.path()),
+                authorize(&registry, label, id, local.path(), denied()),
                 Err(MemoryError::WorkspaceDenied)
             ));
         }
@@ -995,6 +1119,7 @@ mod tests {
         Workspace {
             dir: Dir::open_ambient_dir(files, cap_std::ambient_authority()).unwrap(),
             display: files.display().to_string(),
+            reauthorize: ambient(files),
             ..folder(local, "A", "turing")
         }
     }
@@ -1009,18 +1134,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(import::candidates(&ws.dir), ["CLAUDE.md"]);
-        let view = ws.import_file("CLAUDE.md").unwrap();
+        let view = ws.import_file(memory_id(&ws), "CLAUDE.md").unwrap();
         assert_eq!(view.proposals.len(), 2);
         assert!(view.lessons.is_empty() && view.brief.sections.is_empty());
         assert_eq!(view.proposals[0].origin, "Import: CLAUDE.md");
         // Only listed files can be imported.
         std::fs::write(files.path().join("notes.md"), "- x\n").unwrap();
         assert!(matches!(
-            ws.import_file("notes.md"),
+            ws.import_file(memory_id(&ws), "notes.md"),
             Err(MemoryError::NotFound)
         ));
         assert!(matches!(
-            ws.import_file("../x.md"),
+            ws.import_file(memory_id(&ws), "../x.md"),
             Err(MemoryError::NotFound)
         ));
     }
@@ -1040,7 +1165,7 @@ mod tests {
             draft::messages(&sources),
         ))
         .unwrap();
-        let outcome = draft::parse("tiny", &reply, 1).and_then(|p| ws.propose(p));
+        let outcome = draft::parse("tiny", &reply, 1).and_then(|p| ws.propose(None, p));
         (outcome, server.join().unwrap())
     }
 
@@ -1102,7 +1227,7 @@ mod tests {
         ws.clear(&Approver::new(true)).unwrap();
         let proposals = draft::parse("m", "{\"purpose\":\"p\"}", 1).unwrap();
         assert!(matches!(
-            ws.propose_from(was, proposals.clone()),
+            ws.propose(was, proposals.clone()),
             Err(MemoryError::Conflict)
         ));
         assert_eq!(ws.view().unwrap().status, "none");
@@ -1110,10 +1235,10 @@ mod tests {
         let other = folder(dir.path(), "B", "elsewhere");
         save(&other, &lesson("x", "src")).unwrap();
         assert!(matches!(
-            other.propose_from(None, proposals.clone()),
+            other.propose(None, proposals.clone()),
             Err(MemoryError::Conflict)
         ));
-        assert_eq!(ws.propose_from(None, proposals).unwrap().proposals.len(), 1);
+        assert_eq!(ws.propose(None, proposals).unwrap().proposals.len(), 1);
     }
 
     #[test]
@@ -1122,7 +1247,7 @@ mod tests {
         let ws = with_files(local.path(), files.path());
         std::fs::write(files.path().join("AGENTS.md"), vec![b'x'; 257 * 1024]).unwrap();
         assert!(matches!(
-            ws.import_file("AGENTS.md"),
+            ws.import_file(memory_id(&ws), "AGENTS.md"),
             Err(MemoryError::TooLarge)
         ));
     }
@@ -1134,7 +1259,7 @@ mod tests {
         let rules: String = (0..201).map(|i| format!("- Rule {i}\n")).collect();
         std::fs::write(files.path().join("AGENTS.md"), format!("# Tips\n{rules}")).unwrap();
         assert!(matches!(
-            ws.import_file("AGENTS.md"),
+            ws.import_file(memory_id(&ws), "AGENTS.md"),
             Err(MemoryError::TooMany)
         ));
         assert!(ws.view().unwrap().proposals.is_empty());
@@ -1149,20 +1274,26 @@ mod tests {
         let mut approver = Approver::new(true);
         approver.picked = Some(big);
         assert!(matches!(
-            ws.import_picked(&approver),
+            ws.import_picked(&approver, memory_id(&ws)),
             Err(MemoryError::TooLarge)
         ));
         let small = files.path().join("rules.md");
         std::fs::write(&small, "# Tips\n- Use pnpm\n").unwrap();
         approver.picked = Some(small.clone());
-        let view = ws.import_picked(&approver).unwrap();
+        let view = ws.import_picked(&approver, memory_id(&ws)).unwrap();
         assert_eq!(view.proposals[0].origin, "Import: rules.md");
         assert!(!serde_json::to_string(&view)
             .unwrap()
             .contains(&small.display().to_string()));
         // Cancelling the picker changes nothing.
         approver.picked = None;
-        assert_eq!(ws.import_picked(&approver).unwrap().proposals.len(), 1);
+        assert_eq!(
+            ws.import_picked(&approver, memory_id(&ws))
+                .unwrap()
+                .proposals
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -1170,22 +1301,294 @@ mod tests {
         let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let ws = with_files(local.path(), files.path());
         save(&ws, &lesson("Use pnpm", "src")).unwrap();
-        let version = ws.view().unwrap().version;
+        let preview = ws.export_preview().unwrap();
+        let (id, version) = (preview.memory_id, preview.version);
+        assert_eq!(ws.view().unwrap().memory_id, Some(id));
         let no = Approver::new(false);
         assert!(matches!(
-            ws.export(&no, version + 1),
+            ws.export(&no, id, version + 1),
             Err(MemoryError::Conflict)
         ));
         assert_eq!(no.asked.get(), 0);
         assert!(matches!(
-            ws.export(&no, version),
+            ws.export(&no, id, version),
             Err(MemoryError::ApprovalDeclined)
         ));
         assert!(!files.path().join("AGENTS.md").exists());
-        ws.export(&Approver::new(true), version).unwrap();
+        ws.export(&Approver::new(true), id, version).unwrap();
         let written = std::fs::read_to_string(files.path().join("AGENTS.md")).unwrap();
         assert!(written.contains("- Use pnpm (paths: src)"));
-        assert_eq!(ws.export_block().unwrap().1 + "\n", written);
+        assert_eq!(ws.export_preview().unwrap().text + "\n", written);
+    }
+
+    #[test]
+    fn export_after_a_rebind_at_the_same_version_is_a_conflict() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ws = Workspace {
+            identity: None,
+            ..with_files(local.path(), files.path())
+        };
+        save(&ws, &lesson("Use pnpm", "src")).unwrap();
+        let preview = ws.export_preview().unwrap();
+        identity::unbind(&ws.local, &ws.key).unwrap();
+        save(&ws, &lesson("Other memory", "src")).unwrap();
+        let now = ws.view().unwrap();
+        assert_eq!(now.version, preview.version);
+        assert_ne!(now.memory_id, Some(preview.memory_id));
+        let yes = Approver::new(true);
+        assert!(matches!(
+            ws.export(&yes, preview.memory_id, preview.version),
+            Err(MemoryError::Conflict)
+        ));
+        assert_eq!(yes.asked.get(), 0);
+        assert!(!files.path().join("AGENTS.md").exists());
+    }
+
+    #[test]
+    fn a_rebind_while_the_export_dialog_is_open_is_a_conflict() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ws = Workspace {
+            identity: None,
+            ..with_files(local.path(), files.path())
+        };
+        save(&ws, &lesson("Use pnpm", "src")).unwrap();
+        let preview = ws.export_preview().unwrap();
+        let (app, key) = (ws.local.clone(), ws.key.clone());
+        let mut yes = Approver::new(true);
+        yes.during_export = Some(Box::new(move || identity::unbind(&app, &key).unwrap()));
+        assert!(matches!(
+            ws.export(&yes, preview.memory_id, preview.version),
+            Err(MemoryError::Conflict)
+        ));
+        assert!(!files.path().join("AGENTS.md").exists());
+    }
+
+    #[test]
+    fn export_authorizes_again_after_the_dialog() {
+        let service = std::sync::Arc::new(WorkspaceService::for_window("main"));
+        let (folder_dir, other_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let local = tempfile::tempdir().unwrap();
+        let id = service
+            .registry()
+            .unwrap()
+            .register("main", folder_dir.path())
+            .unwrap()
+            .id;
+        let fresh: Reauthorize = {
+            let (service, id) = (service.clone(), id.clone());
+            Box::new(move |key| fresh_dir(&service.registry().unwrap(), "main", &id, key))
+        };
+        let ws = authorize(
+            &service.registry().unwrap(),
+            "main",
+            &id,
+            local.path(),
+            fresh,
+        )
+        .unwrap();
+        save(&ws, &lesson("Use pnpm", "src")).unwrap();
+        let preview = ws.export_preview().unwrap();
+        let mut yes = Approver::new(true);
+        let (service2, other) = (service.clone(), other_dir.path().to_owned());
+        // Another folder becomes the active workspace while the dialog is open.
+        yes.during_export = Some(Box::new(move || {
+            service2
+                .registry()
+                .unwrap()
+                .register("main", &other)
+                .unwrap();
+        }));
+        assert!(matches!(
+            ws.export(&yes, preview.memory_id, preview.version),
+            Err(MemoryError::WorkspaceDenied)
+        ));
+        assert!(!folder_dir.path().join("AGENTS.md").exists());
+        assert!(!other_dir.path().join("AGENTS.md").exists());
+    }
+
+    #[test]
+    fn a_save_against_another_memory_is_a_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = folder(dir.path(), "A", "turing");
+        save(&ws, &lesson("Use pnpm", "src")).unwrap();
+        let view = ws.view().unwrap();
+        let brief = Brief::default();
+        let save_brief = |memory| {
+            ws.write(memory, |s| {
+                s.save_brief(view.version, &brief, Actor::Developer)
+                    .map(drop)
+            })
+        };
+        assert!(matches!(
+            save_brief(Some(Uuid::new_v4())),
+            Err(MemoryError::Conflict)
+        ));
+        assert!(matches!(save_brief(None), Err(MemoryError::Conflict)));
+        assert_eq!(ws.view().unwrap().version, view.version);
+        assert!(save_brief(view.memory_id).is_ok());
+    }
+
+    #[test]
+    fn an_unbind_between_resolve_and_commit_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = folder(dir.path(), "A", "turing");
+        save(&ws, &lesson("Use pnpm", "src")).unwrap();
+        let view = ws.view().unwrap();
+        let store = ws.store_for(view.memory_id).unwrap();
+        identity::unbind(&ws.local, &ws.key).unwrap();
+        assert_eq!(
+            store.save_lesson(view.version, &lesson("Late", "src"), Actor::Developer),
+            Err(MemoryError::Conflict)
+        );
+        let snapshot = MemoryStore::open(&ws.local, view.memory_id.unwrap())
+            .unwrap()
+            .lessons()
+            .unwrap();
+        assert_eq!(snapshot, view.lessons);
+        assert_eq!(
+            store.dismiss_proposal(Uuid::new_v4()),
+            Err(MemoryError::Conflict)
+        );
+    }
+
+    #[test]
+    fn learning_writes_recheck_the_binding_under_the_lock() {
+        use super::super::store::learning::Evidence;
+        let dir = tempfile::tempdir().unwrap();
+        let ws = folder(dir.path(), "A", "turing");
+        save(&ws, &lesson("Use pnpm", "src")).unwrap();
+        let view = ws.view().unwrap();
+        let e = Evidence {
+            id: Uuid::new_v4(),
+            at: 1,
+            cloud: false,
+            model: String::new(),
+            outcome: "kept".into(),
+            request: "Fix tests".into(),
+            plan: String::new(),
+            verification: serde_json::Value::Null,
+            files: vec![],
+            lesson_ids: vec![view.lessons[0].id],
+            brief_version: 1,
+            correction: None,
+            vote: None,
+            drafted: false,
+        };
+        // The panel's store, and the one the Agent and Ask get from `for_workspace`.
+        let panel = ws.bound_store().unwrap();
+        let host = super::super::for_workspace(&ws.local, &ws.key).unwrap();
+        identity::unbind(&ws.local, &ws.key).unwrap();
+        for store in [&panel, &host] {
+            assert_eq!(store.set_learning(false), Err(MemoryError::Conflict));
+            assert_eq!(store.record_task(&e), Err(MemoryError::Conflict));
+            assert_eq!(
+                super::super::turns::record_turn(store, &e),
+                Err(MemoryError::Conflict)
+            );
+            assert_eq!(
+                store.feedback(e.id, Some(true), "").map(drop),
+                Err(MemoryError::Conflict)
+            );
+            assert_eq!(store.finish_draft(&e, &[]), Err(MemoryError::Conflict));
+        }
+        let root = dir
+            .path()
+            .join("memory")
+            .join(view.memory_id.unwrap().to_string());
+        assert!(!root.join("learning.json").exists());
+        assert!(!root.join("tasks").exists());
+        assert_eq!(std::fs::read_dir(root.join("turns")).unwrap().count(), 0);
+        let after = MemoryStore::open(&ws.local, view.memory_id.unwrap()).unwrap();
+        assert_eq!(after.lessons().unwrap(), view.lessons);
+        assert_eq!(after.version().unwrap(), view.version);
+    }
+
+    #[test]
+    fn a_credential_is_never_saved_or_approved_unedited() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ws = with_files(local.path(), files.path());
+        assert!(matches!(
+            save(
+                &ws,
+                &lesson("Use FAKE-TOKEN-0123456789abcdef in tests", "src")
+            ),
+            Err(MemoryError::Credential)
+        ));
+        std::fs::write(
+            files.path().join("AGENTS.md"),
+            "# Tips\n- Call with FAKE-TOKEN-0123456789abcdef\n",
+        )
+        .unwrap();
+        let view = ws.import_file(memory_id(&ws), "AGENTS.md").unwrap();
+        let proposal = &view.proposals[0];
+        assert_eq!(proposal.flags, [import::CREDENTIAL]);
+        let approve = |edited| {
+            ws.write(view.memory_id, |s| {
+                s.approve_proposal(view.version, proposal.id, edited)
+                    .map(drop)
+            })
+        };
+        assert!(matches!(approve(None), Err(MemoryError::Credential)));
+        let ProposedChange::Lesson(mut fixed) = proposal.change.clone() else {
+            panic!("expected a lesson");
+        };
+        fixed.text = "Call with the test value from the vault".into();
+        let approved = approve(Some(ProposedChange::Lesson(fixed))).unwrap();
+        assert_eq!(approved.lessons.len(), 1);
+        assert!(approved.proposals.is_empty());
+    }
+
+    #[test]
+    fn a_linked_worktree_is_offered_the_main_checkouts_memory() {
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let parent = tempfile::tempdir().unwrap();
+        let main = parent.path().join("turing");
+        std::fs::create_dir(&main).unwrap();
+        git(&main, &["init", "--quiet", "--initial-branch=main"]);
+        git(&main, &["config", "user.name", "Turing Test"]);
+        git(&main, &["config", "user.email", "test@turing.invalid"]);
+        git(&main, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(main.join("a"), "1").unwrap();
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "--quiet", "-m", "first"]);
+        let tree = parent.path().join("feature-x");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "x",
+                tree.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(crate::git::project_name(&tree).as_deref(), Some("turing"));
+        let local = tempfile::tempdir().unwrap();
+        let at = |root: &Path, key: &str| Workspace {
+            identity: project_identity(root, &root.file_name().unwrap().to_string_lossy()),
+            ..folder(local.path(), key, "unused")
+        };
+        let (a, b) = (at(&main, "main"), at(&tree, "tree"));
+        assert_eq!(b.identity.as_ref().unwrap().name, "turing");
+        save(&a, &lesson("Use pnpm", "src")).unwrap();
+        let view = b.view().unwrap();
+        assert_eq!(view.status, "offer");
+        assert_eq!(view.offer.unwrap().lessons, 1);
+        let plain = tempfile::tempdir().unwrap();
+        assert!(project_identity(plain.path(), "x").is_none());
     }
 
     #[test]

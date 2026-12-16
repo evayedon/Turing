@@ -242,13 +242,17 @@ fn url_may_hold_credential(url: &reqwest::Url) -> bool {
 
 pub(crate) fn looks_like_credential(segment: &str) -> bool {
     let lower = segment.to_ascii_lowercase();
-    QUERY_WORDS.iter().any(|word| lower.contains(word))
-        || (segment.len() >= 20
-            && segment
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            && segment.chars().any(|c| c.is_ascii_digit())
-            && segment.chars().any(|c| c.is_ascii_alphabetic()))
+    QUERY_WORDS.iter().any(|word| lower.contains(word)) || looks_like_secret_value(segment)
+}
+
+/// A long token-like value: 20 or more of `[A-Za-z0-9._-]` with a digit and a letter.
+pub(crate) fn looks_like_secret_value(segment: &str) -> bool {
+    segment.len() >= 20
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && segment.chars().any(|c| c.is_ascii_digit())
+        && segment.chars().any(|c| c.is_ascii_alphabetic())
 }
 
 /// A token passed as a flag (`--token`, `--api-key=…`), as a bare value, or inside a URL

@@ -25,6 +25,7 @@ const ipc = vi.mocked(memory);
 
 const view: MemoryView = {
   status: "bound",
+  memoryId: "m1",
   version: 7,
   brief: { sections: { purpose: "Old purpose" } },
   lessons: [],
@@ -87,9 +88,22 @@ it("saves a brief section with the current version", async () => {
   await userEvent.clear(field);
   await userEvent.type(field, "New");
   await userEvent.click(screen.getByRole("button", { name: "Save Purpose" }));
-  expect(ipc.saveBrief).toHaveBeenCalledWith("w", 7, {
-    sections: { purpose: "New" },
-  });
+  expect(ipc.saveBrief).toHaveBeenCalledWith(
+    "w",
+    { memoryId: "m1", version: 7 },
+    { sections: { purpose: "New" } },
+  );
+});
+
+it("explains a refused credential", async () => {
+  ipc.saveBrief.mockRejectedValue("CREDENTIAL");
+  panel();
+  const field = await screen.findByLabelText("Purpose");
+  await userEvent.type(field, "x");
+  await userEvent.click(screen.getByRole("button", { name: "Save Purpose" }));
+  expect((await screen.findByRole("status")).textContent).toBe(
+    "This text may contain a credential. Remove it before saving.",
+  );
 });
 
 it("reports a conflict and reloads", async () => {
@@ -151,7 +165,11 @@ it("restores a history entry by its version", async () => {
   await userEvent.click(
     await screen.findByRole("button", { name: "Restore version 3" }),
   );
-  expect(ipc.restore).toHaveBeenCalledWith("w", 7, 3);
+  expect(ipc.restore).toHaveBeenCalledWith(
+    "w",
+    { memoryId: "m1", version: 7 },
+    3,
+  );
 });
 
 it("moves between tabs with arrow keys", async () => {
@@ -188,7 +206,10 @@ it("stays quiet when a native dialog is declined", async () => {
 });
 
 it("closes a stale export preview on conflict and needs a fresh one", async () => {
-  ipc.exportPreview.mockResolvedValue("# Memory");
+  const preview = { text: "# Memory", memoryId: "m1", version: 7 };
+  ipc.exportPreview
+    .mockResolvedValueOnce(preview)
+    .mockResolvedValue({ ...preview, version: 8 });
   ipc.exportToAgents.mockRejectedValueOnce("CONFLICT");
   ipc.state
     .mockResolvedValueOnce(view)
@@ -198,7 +219,7 @@ it("closes a stale export preview on conflict and needs a fresh one", async () =
     await screen.findByRole("button", { name: "Export to AGENTS.md…" }),
   );
   await userEvent.click(await screen.findByRole("button", { name: "Export" }));
-  expect(ipc.exportToAgents).toHaveBeenCalledWith("w", 7);
+  expect(ipc.exportToAgents).toHaveBeenCalledWith("w", preview);
   await waitFor(() => expect(screen.queryByText("# Memory")).toBeNull());
   expect(screen.queryByRole("button", { name: "Export" })).toBeNull();
   await userEvent.click(
@@ -206,7 +227,10 @@ it("closes a stale export preview on conflict and needs a fresh one", async () =
   );
   ipc.exportToAgents.mockResolvedValue(view);
   await userEvent.click(await screen.findByRole("button", { name: "Export" }));
-  expect(ipc.exportToAgents).toHaveBeenLastCalledWith("w", 8);
+  expect(ipc.exportToAgents).toHaveBeenLastCalledWith("w", {
+    ...preview,
+    version: 8,
+  });
 });
 
 it("shows the history cutoff and restores to it", async () => {
@@ -231,11 +255,19 @@ it("shows the history cutoff and restores to it", async () => {
   await userEvent.click(
     screen.getByRole("button", { name: "Restore version 4" }),
   );
-  expect(ipc.restore).toHaveBeenCalledWith("w", 7, 4);
+  expect(ipc.restore).toHaveBeenCalledWith(
+    "w",
+    { memoryId: "m1", version: 7 },
+    4,
+  );
 });
 
 it("closes the export preview on conflict even if the reload fails", async () => {
-  ipc.exportPreview.mockResolvedValue("# Memory");
+  ipc.exportPreview.mockResolvedValue({
+    text: "# Memory",
+    memoryId: "m1",
+    version: 7,
+  });
   ipc.exportToAgents.mockRejectedValue("CONFLICT");
   panel();
   await userEvent.click(
@@ -297,14 +329,22 @@ it("pauses learning and restores demoted lessons at neutral weight", async () =>
   await user.click(
     await screen.findByRole("checkbox", { name: /Learn from outcomes/ }),
   );
-  expect(ipc.learning).toHaveBeenCalledWith("w", false);
+  expect(ipc.learning).toHaveBeenCalledWith(
+    "w",
+    { memoryId: "m1", version: 7 },
+    false,
+  );
   await user.click(screen.getByRole("tab", { name: "Lessons" }));
   await user.click(screen.getByRole("button", { name: "Restore lesson" }));
-  expect(ipc.saveLesson).toHaveBeenCalledWith("w", 7, {
-    ...lesson,
-    status: "active",
-    weight: 0,
-  });
+  expect(ipc.saveLesson).toHaveBeenCalledWith(
+    "w",
+    { memoryId: "m1", version: 7 },
+    {
+      ...lesson,
+      status: "active",
+      weight: 0,
+    },
+  );
 });
 
 it("warns only when the task history is full", async () => {
@@ -357,7 +397,12 @@ it("previews and edits the exact check arguments before saving a lesson", async 
   await user.clear(command);
   await user.type(command, "cargo{Enter}test{Enter}parser");
   await user.click(screen.getByRole("button", { name: "Approve edited" }));
-  expect(ipc.approveProposal).toHaveBeenCalledWith("w", 7, "p", {
-    lesson: { ...lesson, command: ["cargo", "test", "parser"] },
-  });
+  expect(ipc.approveProposal).toHaveBeenCalledWith(
+    "w",
+    { memoryId: "m1", version: 7 },
+    "p",
+    {
+      lesson: { ...lesson, command: ["cargo", "test", "parser"] },
+    },
+  );
 });

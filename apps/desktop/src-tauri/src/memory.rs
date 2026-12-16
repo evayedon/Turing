@@ -32,6 +32,8 @@ pub enum MemoryError {
     ApprovalDeclined,
     NotBound,
     Io,
+    /// The text may hold a key, token or password; it is never saved as memory.
+    Credential,
 }
 
 /// What a turn or task used, as reported to the developer.
@@ -55,7 +57,10 @@ impl MemorySection {
 /// any error is swallowed: a broken memory must never block Agent or Ask.
 pub(crate) fn for_workspace(app_local_data: &Path, key: &str) -> Option<MemoryStore> {
     match identity::resolve(app_local_data, key, None) {
-        Ok(Resolution::Bound(id)) => MemoryStore::open(app_local_data, id).ok(),
+        // Bound: a write through this store re-checks the binding under its lock.
+        Ok(Resolution::Bound(id)) => MemoryStore::open(app_local_data, id)
+            .ok()
+            .map(|s| s.bound_to(key)),
         _ => None,
     }
 }
@@ -188,6 +193,7 @@ mod tests {
                 ApprovalDeclined,
                 NotBound,
                 Io,
+                Credential,
             ],
         );
     }
