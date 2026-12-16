@@ -83,8 +83,9 @@ export const memory = {
       expectedMemory: expected.memoryId,
       id,
     }),
-  history: (workspaceId: string) =>
-    invoke<MemoryLogEntry[]>("memory_history", { workspaceId }),
+  /** The log of `expectedMemory` only; a rebind is a conflict, never another log. */
+  history: (workspaceId: string, expectedMemory: string) =>
+    invoke<MemoryLogEntry[]>("memory_history", { workspaceId, expectedMemory }),
   restore: (workspaceId: string, expected: MemoryExpected, to: number) =>
     invoke<MemoryView>("memory_restore", {
       workspaceId,

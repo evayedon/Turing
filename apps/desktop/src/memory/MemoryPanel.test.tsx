@@ -11,6 +11,7 @@ vi.mock("./memory-ipc", () => ({
     state: vi.fn(),
     learning: vi.fn(),
     saveLesson: vi.fn(),
+    deleteLesson: vi.fn(),
     approveProposal: vi.fn(),
     attach: vi.fn(),
     saveBrief: vi.fn(),
@@ -227,6 +228,62 @@ it("drops another memory's history and restores the one it loaded", async () => 
     "w",
     { memoryId: "m2", version: 7 },
     4,
+  );
+});
+
+it("loads history for the viewed memory and clears it on a conflict", async () => {
+  const entry = {
+    version: 3,
+    at: 0,
+    actor: "developer" as const,
+    target: "brief" as const,
+    before: null,
+    after: null,
+  };
+  ipc.history.mockResolvedValueOnce([entry]).mockRejectedValueOnce("CONFLICT");
+  ipc.state
+    .mockResolvedValueOnce(view)
+    .mockResolvedValueOnce({ ...view, version: 8 })
+    .mockResolvedValue({ ...view, version: 8, memoryId: "m2" });
+  panel();
+  await userEvent.click(await screen.findByRole("tab", { name: "History" }));
+  await screen.findByRole("button", { name: "Restore version 3" });
+  expect(ipc.history).toHaveBeenCalledWith("w", "m1");
+  // The binding moved after the view was read: the history read is a conflict.
+  window.dispatchEvent(new Event("turing:learned"));
+  await waitFor(() => expect(ipc.history).toHaveBeenCalledWith("w", "m2"));
+  expect(ipc.history).toHaveBeenCalledTimes(3);
+  expect(
+    screen.queryByRole("button", { name: "Restore version 3" }),
+  ).toBeNull();
+});
+
+it("sends nothing from an editor rendered for an older memory", async () => {
+  const lesson: Lesson = {
+    id: "l",
+    kind: "rule",
+    status: "active",
+    weight: 0,
+    created: 1,
+    updated: 1,
+    source: "hand",
+    evidence: [],
+    scope: { paths: [], symbols: [] },
+    text: "Use pnpm",
+  };
+  ipc.state.mockResolvedValue({ ...view, lessons: [lesson] });
+  panel();
+  await userEvent.click(await screen.findByRole("tab", { name: "Lessons" }));
+  const stale = await screen.findByRole("button", { name: "Delete" });
+  // The reload updates the latest view; the old row's handler fires before React
+  // re-renders it for the new memory.
+  const next = Promise.resolve({ ...view, memoryId: "m2", lessons: [lesson] });
+  ipc.state.mockReturnValue(next);
+  window.dispatchEvent(new Event("turing:learned"));
+  await next.then(() => stale.click());
+  expect(ipc.deleteLesson).not.toHaveBeenCalled();
+  expect((await screen.findByRole("status")).textContent).toBe(
+    "This folder now uses a different memory. Unsaved edits were discarded.",
   );
 });
 

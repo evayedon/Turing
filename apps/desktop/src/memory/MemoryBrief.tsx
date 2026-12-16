@@ -48,12 +48,12 @@ export function MemoryBrief({
                 aria-label={`Save ${label}`}
                 onClick={() =>
                   void act(
+                    view.memoryId,
                     (expected) =>
                       memory.saveBrief(workspaceId, expected, {
                         sections: { ...view.brief.sections, [section]: text },
                       }),
                     `${label} saved.`,
-                    view.memoryId,
                   ).then((ok) => {
                     if (ok)
                       setDrafts((current) => ({

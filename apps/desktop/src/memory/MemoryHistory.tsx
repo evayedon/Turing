@@ -24,9 +24,9 @@ export function MemoryHistory({
   );
   const restore = (version: number, from: string | null) =>
     void act(
+      from,
       (expected) => memory.restore(workspaceId, expected, version),
       `Restored version ${version}.`,
-      from,
     );
   return (
     <div className="memory-list">

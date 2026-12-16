@@ -24,13 +24,13 @@ type Tab = (typeof tabs)[number];
 
 /**
  * Runs a write against the viewed memory and version; reports whether it succeeded.
- * `from` is the memory an edit or a loaded list belongs to: if the folder now uses
- * another memory, nothing is sent.
+ * `from` is required: the memory the edit, list or button was rendered for. If the
+ * folder now uses another memory, nothing is sent.
  */
 export type Act = (
+  from: string | null,
   call: (expected: MemoryExpected) => Promise<MemoryView>,
   done?: string,
-  from?: string | null,
 ) => Promise<boolean>;
 
 const switched =
@@ -127,16 +127,24 @@ function BoundMemory({
 
   const memoryId = view?.memoryId ?? null;
   useEffect(() => {
-    if (active !== "History" || view?.status !== "bound") return;
+    if (active !== "History" || view?.status !== "bound" || !memoryId) return;
     let current = true;
-    void memory.history(workspaceId).then(
+    // Entries are tagged only with the memory the request named.
+    void memory.history(workspaceId, memoryId).then(
       (entries) => current && setHistory({ memoryId, entries }),
-      () => current && setStatus("Couldn't load history."),
+      (error: unknown) => {
+        if (!current) return;
+        if (error === "CONFLICT") {
+          setHistory({ memoryId: null, entries: [] });
+          void reload().catch(() => undefined);
+        }
+        setStatus(memoryErrorMessage(error) ?? "Couldn't load history.");
+      },
     );
     return () => {
       current = false;
     };
-  }, [active, workspaceId, view?.status, view?.version, memoryId]);
+  }, [active, workspaceId, view?.status, view?.version, memoryId, reload]);
 
   useEffect(() => {
     const refresh = () =>
@@ -144,8 +152,8 @@ function BoundMemory({
     window.addEventListener("turing:learned", refresh);
     return () => window.removeEventListener("turing:learned", refresh);
   }, [reload]);
-  const act: Act = async (call, done, from) => {
-    if (from !== undefined && from !== (latest.current?.memoryId ?? null)) {
+  const act: Act = async (from, call, done) => {
+    if (from !== (latest.current?.memoryId ?? null)) {
       setStatus(switched);
       return false;
     }
@@ -218,6 +226,7 @@ function BoundMemory({
               disabled={busy}
               onClick={() =>
                 void act(
+                  view.memoryId,
                   () => memory.attach(workspaceId, true),
                   "Memory in use.",
                 )
@@ -231,6 +240,7 @@ function BoundMemory({
               disabled={busy}
               onClick={() =>
                 void act(
+                  view.memoryId,
                   () => memory.attach(workspaceId, false),
                   "Started fresh.",
                 )
@@ -247,6 +257,7 @@ function BoundMemory({
   function draft() {
     const server = loadLocalServer();
     void act(
+      view?.memoryId ?? null,
       () =>
         memory.draftBrief(
           workspaceId,
@@ -269,6 +280,7 @@ function BoundMemory({
             onChange={(event) => {
               const on = event.currentTarget.checked;
               void act(
+                view.memoryId,
                 (expected) => memory.learning(workspaceId, expected, on),
                 on ? "Learning enabled." : "Learning paused.",
               );
@@ -372,6 +384,7 @@ function BoundMemory({
               disabled={busy}
               onClick={() =>
                 void act(
+                  preview.memoryId,
                   () =>
                     memory
                       .exportToAgents(workspaceId, preview)
@@ -411,6 +424,7 @@ function BoundMemory({
                   onClick={() => {
                     setImports(undefined);
                     void act(
+                      view.memoryId,
                       (expected) =>
                         memory.importFile(workspaceId, expected, file),
                       "Import proposals are ready to review.",
@@ -428,6 +442,7 @@ function BoundMemory({
                 onClick={() => {
                   setImports(undefined);
                   void act(
+                    view.memoryId,
                     (expected) => memory.importPick(workspaceId, expected),
                     "Import proposals are ready to review.",
                   );
@@ -471,7 +486,11 @@ function BoundMemory({
               type="button"
               disabled={busy}
               onClick={() =>
-                void act(() => memory.clear(workspaceId), "Memory cleared.")
+                void act(
+                  view.memoryId,
+                  () => memory.clear(workspaceId),
+                  "Memory cleared.",
+                )
               }
             >
               Clear all memory…

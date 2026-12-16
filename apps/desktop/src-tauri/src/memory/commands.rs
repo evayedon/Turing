@@ -290,6 +290,12 @@ impl Workspace {
     }
 
     /// The bound memory; every change re-checks the binding under its own lock.
+    /// The log of `expected`, read under the guard after re-checking the binding; a
+    /// rebind since the caller's view is a `Conflict`.
+    fn history(&self, expected: Uuid) -> Result<Vec<LogEntry>> {
+        self.store_for(Some(expected))?.logged_history()
+    }
+
     fn bound_store(&self) -> Result<MemoryStore> {
         match self.resolve()? {
             Resolution::Bound(id) => Ok(MemoryStore::open(&self.local, id)?.bound_to(&self.key)),
@@ -617,8 +623,12 @@ pub(crate) async fn memory_proposal_dismiss(
 pub(crate) async fn memory_history(
     window: WebviewWindow,
     workspace_id: String,
+    expected_memory: Uuid,
 ) -> Result<Vec<LogEntry>> {
-    command(window, workspace_id, |ws, _| ws.bound_store()?.history()).await
+    command(window, workspace_id, move |ws, _| {
+        ws.history(expected_memory)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1693,6 +1703,19 @@ mod tests {
             save(&ws, &lesson("Escape", "../etc")),
             Err(MemoryError::InvalidInput)
         ));
+    }
+
+    #[test]
+    fn history_names_the_memory_and_a_rebind_is_a_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = folder(dir.path(), "A", "turing");
+        save(&ws, &lesson("Use pnpm", "src")).unwrap();
+        let old = memory_id(&ws).unwrap();
+        assert_eq!(ws.history(old).unwrap().len(), 1);
+        identity::unbind(&ws.local, &ws.key).unwrap();
+        let new = identity::create(&ws.local, &ws.key, None, None).unwrap();
+        assert!(matches!(ws.history(old), Err(MemoryError::Conflict)));
+        assert!(ws.history(new).unwrap().is_empty());
     }
 
     #[test]

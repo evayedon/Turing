@@ -60,7 +60,8 @@ export function AskProjectPreferences({
           return;
         pending.current = undefined;
         setMoving(false);
-        const log = await memory.history(workspaceId);
+        if (!view.memoryId) return;
+        const log = await memory.history(workspaceId, view.memoryId);
         if (!current) return;
         if (!log.some((entry) => entry.proposal === move.id)) {
           setMoved("");

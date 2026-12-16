@@ -1617,7 +1617,9 @@ locked bindings change, that the folder is still bound to it, and otherwise
 returns a conflict and changes nothing. The Memory panel keeps edits and
 loaded history per memory ID: when a reload shows the folder now uses another
 memory, unsaved edits and the old history are discarded, and a write from them
-is never sent under the new ID.
+is never sent under the new ID. Every panel write names the memory its editor or
+button was rendered for, and history is read for a named memory ID, re-checked
+under the guard; a rebind is a conflict, which reloads and clears the history.
 
 The 21 `memory_*` commands (state, attach, brief save, lesson save and delete,
 proposal approve and dismiss, history, restore, propose conventions, import

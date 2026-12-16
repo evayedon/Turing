@@ -500,6 +500,13 @@ impl MemoryStore {
         }
     }
 
+    /// `history` under the lock, so a bound store re-checks its binding first.
+    pub(crate) fn logged_history(&self) -> Result<Vec<LogEntry>> {
+        let _guard = self.lock()?;
+        self.reconcile()?;
+        self.history()
+    }
+
     /// Newest first.
     pub(crate) fn history(&self) -> Result<Vec<LogEntry>> {
         let mut entries = self.read_log()?.0;

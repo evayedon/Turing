@@ -76,6 +76,7 @@ export function MemoryLessons({
           key={`${lesson.id}:${lesson.updated}`}
           lesson={lesson}
           workspaceId={workspaceId}
+          memoryId={view.memoryId}
           act={act}
           focusNonce={
             lesson.id === focusLesson?.id ? focusLesson.nonce : undefined
@@ -89,11 +90,14 @@ export function MemoryLessons({
 function LessonRow({
   lesson,
   workspaceId,
+  memoryId,
   act,
   focusNonce,
 }: {
   lesson: Lesson;
   workspaceId: string;
+  /** The memory this row was rendered for; every write names it. */
+  memoryId: string | null;
   act: Act;
   focusNonce?: number;
 }) {
@@ -109,6 +113,7 @@ function LessonRow({
   }, [focusNonce]);
   const save = (next: Lesson, done: string) =>
     void act(
+      memoryId,
       (expected) => memory.saveLesson(workspaceId, expected, next),
       done,
     );
@@ -213,6 +218,7 @@ function LessonRow({
           type="button"
           onClick={() =>
             void act(
+              memoryId,
               (expected) =>
                 memory.deleteLesson(workspaceId, expected, lesson.id),
               "Lesson deleted.",

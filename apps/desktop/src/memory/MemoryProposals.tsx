@@ -34,6 +34,7 @@ export function MemoryProposals({
           key={proposal.id}
           proposal={proposal}
           workspaceId={workspaceId}
+          memoryId={view.memoryId}
           act={act}
         />
       ))}
@@ -44,10 +45,13 @@ export function MemoryProposals({
 function Proposal({
   proposal,
   workspaceId,
+  memoryId,
   act,
 }: {
   proposal: MemoryProposal;
   workspaceId: string;
+  /** The memory this proposal was rendered for; every write names it. */
+  memoryId: string | null;
   act: Act;
 }) {
   const id = useId();
@@ -57,6 +61,7 @@ function Proposal({
   const [edit, setEdit] = useState<string>();
   const approve = (edited: string | undefined) =>
     void act(
+      memoryId,
       (expected) =>
         memory.approveProposal(
           workspaceId,
@@ -171,6 +176,7 @@ function Proposal({
           type="button"
           onClick={() =>
             void act(
+              memoryId,
               (expected) =>
                 memory.dismissProposal(workspaceId, expected, proposal.id),
               "Proposal dismissed.",
