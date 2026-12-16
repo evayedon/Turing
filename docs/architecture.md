@@ -1558,6 +1558,32 @@ preference to uncited ones. If all records are pinned, new evidence cannot be
 stored; the Memory panel then shows a "Task history is full" notice until a
 citing lesson or proposal goes. A Git commit and bounded excerpts cannot reproduce a dirty worktree.
 
+**Measurement baselines (v0.5 Part 4, first slice).** New Agent task records
+carry `verification.comparison`: the baseline a later replay compares its
+final diff with. A task kept with a complete request, at least one approved
+verification argv and a usable review gets `recorded` with a file count and a
+SHA-256 fingerprint of the full kept change, computed before any excerpting
+(`agent/task/measurement.rs`). The host sorts paths, frames each field by
+presence and byte length, and hashes the path and both full texts, so the
+result does not depend on file order or on the bounded hunks in the record,
+distinguishes an empty file from a missing one and keeps line endings. On Keep
+with memory on, the host re-reads the review after the decision, so edits the
+developer saved during review are in the baseline; a file deleted or recreated
+then is described as it is. Otherwise the status names why there is no
+baseline: `notKept` (rolled back, cancelled or failed), `noChanges`,
+`incompleteDiff` (an unreadable, non-UTF-8 or redacted file, a Git warning, a
+missing workspace scan, or a change outside the agent's files, including one
+saved during review), `incompleteRequest` or `incompleteCommand` (the saved
+request or an argv entry was shortened or redacted), and `noVerification`.
+Only the status, the digest and the count are stored, inside the existing
+record size bound; no file content is added. Records from before Part 4 have
+no `comparison` and display without a baseline claim. The workspace scan is
+bounded and compares size and modification time for files outside the
+checkpoint, so it cannot prove the rest of the workspace is unchanged. The
+baseline neither captures a starting tree nor shows that verification passed
+or that a replay succeeded. Replay itself, replayable start capture,
+held-out memory and the measurement report are not built yet.
+
 With Ask retention on, up to 1,000 local turn records link Ask request IDs
 to the question excerpt, model and lessons used. The host looks up ratings
 in the authorized memory and rejects unknown IDs. Repeating a vote has no

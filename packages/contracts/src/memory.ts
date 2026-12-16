@@ -92,6 +92,19 @@ export interface MemoryView {
   historyFrom: number | null;
 }
 
+/** A comparison target does not guarantee that the starting tree is available. */
+export type ComparisonTarget =
+  | { status: "recorded"; fileCount: number; diffSha256: string }
+  | {
+      status:
+        | "notKept"
+        | "noChanges"
+        | "incompleteDiff"
+        | "incompleteRequest"
+        | "noVerification"
+        | "incompleteCommand";
+    };
+
 /** Read-only excerpts from the caller's bound project. */
 export interface LearningEvidence {
   id: string;
@@ -120,6 +133,7 @@ export interface LearningEvidence {
     }[];
     result: { status: string } | null;
     startHead?: string | null;
+    comparison?: ComparisonTarget;
     rejected: string[];
   } | null;
 }

@@ -5,6 +5,7 @@ import type {
   AgentRecoveryReply,
   AgentRefusalCode,
   BranchInfo,
+  ComparisonTarget,
   RecoveryDraft,
   RecoveryError,
   RecoveryReply,
@@ -273,6 +274,15 @@ const enums = {
     "buildStderr",
     "stdout",
     "stderr",
+  ]),
+  ComparisonStatus: every<ComparisonTarget["status"]>()([
+    "notKept",
+    "noChanges",
+    "incompleteDiff",
+    "incompleteRequest",
+    "noVerification",
+    "incompleteCommand",
+    "recorded",
   ]),
 };
 
@@ -747,6 +757,15 @@ describe("IPC contract fixtures", () => {
   it.each(Object.entries(enums))("%s values match", (name, values) => {
     expect(sorted(values)).toEqual(
       sorted(fixture.enums[name as keyof typeof enums]),
+    );
+  });
+
+  it("describes a recorded comparison baseline", () => {
+    const fields = every<
+      keyof Extract<ComparisonTarget, { status: "recorded" }>
+    >()(["status", "fileCount", "diffSha256"]);
+    expect(sorted(Object.keys(fixture.memory.comparison))).toEqual(
+      sorted(fields),
     );
   });
 

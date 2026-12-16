@@ -187,7 +187,16 @@
       "completed",
       "failed"
     ],
-    "ExecutionStream": ["buildStdout", "buildStderr", "stdout", "stderr"]
+    "ExecutionStream": ["buildStdout", "buildStderr", "stdout", "stderr"],
+    "ComparisonStatus": [
+      "notKept",
+      "noChanges",
+      "incompleteDiff",
+      "incompleteRequest",
+      "noVerification",
+      "incompleteCommand",
+      "recorded"
+    ]
   },
   "payloads": {
     "RecoveryRequest": [
@@ -974,6 +983,11 @@
       "offer": { "name": "turing", "lessons": 2, "lastUsed": 5 },
       "boundFolders": 0,
       "historyFrom": null
+    },
+    "comparison": {
+      "status": "recorded",
+      "diffSha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "fileCount": 2
     }
   },
   "mcp": {

@@ -33,6 +33,7 @@ struct Stub {
     decision: ReviewDecision,
     on_action: Option<Hook>,
     on_overwrite: Option<Hook>,
+    on_review: Option<Hook>,
     overwrites: Mutex<Vec<String>>,
 }
 
@@ -58,6 +59,7 @@ impl Default for Stub {
             decision: ReviewDecision::Keep,
             on_action: None,
             on_overwrite: None,
+            on_review: None,
             overwrites: Mutex::default(),
         }
     }
@@ -101,6 +103,9 @@ impl Host for Stub {
         })
     }
     fn review_decision(&self) -> Result<ReviewDecision, AgentError> {
+        if let Some(hook) = &self.on_review {
+            hook();
+        }
         Ok(self.decision)
     }
 }
@@ -2205,6 +2210,7 @@ fn memory_is_sent_as_a_separate_system_message_after_the_policy() {
     let store = crate::memory::for_workspace(fixture.app_data.path(), &key).unwrap();
     let evidence = store.inspect_evidence(fixture.task).unwrap();
     assert_eq!(evidence.outcome, "kept");
+    assert_eq!(evidence.verification["comparison"]["status"], "noChanges");
     assert_eq!(evidence.lesson_ids, ids);
     assert_eq!(store.lessons().unwrap()[0].weight, 1);
 }
@@ -2453,7 +2459,12 @@ fn the_task_record_keeps_every_approved_command_in_order() {
     };
     let mut verifier = FakeVerifier::new(true, &[Some(0), Some(0)]);
     let (result, _) = fixture.run(
-        vec![plan(None), one("run_tests", json!({})), finish()],
+        vec![
+            plan(None),
+            one("edit_file", json!({"path":"a.txt","old":"a","new":"b"})),
+            one("run_tests", json!({})),
+            finish(),
+        ],
         &stub,
         &mut verifier,
     );
@@ -2468,6 +2479,74 @@ fn the_task_record_keeps_every_approved_command_in_order() {
         json!([["pnpm", "test"], ["cargo", "test"]])
     );
     assert_eq!(evidence.verification["command"], "pnpm test");
+    let comparison = &evidence.verification["comparison"];
+    assert_eq!(comparison["status"], "recorded");
+    assert_eq!(comparison["fileCount"], 1);
+    assert_eq!(comparison["diffSha256"].as_str().unwrap().len(), 64);
+}
+
+/// Keeps an agent edit of `a.txt` from "a\n" to `new`, after `on_review` runs
+/// against the workspace folder, and returns the task record.
+fn kept_record(
+    new: &str,
+    on_review: impl Fn(&std::path::Path) + Send + Sync + 'static,
+) -> crate::memory::store::learning::Evidence {
+    let fixture = Fixture::new(&[("a.txt", "a\n"), ("other.txt", "x")]);
+    fixture.bind_memory(&[("Prefer small functions.", &[])]);
+    let root = fixture.workspace.path().to_path_buf();
+    let stub = Stub {
+        on_review: Some(Box::new(move || on_review(&root))),
+        ..Stub::tests(&["cargo", "test"])
+    };
+    let (result, _) = fixture.run(
+        vec![
+            plan(None),
+            one("edit_file", json!({"path":"a.txt","old":"a","new":new})),
+            one("run_tests", json!({})),
+            finish(),
+        ],
+        &stub,
+        &mut FakeVerifier::new(true, &[Some(0)]),
+    );
+    assert_eq!(result, Ok(()));
+    let key = crate::drafts::approved(&fixture.service.registry().unwrap(), OWNER, &fixture.id)
+        .unwrap()
+        .0;
+    let store = crate::memory::for_workspace(fixture.app_data.path(), &key).unwrap();
+    store.inspect_evidence(fixture.task).unwrap()
+}
+
+#[test]
+fn the_comparison_baseline_is_the_kept_tree_including_saved_review_edits() {
+    let digest = |e: &crate::memory::store::learning::Evidence| {
+        assert_eq!(e.verification["comparison"]["status"], "recorded");
+        e.verification["comparison"]["diffSha256"].clone()
+    };
+    let plain = kept_record("b", |_| {});
+    assert_eq!(plain.outcome, "kept");
+    let saved = kept_record("b", |root| {
+        fs::write(root.join("a.txt"), "b\nsaved\n").unwrap()
+    });
+    assert_eq!(saved.outcome, "keptAfterEdits");
+    assert_ne!(digest(&plain), digest(&saved));
+    // The same kept tree gives the same baseline, however it was reached.
+    assert_eq!(digest(&saved), digest(&kept_record("b\nsaved", |_| {})));
+
+    let deleted = kept_record("b", |root| fs::remove_file(root.join("a.txt")).unwrap());
+    assert_eq!(deleted.outcome, "keptAfterEdits");
+    assert_eq!(deleted.files[0]["change"], "deleted");
+    assert_eq!(deleted.verification["comparison"]["fileCount"], 1);
+    digest(&deleted);
+
+    // A saved edit outside the agent's files leaves the kept tree unknown.
+    let outside = kept_record("b", |root| {
+        fs::write(root.join("other.txt"), "changed").unwrap()
+    });
+    assert_eq!(outside.outcome, "kept");
+    assert_eq!(
+        outside.verification["comparison"]["status"],
+        "incompleteDiff"
+    );
 }
 
 #[test]

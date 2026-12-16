@@ -1,7 +1,7 @@
 //! Planning, approval, supervised execution and checkpoint review.
 
 use super::{
-    checkpoint::{Checkpoint, CheckpointState},
+    checkpoint::{ChangeKind, Checkpoint, CheckpointState},
     git_warning,
     mcp::{McpHost, McpServerScope, McpToolView, McpToolset},
     model::{self, Endpoint, ToolCall},
@@ -35,6 +35,7 @@ use std::{
 use uuid::Uuid;
 
 mod mcp_tools;
+mod measurement;
 mod workspace_tools;
 
 #[cfg(test)]
@@ -457,6 +458,7 @@ impl Task<'_> {
             cloud: self.ctx.endpoint.is_cloud(),
             verification: json!({
             "startHead":self.start_head,
+            "comparison":measurement::target(outcome, review, self.ctx.request, &self.verification),
             "command": self.verification.first().map(|a|excerpt(&a.join(" "),512)),
             // The exact approved argv list, in order, for replay.
             "commands": self.verification.iter().map(|argv| argv.iter().map(|arg| excerpt(arg, 512)).collect::<Vec<_>>()).collect::<Vec<_>>(),
@@ -853,7 +855,7 @@ impl Task<'_> {
         .await;
         self.release(&checkpoint)?;
         let (reason, summary) = execution?;
-        let review = self.review(&checkpoint, baseline, reason, summary)?;
+        let review = self.review(&checkpoint, baseline.as_ref(), reason, summary)?;
         self.emit(AgentEvent::Review(review.clone()))?;
         let decision = self.ctx.host.review_decision()?;
         let edits = if decision == ReviewDecision::Keep && self.memory_root.is_some() {
@@ -862,17 +864,28 @@ impl Task<'_> {
         } else {
             vec![]
         };
-        // Re-read the bounded, redacted diff after a saved edit during review.
-        let final_view = if edits.is_empty() {
+        // Re-read the diff after Keep: the developer may have saved edits during review,
+        // inside or outside the agent's files, and the record must describe what was kept.
+        let final_view = if decision != ReviewDecision::Keep || self.memory_root.is_none() {
             review
         } else {
-            self.review(
+            let refreshed = self.review(
                 &checkpoint,
-                None,
+                baseline.as_ref(),
                 review.reason.clone(),
                 review.summary.clone(),
-            )
-            .unwrap_or(review)
+            );
+            match refreshed {
+                Ok(current) => current,
+                Err(_) => {
+                    // Never label the stale pre-edit view as the kept result.
+                    ReviewView {
+                        incomplete_diff: true,
+                        files: vec![],
+                        ..review
+                    }
+                }
+            }
         };
         let report = if decision == ReviewDecision::RollBack {
             Some(checkpoint.rollback(
@@ -983,31 +996,48 @@ impl Task<'_> {
     fn review(
         &self,
         checkpoint: &Checkpoint,
-        before: Option<FileFingerprints>,
+        before: Option<&FileFingerprints>,
         reason: ReviewReason,
         summary: Option<String>,
     ) -> Result<ReviewView, AgentError> {
         let mut files = Vec::new();
+        let mut incomplete_diff = false;
         for file in checkpoint.changed_paths() {
-            let before = checkpoint
+            let original = checkpoint
                 .original(&file.relative_path)
-                .map_err(|_| AgentError::CheckpointIo)?
-                .and_then(|bytes| String::from_utf8(bytes).ok());
-            let after = self.registry().ok().and_then(|registry| {
-                registry
-                    .read(self.ctx.owner, self.ctx.workspace_id, &file.relative_path)
+                .map_err(|_| AgentError::CheckpointIo)?;
+            let existed = original.is_some();
+            let before = original.and_then(|bytes| {
+                String::from_utf8(bytes)
+                    .map_err(|_| incomplete_diff = true)
                     .ok()
-                    .map(|file| file.content)
             });
+            let (exists, after) = match self.registry().ok().map(|registry| {
+                registry.read(self.ctx.owner, self.ctx.workspace_id, &file.relative_path)
+            }) {
+                Some(Ok(file)) => (Some(true), Some(file.content)),
+                Some(Err(crate::workspace::WorkspaceError::NotFound)) => (Some(false), None),
+                _ => {
+                    incomplete_diff = true;
+                    (None, None)
+                }
+            };
             if before == after {
                 continue;
             }
+            // A developer may delete or recreate a file during review: describe what is there.
+            let change = match (existed, exists) {
+                (false, Some(true)) => ChangeKind::Created,
+                (true, Some(false)) => ChangeKind::Deleted,
+                (true, Some(true)) => ChangeKind::Modified,
+                _ => file.change,
+            };
             let redact = |text: Option<String>| {
                 text.filter(|text| !crate::workspace::ask::excluded_content(text))
             };
             files.push(ChangedFile {
                 relative_path: file.relative_path,
-                change: file.change,
+                change,
                 before: redact(before),
                 after: redact(after),
             });
@@ -1029,6 +1059,8 @@ impl Task<'_> {
                 .take(MAX_UNTRACKED)
                 .cloned()
                 .collect();
+        } else {
+            incomplete_diff = true;
         }
         let verification = match (
             !self.verification.is_empty(),
@@ -1049,6 +1081,7 @@ impl Task<'_> {
             _ => Verification::NotRun,
         };
         Ok(ReviewView {
+            incomplete_diff,
             reason,
             files,
             untracked_changes,

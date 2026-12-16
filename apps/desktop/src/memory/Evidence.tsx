@@ -1,6 +1,28 @@
 import { useState } from "react";
-import type { LearningEvidence } from "@turing/contracts";
+import type { ComparisonTarget, LearningEvidence } from "@turing/contracts";
 import { memory } from "./memory-ipc";
+
+const missingTarget = {
+  notKept: "The task had no kept outcome.",
+  noChanges: "There were no file changes to compare.",
+  incompleteDiff: "Some changes could not be captured.",
+  incompleteRequest: "The saved request was shortened or redacted.",
+  noVerification: "No verification command was approved.",
+  incompleteCommand: "A saved command was shortened or redacted.",
+};
+
+function Comparison({ target }: { target: ComparisonTarget }) {
+  if (target.status !== "recorded") {
+    return <p>No comparison baseline. {missingTarget[target.status]}</p>;
+  }
+  return (
+    <p>
+      Comparison baseline · {target.fileCount}{" "}
+      {target.fileCount === 1 ? "file" : "files"} ·{" "}
+      <code title={target.diffSha256}>{target.diffSha256.slice(0, 12)}</code>
+    </p>
+  );
+}
 
 export function Evidence({
   workspaceId,
@@ -66,6 +88,9 @@ export function Evidence({
                 <p>
                   Declined steps · {record.verification.rejected.join(", ")}
                 </p>
+              )}
+              {record.verification.comparison && (
+                <Comparison target={record.verification.comparison} />
               )}
               {record.verification.startHead && (
                 <p>

@@ -244,6 +244,8 @@ pub(crate) struct ChangedFile {
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ReviewView {
+    #[serde(skip)]
+    pub incomplete_diff: bool,
     pub reason: ReviewReason,
     pub files: Vec<ChangedFile>,
     pub untracked_changes: Vec<String>,
@@ -488,6 +490,7 @@ mod contract_tests {
                 code: AgentError::Cancelled,
             },
             AgentEvent::Review(ReviewView {
+                incomplete_diff: false,
                 reason: ReviewReason::Limit { limit: "toolCalls" },
                 files: vec![],
                 untracked_changes: vec!["generated.txt".into()],
