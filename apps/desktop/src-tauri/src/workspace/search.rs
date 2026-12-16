@@ -373,6 +373,8 @@ pub(super) trait Walk {
     fn count_entry(&mut self);
     fn skipped(&mut self);
     fn truncate(&mut self);
+    /// A name that is not UTF-8, which no workspace path can name.
+    fn unnamed(&mut self) {}
     fn file(&mut self, root: &Dir, directory: &Dir, parents: &[String], name: &str) -> Result<()>;
 
     fn visit(&mut self, root: &Dir, parents: &mut Vec<String>) -> Result<()> {
@@ -402,6 +404,7 @@ pub(super) trait Walk {
                 continue;
             };
             let Ok(name) = entry.file_name().into_string() else {
+                self.unnamed();
                 continue;
             };
             if !visible_component(&name) {
@@ -504,6 +507,47 @@ mod tests {
         let results = task.run().unwrap();
         registry.finish_search("main", id, &job).unwrap();
         results
+    }
+
+    #[test]
+    fn agent_scans_report_whether_they_covered_the_workspace() {
+        let scan = |folder: &TempDir| {
+            let dir = Dir::open_ambient_dir(folder.path(), cap_std::ambient_authority()).unwrap();
+            agent_fingerprints(&dir).unwrap()
+        };
+        let folder = tempfile::tempdir().unwrap();
+        fs::write(folder.path().join("a.txt"), "a").unwrap();
+        // Expected skips leave the scan complete.
+        for ignored in [".git", "node_modules", "target"] {
+            fs::create_dir(folder.path().join(ignored)).unwrap();
+            fs::write(folder.path().join(ignored).join("x"), "x").unwrap();
+        }
+        let full = scan(&folder);
+        assert!(full.complete);
+        assert_eq!(full.files.keys().collect::<Vec<_>>(), ["a.txt"]);
+
+        fs::write(folder.path().join("b.txt"), "b").unwrap();
+        ENTRY_LIMIT.with(|limit| limit.set(1));
+        let capped = scan(&folder);
+        ENTRY_LIMIT.with(|limit| limit.set(MAX_ENTRIES));
+        assert!(!capped.complete);
+
+        let deep = (0..=MAX_DEPTH).fold(folder.path().to_path_buf(), |p, i| p.join(i.to_string()));
+        fs::create_dir_all(&deep).unwrap();
+        assert!(!scan(&folder).complete);
+        fs::remove_dir_all(folder.path().join("0")).unwrap();
+        assert!(scan(&folder).complete);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = folder.path().join("locked");
+            fs::create_dir(&locked).unwrap();
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let partial = scan(&folder);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!partial.complete);
+        }
     }
 
     #[test]
@@ -773,39 +817,82 @@ impl Registry {
 pub(crate) type FileFingerprints =
     std::collections::BTreeMap<String, (u64, cap_std::time::SystemTime)>;
 
+/// A bounded fingerprint scan, and whether it saw every file it was meant to.
+pub(crate) struct AgentScan {
+    pub files: FileFingerprints,
+    pub complete: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test lower the entry cap for scans on its own thread.
+    pub(crate) static ENTRY_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_ENTRIES) };
+}
+
+#[cfg(test)]
+fn entry_limit() -> usize {
+    ENTRY_LIMIT.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn entry_limit() -> usize {
+    MAX_ENTRIES
+}
+
 /// `(len, mtime)` of every visible workspace file outside ignored directories.
-pub(crate) fn agent_fingerprints(root: &Dir) -> Result<FileFingerprints> {
+/// Expected skips leave the scan complete: hidden names, ignored directories such as
+/// `.git`, `node_modules` and `target`, workspace links, and entries that are neither
+/// files nor directories (symlinks are never followed). Reaching the entry or depth cap,
+/// an unreadable directory or entry, a non-UTF-8 name or a metadata failure does not.
+pub(crate) fn agent_fingerprints(root: &Dir) -> Result<AgentScan> {
     struct Fingerprint {
         entries: usize,
+        limit: usize,
         files: FileFingerprints,
+        complete: bool,
     }
 
     impl Walk for Fingerprint {
         fn stop(&mut self) -> Result<bool> {
-            Ok(self.entries >= MAX_ENTRIES)
+            // Only asked when another entry or directory remains to be scanned.
+            let stop = self.entries >= self.limit;
+            self.complete &= !stop;
+            Ok(stop)
         }
 
         fn count_entry(&mut self) {
             self.entries += 1;
         }
 
-        fn skipped(&mut self) {}
+        fn skipped(&mut self) {
+            self.complete = false;
+        }
 
-        fn truncate(&mut self) {}
+        fn truncate(&mut self) {
+            self.complete = false;
+        }
+
+        fn unnamed(&mut self) {
+            self.complete = false;
+        }
 
         fn file(&mut self, _: &Dir, dir: &Dir, parents: &[String], name: &str) -> Result<()> {
-            if let Ok(metadata) = dir.symlink_metadata(name) {
-                if metadata.is_file() && !super::is_workspace_link(&metadata) {
-                    let path = parents
-                        .iter()
-                        .map(String::as_str)
-                        .chain([name])
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    let modified = metadata.modified().ok();
-                    if let Some(modified) = modified {
+            let Ok(metadata) = dir.symlink_metadata(name) else {
+                self.complete = false;
+                return Ok(());
+            };
+            if metadata.is_file() && !super::is_workspace_link(&metadata) {
+                let path = parents
+                    .iter()
+                    .map(String::as_str)
+                    .chain([name])
+                    .collect::<Vec<_>>()
+                    .join("/");
+                match metadata.modified() {
+                    Ok(modified) => {
                         self.files.insert(path, (metadata.len(), modified));
                     }
+                    Err(_) => self.complete = false,
                 }
             }
             Ok(())
@@ -814,8 +901,13 @@ pub(crate) fn agent_fingerprints(root: &Dir) -> Result<FileFingerprints> {
 
     let mut scan = Fingerprint {
         entries: 0,
+        limit: entry_limit(),
         files: FileFingerprints::new(),
+        complete: true,
     };
     scan.visit(root, &mut Vec::new())?;
-    Ok(scan.files)
+    Ok(AgentScan {
+        files: scan.files,
+        complete: scan.complete,
+    })
 }

@@ -1572,8 +1572,11 @@ developer saved during review are in the baseline; a file deleted or recreated
 then is described as it is. Otherwise the status names why there is no
 baseline: `notKept` (rolled back, cancelled or failed), `noChanges`,
 `incompleteDiff` (an unreadable, non-UTF-8 or redacted file, a Git warning, a
-missing workspace scan, or a change outside the agent's files, including one
-saved during review), `incompleteRequest` or `incompleteCommand` (the saved
+missing or partial workspace scan, or a change outside the agent's files,
+including one saved during review; a scan is partial when it reaches its entry
+or depth cap, cannot read a directory, entry or file metadata, or meets a
+non-UTF-8 name, while hidden names, ignored directories such as `.git`,
+`node_modules` and `target`, and links are expected skips), `incompleteRequest` or `incompleteCommand` (the saved
 request or an argv entry was shortened or redacted), and `noVerification`.
 Only the status, the digest and the count are stored, inside the existing
 record size bound; no file content is added. Records from before Part 4 have

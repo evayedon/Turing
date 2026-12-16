@@ -18,10 +18,7 @@ use crate::{
         ExecutionError,
     },
     memory::{MemorySection, MemoryUse},
-    workspace::{
-        search::{self, FileFingerprints},
-        Registry, WorkspaceService,
-    },
+    workspace::{search, Registry, WorkspaceService},
 };
 use cap_std::fs::Dir;
 use serde_json::{json, Value};
@@ -984,7 +981,7 @@ impl Task<'_> {
             .map_err(|_| AgentError::CheckpointIo)
     }
 
-    fn fingerprints(&self) -> Option<FileFingerprints> {
+    fn fingerprints(&self) -> Option<search::AgentScan> {
         let dir = self
             .registry()
             .ok()?
@@ -996,7 +993,7 @@ impl Task<'_> {
     fn review(
         &self,
         checkpoint: &Checkpoint,
-        before: Option<&FileFingerprints>,
+        before: Option<&search::AgentScan>,
         reason: ReviewReason,
         summary: Option<String>,
     ) -> Result<ReviewView, AgentError> {
@@ -1044,6 +1041,9 @@ impl Task<'_> {
         }
         let mut untracked_changes = Vec::new();
         if let (Some(before), Some(after)) = (before, self.fingerprints()) {
+            // A partial scan cannot show that nothing else changed.
+            incomplete_diff |= !before.complete || !after.complete;
+            let (before, after) = (&before.files, &after.files);
             let recorded: HashSet<_> = checkpoint
                 .changed_paths()
                 .into_iter()

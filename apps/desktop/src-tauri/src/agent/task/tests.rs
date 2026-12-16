@@ -2491,6 +2491,14 @@ fn kept_record(
     new: &str,
     on_review: impl Fn(&std::path::Path) + Send + Sync + 'static,
 ) -> crate::memory::store::learning::Evidence {
+    kept_record_in(new, on_review).0
+}
+
+/// [`kept_record`], also returning the fixture so a test can tidy its workspace.
+fn kept_record_in(
+    new: &str,
+    on_review: impl Fn(&std::path::Path) + Send + Sync + 'static,
+) -> (crate::memory::store::learning::Evidence, Fixture) {
     let fixture = Fixture::new(&[("a.txt", "a\n"), ("other.txt", "x")]);
     fixture.bind_memory(&[("Prefer small functions.", &[])]);
     let root = fixture.workspace.path().to_path_buf();
@@ -2513,7 +2521,46 @@ fn kept_record(
         .unwrap()
         .0;
     let store = crate::memory::for_workspace(fixture.app_data.path(), &key).unwrap();
-    store.inspect_evidence(fixture.task).unwrap()
+    let evidence = store.inspect_evidence(fixture.task).unwrap();
+    (evidence, fixture)
+}
+
+#[test]
+fn an_edit_beyond_the_scan_cap_leaves_no_baseline() {
+    crate::workspace::search::ENTRY_LIMIT.with(|limit| limit.set(2));
+    let record = kept_record("b", |root| {
+        fs::create_dir_all(root.join("z")).unwrap();
+        fs::write(root.join("z/late.txt"), "unseen").unwrap();
+    });
+    crate::workspace::search::ENTRY_LIMIT.with(|limit| limit.set(usize::MAX));
+    assert_eq!(record.outcome, "kept");
+    assert_eq!(
+        record.verification["comparison"]["status"],
+        "incompleteDiff"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_directory_leaves_no_baseline_and_keep_succeeds() {
+    use std::os::unix::fs::PermissionsExt;
+    let (record, fixture) = kept_record_in("b", |root| {
+        let locked = root.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    });
+    let locked = fixture.workspace.path().join("locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    // `kept_record_in` asserts the task itself succeeded.
+    assert_eq!(record.outcome, "kept");
+    assert_eq!(
+        fs::read_to_string(fixture.workspace.path().join("a.txt")).unwrap(),
+        "b\n"
+    );
+    assert_eq!(
+        record.verification["comparison"]["status"],
+        "incompleteDiff"
+    );
 }
 
 #[test]
