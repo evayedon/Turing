@@ -79,6 +79,7 @@ impl Host for Panel<'_> {
     }
     fn plan_adjustments(&self) -> Result<PlanAdjustments, AgentError> {
         Ok(PlanAdjustments {
+            additional_verification: vec![],
             verification: self.verification.clone(),
             allow_network: false,
         })
@@ -97,7 +98,7 @@ impl TaskApprover for Panel<'_> {
     fn plan(
         &self,
         _: &PlanView,
-        _: Option<&[String]>,
+        _: &[Vec<String>],
         _: &SandboxView,
         _: bool,
         _: &Limits,

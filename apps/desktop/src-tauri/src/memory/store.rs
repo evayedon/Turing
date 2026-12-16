@@ -718,6 +718,7 @@ mod tests {
 
     fn lesson(text: &str) -> Lesson {
         Lesson {
+            command: None,
             id: Uuid::new_v4(),
             kind: LessonKind::Rule,
             text: text.into(),

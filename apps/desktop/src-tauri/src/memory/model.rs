@@ -65,6 +65,9 @@ pub struct Scope {
 pub struct Lesson {
     pub id: Uuid,
     pub kind: LessonKind,
+    /// A suggestion only. Every task validates and approves its own argv list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<String>>,
     pub text: String,
     pub scope: Scope,
     pub evidence: Vec<String>,
@@ -99,6 +102,21 @@ pub fn validate_brief(brief: &Brief) -> Result<(), MemoryError> {
 }
 
 pub fn validate_lesson(lesson: &Lesson) -> Result<(), MemoryError> {
+    if let Some(argv) = &lesson.command {
+        if lesson.kind != LessonKind::Check
+            || !crate::agent::tools::valid_argv(argv)
+            || argv
+                .iter()
+                .any(|arg| arg.is_empty() || arg.chars().any(char::is_control))
+            || argv.iter().map(String::len).sum::<usize>() > 1024
+            || argv
+                .iter()
+                .any(|arg| crate::workspace::ask::excluded_content(arg))
+            || crate::agent::policy::ordinary_verification(argv).is_err()
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+    }
     checked(&lesson.text, MAX_LESSON_TEXT_BYTES, false)?;
     let Scope { paths, symbols } = &lesson.scope;
     if paths.len() + symbols.len() > MAX_SCOPE_ENTRIES {
@@ -163,6 +181,7 @@ mod tests {
 
     fn lesson() -> Lesson {
         Lesson {
+            command: None,
             id: Uuid::nil(),
             kind: LessonKind::Rule,
             text: "Use the typed service layer.".into(),

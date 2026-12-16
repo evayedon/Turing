@@ -544,6 +544,13 @@
           "files": ["src/a.rs"]
         },
         "verification": ["cargo", "test"],
+        "lessonChecks": [
+          {
+            "lessonId": "00000000-0000-0000-0000-000000000001",
+            "text": "Run the parser suite",
+            "command": ["cargo", "test", "parser"]
+          }
+        ],
         "limits": {
           "modelCalls": 30,
           "totalTokens": 400000,

@@ -439,6 +439,7 @@ const agentEventShapes = {
     kind: { values: ["plan"] },
     plan: "required",
     verification: "nullable",
+    lessonChecks: "optional",
     limits: "required",
     cloud: "nullable",
     mcpTools: {

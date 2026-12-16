@@ -93,6 +93,47 @@ pub(crate) fn section_for(
     Some(section)
 }
 
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LessonCheck {
+    pub lesson_id: Uuid,
+    pub text: String,
+    pub command: Vec<String>,
+}
+
+/// Match against the proposed plan before approval, independently of the prompt budget.
+pub(crate) fn checks_for(
+    store: &MemoryStore,
+    request: &str,
+    files: &[String],
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<Vec<LessonCheck>> {
+    let (_, _, mut lessons) = store.prompt_inputs().ok()?;
+    lessons.retain(|l| l.command.is_some());
+    let mut paths = paths_in(request);
+    paths.extend(files.iter().cloned());
+    let input = SectionInput {
+        brief: &model::Brief::default(),
+        lessons: &lessons,
+        request,
+        paths: &paths,
+        symbols: &[],
+        file_text: read,
+    };
+    Some(
+        section::ranked(&input)
+            .into_iter()
+            .filter_map(|(_, lesson)| {
+                Some(LessonCheck {
+                    lesson_id: lesson.id,
+                    text: lesson.text.clone(),
+                    command: lesson.command.clone()?,
+                })
+            })
+            .collect(),
+    )
+}
+
 /// Scoped lessons for `files` that were not sent yet, as one follow-up section;
 /// `None` when nothing new matches.
 pub(crate) fn followup_for(

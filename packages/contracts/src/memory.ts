@@ -31,6 +31,7 @@ export interface MemoryScope {
 export interface Lesson {
   id: string;
   kind: LessonKind;
+  command?: string[];
   text: string;
   scope: MemoryScope;
   evidence: string[];
@@ -103,6 +104,12 @@ export interface LearningEvidence {
   }[];
   verification: {
     command: string | null;
+    checks?: {
+      command: string;
+      exitCode: number | null;
+      timedOut: boolean;
+      cancelled: boolean;
+    }[];
     result: { status: string } | null;
     startHead?: string | null;
     rejected: string[];

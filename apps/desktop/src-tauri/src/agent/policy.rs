@@ -21,8 +21,8 @@ pub(crate) enum Phase {
 /// What the approved plan enables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Scope<'a> {
-    /// The approved verification argv; `None` before plan approval.
-    pub tests: Option<&'a [String]>,
+    /// The exact ordered argv list approved for this task.
+    pub tests: &'a [Vec<String>],
     pub sandboxed: bool,
 }
 
@@ -417,7 +417,7 @@ fn build_config_ask(path: &str) -> Check {
 }
 
 fn run_tests(scope: &Scope, argv: &[String]) -> Check {
-    if scope.tests != Some(argv) {
+    if !scope.tests.iter().any(|approved| approved == argv) {
         return Err(Decision::Deny(Denial::TestsNotApproved));
     }
     if !scope.sandboxed {
@@ -776,8 +776,11 @@ mod tests {
     fn tests_argv() -> Vec<String> {
         argv(&["cargo", "test"])
     }
-    fn scope(tests: Option<&[String]>, sandboxed: bool) -> Scope<'_> {
-        Scope { tests, sandboxed }
+    fn scope(tests: Option<&Vec<String>>, sandboxed: bool) -> Scope<'_> {
+        Scope {
+            tests: tests.map_or(&[], std::slice::from_ref),
+            sandboxed,
+        }
     }
     fn none() -> HashSet<String> {
         HashSet::new()

@@ -121,3 +121,23 @@
 .learning-switch input:focus-visible {
   outline: var(--nebula-focus);
 }
+
+.proposed-check {
+  display: grid;
+  gap: var(--nebula-s2);
+  min-width: 0;
+  padding-inline-start: var(--nebula-s2);
+  border-inline-start: 2px solid var(--nebula-accent);
+}
+.proposed-check pre,
+.memory-card .proposed-check textarea {
+  margin: 0;
+  font: var(--nebula-sm)/1.5 var(--nebula-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.proposed-check small {
+  color: var(--nebula-muted);
+  font-size: var(--nebula-xs);
+  line-height: 1.5;
+}

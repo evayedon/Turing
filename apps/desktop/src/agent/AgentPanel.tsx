@@ -260,6 +260,31 @@ function PlanCard({
       ? (verificationArgs(plan.verification[0])?.join("\n") ?? "")
       : (plan.verification?.join("\n") ?? ""),
   );
+  const [checks, setChecks] = useState(() => {
+    const seen = new Set([JSON.stringify(verificationArgs(verification))]);
+    return (plan.lessonChecks ?? []).map(({ lessonId, text, command }) => {
+      const key = JSON.stringify(command);
+      const included = !seen.has(key);
+      seen.add(key);
+      return {
+        id: lessonId,
+        source: text,
+        value: command.join("\n"),
+        included,
+      };
+    });
+  });
+  const primary = verificationArgs(verification);
+  const included = checks.filter((c) => c.included);
+  const count = Number(!!primary) + included.length;
+  const invalid = count > 6 || included.some((c) => !c.value.trim());
+  const updateCheck = (
+    id: string,
+    change: { included?: boolean; value?: string },
+  ) =>
+    setChecks((current) =>
+      current.map((c) => (c.id === id ? { ...c, ...change } : c)),
+    );
   const [network, setNetwork] = useState(false);
   const field = useId();
   return (
@@ -267,8 +292,16 @@ function PlanCard({
       className="agent-plan"
       onSubmit={(event) => {
         event.preventDefault();
+        if (invalid) return;
         void submit({
-          verification: verificationArgs(verification),
+          verification: primary,
+          ...(included.length
+            ? {
+                additionalVerification: included.map((c) =>
+                  c.value.split("\n"),
+                ),
+              }
+            : {}),
           allowNetwork: network,
         });
       }}
@@ -317,6 +350,10 @@ function PlanCard({
           {plan.cloud.maxTokens.toLocaleString()} token cap
         </p>
       )}
+      <div className="verification-heading">
+        <strong>Verification</strong>
+        <span>{count} of 6</span>
+      </div>
       <label htmlFor={field}>Verification command</label>
       <textarea
         id={field}
@@ -326,10 +363,57 @@ function PlanCard({
         onChange={(e) => setVerification(e.currentTarget.value)}
       />
       <small>
-        Enter one argument per line. Use an ordinary test command: no dependency
-        installs, network tools, Git history commands or inline interpreter
-        code.
+        Enter the program first, then one argument per line. Checks run in the
+        order shown. Each task needs your approval.
       </small>
+      {checks.map((check, index) => (
+        <div className="plan-check" key={check.id}>
+          <label>
+            <input
+              type="checkbox"
+              checked={check.included}
+              disabled={submitting}
+              onChange={(e) =>
+                updateCheck(check.id, { included: e.currentTarget.checked })
+              }
+            />
+            {check.source ? "Added by lesson" : "Additional check"} {index + 1}
+          </label>
+          {check.source && <p>{check.source}</p>}
+          <textarea
+            aria-label={`Check ${index + 1} command`}
+            spellCheck={false}
+            rows={Math.min(5, Math.max(2, check.value.split("\n").length))}
+            value={check.value}
+            disabled={!check.included || submitting}
+            onChange={(e) =>
+              updateCheck(check.id, { value: e.currentTarget.value })
+            }
+          />
+          {!check.included && <small>Excluded from this task</small>}
+        </div>
+      ))}
+      <button
+        type="button"
+        className="add-plan-check"
+        disabled={count >= 6 || submitting}
+        onClick={() => {
+          const id = crypto.randomUUID();
+          setChecks((current) => [
+            ...current,
+            { id, source: "", value: "", included: true },
+          ]);
+        }}
+      >
+        + Add check
+      </button>
+      {invalid && (
+        <p role="alert">
+          {count > 6
+            ? "Select up to six commands for this task."
+            : "Enter a command or uncheck the empty check."}
+        </p>
+      )}
       <label>
         <input
           type="checkbox"
@@ -340,7 +424,7 @@ function PlanCard({
         />{" "}
         Allow network for tests
       </label>
-      <button type="submit" disabled={submitting}>
+      <button type="submit" disabled={submitting || invalid}>
         Review and approve…
       </button>
     </form>

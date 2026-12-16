@@ -1399,6 +1399,7 @@ mod tests {
         let memory_id = crate::memory::identity::create(local.path(), &key, None, None).unwrap();
         let store = crate::memory::store::MemoryStore::open(local.path(), memory_id).unwrap();
         let lesson = |text: &str, paths: &[&str]| Lesson {
+            command: None,
             id: Uuid::new_v4(),
             kind: LessonKind::Rule,
             text: text.into(),

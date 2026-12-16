@@ -115,7 +115,7 @@ impl Approver for NativeApprover {
     fn plan(
         &self,
         plan: &PlanView,
-        verification: Option<&[String]>,
+        verification: &[Vec<String>],
         sandbox: &SandboxView,
         network: bool,
         limits: &Limits,
@@ -225,27 +225,39 @@ const PLAN_PREVIEW_CHARS: usize = 2000;
 
 fn plan_text(
     plan: &PlanView,
-    verification: Option<&[String]>,
+    verification: &[Vec<String>],
     sandbox: &SandboxView,
     network: bool,
     limits: &Limits,
     cloud: Option<&CloudScope>,
     mcp: &[McpToolView],
 ) -> String {
-    let verification = verification.map_or_else(
-        || "No verification command".to_owned(),
-        |argv| {
-            argv.iter()
-                .enumerate()
-                .map(|(index, arg)| format!("[{index}] {}", field(&format!("{arg:?}"))))
-                .collect::<Vec<_>>()
-                .join("\n")
-        },
-    );
+    let verification = if verification.is_empty() {
+        "No verification command".to_owned()
+    } else {
+        verification
+            .iter()
+            .enumerate()
+            .map(|(number, argv)| {
+                let args = argv
+                    .iter()
+                    .enumerate()
+                    .map(|(index, arg)| format!("[{index}] {}", dialog_text(&format!("{arg:?}"))))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if verification.len() == 1 {
+                    args
+                } else {
+                    format!("Check {} of {}\n{args}", number + 1, verification.len())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
     // Native dialogs do not scroll reliably, so what Approve binds comes before the plan.
     let mut text = format!(
         "Verification argv\n{verification}\n\nRunning tests runs code the agent wrote.\n{}\nNetwork: {}\nModel calls: {}\nTokens: {}\nTool calls: {}\nTask time (seconds): {}\nCommand time (seconds): {}",
-        field(&sandbox.label), if network { "on" } else { "off" }, limits.model_calls,
+        dialog_text(&sandbox.label), if network { "on" } else { "off" }, limits.model_calls,
         limits.total_tokens, limits.tool_calls, limits.wall_clock_secs, limits.command_secs,
     );
     if let Some(scope) = cloud {
@@ -350,7 +362,7 @@ mod tests {
         };
         let text = plan_text(
             &plan,
-            Some(&["cargo".into(), "test".into()]),
+            &[vec!["cargo".into(), "test".into()]],
             &sandbox,
             false,
             &Limits::MAX,
@@ -387,7 +399,7 @@ mod tests {
         };
         let text = plan_text(
             &plan,
-            Some(&["cargo".into(), "test".into()]),
+            &[vec!["cargo".into(), "test".into()]],
             &SandboxView {
                 sandboxed: true,
                 label: "Tests run sandboxed (macOS sandbox-exec).".into(),
@@ -454,7 +466,7 @@ mod tests {
             sandboxed: true,
             label: "l".into(),
         };
-        let text = plan_text(&plan, None, &sandbox, false, &Limits::MAX, None, &tools);
+        let text = plan_text(&plan, &[], &sandbox, false, &Limits::MAX, None, &tools);
         assert!(text.contains(
             "Issues · search: allowed\nIssues · create: off\nIssues · t0: ask each time"
         ));

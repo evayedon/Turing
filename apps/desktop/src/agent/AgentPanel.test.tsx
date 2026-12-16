@@ -449,3 +449,64 @@ it("shows the final kept files and verification without retaining arbitrary argu
   expect(screen.getByText("Test command · Exit 2")).toBeTruthy();
   expect(JSON.stringify(localStorage)).not.toContain("secret");
 });
+
+it("lets the developer edit or drop scoped checks before approval", async () => {
+  render(<AskPanel {...props} />);
+  const user = await start();
+  emit({
+    ...plan,
+    lessonChecks: [
+      {
+        lessonId: "a",
+        text: "Check Windows paths",
+        command: ["cargo", "test", "paths"],
+      },
+      { lessonId: "b", text: "Check rendering", command: ["pnpm", "test"] },
+      { lessonId: "c", text: "Already in the plan", command: ["npm", "test"] },
+    ],
+  });
+  expect(screen.getByText("Check Windows paths")).toBeTruthy();
+  expect(
+    screen.getByRole("checkbox", { name: "Added by lesson 3" }),
+  ).toHaveProperty("checked", false);
+  await user.click(screen.getByRole("checkbox", { name: "Added by lesson 2" }));
+  const field = screen.getByRole("textbox", { name: "Check 1 command" });
+  await user.clear(field);
+  expect(
+    screen.getByRole("button", { name: "Review and approve…" }),
+  ).toHaveProperty("disabled", true);
+  await user.type(field, "cargo{Enter}test{Enter}windows");
+  expect(submitAgentPlan).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Review and approve…" }));
+  await waitFor(() =>
+    expect(submitAgentPlan).toHaveBeenCalledWith(expect.any(String), {
+      verification: ["npm", "test"],
+      additionalVerification: [["cargo", "test", "windows"]],
+      allowNetwork: false,
+    }),
+  );
+});
+
+it("can approve a check by itself with an argument containing spaces", async () => {
+  render(<AskPanel {...props} />);
+  const user = await start();
+  emit({
+    ...plan,
+    verification: null,
+    lessonChecks: [
+      {
+        lessonId: "a",
+        text: "Run the named test",
+        command: ["cargo", "test", "test case"],
+      },
+    ],
+  });
+  await user.click(screen.getByRole("button", { name: "Review and approve…" }));
+  await waitFor(() =>
+    expect(submitAgentPlan).toHaveBeenCalledWith(expect.any(String), {
+      verification: null,
+      additionalVerification: [["cargo", "test", "test case"]],
+      allowNetwork: false,
+    }),
+  );
+});

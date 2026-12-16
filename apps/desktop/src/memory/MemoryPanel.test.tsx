@@ -11,6 +11,7 @@ vi.mock("./memory-ipc", () => ({
     state: vi.fn(),
     learning: vi.fn(),
     saveLesson: vi.fn(),
+    approveProposal: vi.fn(),
     attach: vi.fn(),
     saveBrief: vi.fn(),
     history: vi.fn(),
@@ -303,5 +304,46 @@ it("pauses learning and restores demoted lessons at neutral weight", async () =>
     ...lesson,
     status: "active",
     weight: 0,
+  });
+});
+
+it("previews and edits the exact check arguments before saving a lesson", async () => {
+  const user = userEvent.setup();
+  const lesson: Lesson = {
+    id: "l",
+    kind: "check",
+    command: ["cargo", "test"],
+    text: "Check parsing",
+    scope: { paths: ["src"], symbols: [] },
+    status: "active",
+    weight: 0,
+    source: "proposal",
+    created: 1,
+    updated: 1,
+    evidence: [],
+  };
+  ipc.state.mockResolvedValue({
+    ...view,
+    proposals: [
+      {
+        id: "p",
+        change: { lesson },
+        created: 1,
+        origin: "Teach Turing",
+        flags: [],
+      },
+    ],
+  });
+  ipc.approveProposal.mockResolvedValue(view);
+  panel();
+  await user.click(await screen.findByRole("tab", { name: /Proposals/ }));
+  expect(screen.getByText(JSON.stringify(lesson.command))).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Edit and approve" }));
+  const command = screen.getByRole("textbox", { name: "Check command" });
+  await user.clear(command);
+  await user.type(command, "cargo{Enter}test{Enter}parser");
+  await user.click(screen.getByRole("button", { name: "Approve edited" }));
+  expect(ipc.approveProposal).toHaveBeenCalledWith("w", 7, "p", {
+    lesson: { ...lesson, command: ["cargo", "test", "parser"] },
   });
 });

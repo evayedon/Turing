@@ -1186,7 +1186,14 @@ checkpoints are offered for recovery when their workspace opens again.
 The native **Approve this agent plan?** dialog shows the adjusted argv,
 sandbox statement, network setting, limits and cloud scope first, then the
 model-written plan capped at 2,000 characters (the panel shows all of it).
-The verification argv must classify as an ordinary command with no inline
+The plan accepts up to six checks, each with its own argv. Active check
+lessons matching the request or proposed files supply editable suggestions.
+Removing or editing one in the plan affects only that task. A lesson without
+a command supplies no check. Saving a lesson never grants permission to run it.
+Both `run_tests` and final verification run the approved list in order. A
+later pass cannot erase an earlier failure.
+
+Each verification argv must classify as an ordinary command with no inline
 interpreter code (`-c`, `-e`); a model proposal that does not is refused with
 `VERIFICATION_NOT_ORDINARY`, and an adjusted argv that does not rejects the
 plan. Rust checks the sandbox after approval, and the timeline
@@ -1518,8 +1525,8 @@ files. Both show the brief version and lesson IDs under "Used memory".
 
 **Learning from outcomes.** For a bound project the Rust host records task
 evidence in `tasks/<uuid>.json`. It includes the request, plan, model, starting
-Git commit when available, reviewed paths and excerpts, verification command
-and result, lesson IDs, decision, and optional correction. Sensitive-content
+Git commit when available, reviewed paths and excerpts, per-check commands
+and results, lesson IDs, decision, and optional correction. Sensitive-content
 filters and size limits apply. The host compares saved versions against the
 checkpoint when the developer chooses Keep. Unsaved buffers are invisible to
 this comparison. A later save by another process can also count as an edit.

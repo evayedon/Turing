@@ -256,6 +256,7 @@ mod tests {
         let store =
             MemoryStore::open_with_log_cap(dir.path(), Uuid::new_v4(), LOG_CAP_BYTES).unwrap();
         let l = Lesson {
+            command: None,
             id: Uuid::new_v4(),
             kind: LessonKind::Fact,
             text: "Use pnpm".into(),
@@ -355,6 +356,32 @@ mod tests {
         assert!(s.feedback(e.id, Some(false), "").unwrap().is_none());
         assert!(s.proposals().unwrap().is_empty());
     }
+    #[test]
+    fn check_drafts_require_safe_argv_and_approval_before_matching() {
+        let (_dir, s, e) = fixture();
+        let mut draft = serde_json::json!({"kind":"check","text":"Run Rust tests","scope":{"paths":["src"],"symbols":[]}});
+        assert!(learn::parse(&e, &draft.to_string()).is_err());
+        for command in [
+            ["npm", "install"],
+            ["bash", "-c"],
+            ["cargo", "password=example"],
+        ] {
+            draft["command"] = serde_json::json!(command);
+            assert!(learn::parse(&e, &draft.to_string()).is_err());
+        }
+        draft["command"] = serde_json::json!(["cargo", "test"]);
+        let proposals = learn::parse(&e, &draft.to_string()).unwrap();
+        draft["kind"] = serde_json::json!("rule");
+        assert!(learn::parse(&e, &draft.to_string()).is_err());
+        s.add_proposals(&proposals).unwrap();
+        let matches =
+            || crate::memory::checks_for(&s, "", &["src/a.rs".into()], &|_| None).unwrap();
+        assert!(matches().is_empty());
+        s.approve_proposal(s.version().unwrap(), proposals[0].id, None)
+            .unwrap();
+        assert_eq!(matches()[0].command, ["cargo", "test"]);
+    }
+
     #[test]
     fn pruning_preserves_cited_tasks_and_refuses_oversized_records() {
         let (_dir, s, mut e) = fixture();

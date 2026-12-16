@@ -17,6 +17,7 @@ export interface AgentPlan {
 }
 
 export interface AgentPlanAdjustments {
+  additionalVerification?: string[][];
   verification: string[] | null;
   allowNetwork: boolean;
 }
@@ -136,6 +137,7 @@ export type AgentEvent =
       kind: "plan";
       plan: AgentPlan;
       verification: string[] | null;
+      lessonChecks?: { lessonId: string; text: string; command: string[] }[];
       limits: AgentLimits;
       cloud: AgentCloudScope | null;
       mcpTools: McpToolView[];

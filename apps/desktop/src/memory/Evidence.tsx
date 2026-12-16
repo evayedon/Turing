@@ -43,9 +43,25 @@ export function Evidence({
           {record.verification && (
             <>
               <p>
-                {record.verification.command || "Verification"} ·{" "}
-                {record.verification.result?.status ?? "No result"}
+                {record.verification.checks?.length
+                  ? "Verification"
+                  : record.verification.command || "Verification"}{" "}
+                · {record.verification.result?.status ?? "No result"}
               </p>
+              {record.verification.checks?.map((check, index) => (
+                <p key={index}>
+                  <code>{check.command}</code> ·{" "}
+                  {check.cancelled
+                    ? "Cancelled"
+                    : check.timedOut
+                      ? "Timed out"
+                      : check.exitCode === 0
+                        ? "Passed"
+                        : check.exitCode === null
+                          ? "Failed"
+                          : `Exit ${check.exitCode}`}
+                </p>
+              ))}
               {record.verification.rejected.length > 0 && (
                 <p>
                   Declined steps · {record.verification.rejected.join(", ")}

@@ -18,6 +18,7 @@ struct Stub {
     cancelled: Arc<AtomicBool>,
     dirty: HashSet<String>,
     verification: Option<Vec<String>>,
+    additional: Vec<Vec<String>>,
     network: bool,
     approve_cloud: bool,
     approve_plan: bool,
@@ -42,6 +43,7 @@ impl Default for Stub {
             cancelled: Arc::default(),
             dirty: HashSet::new(),
             verification: None,
+            additional: vec![],
             network: false,
             approve_cloud: true,
             approve_plan: true,
@@ -90,6 +92,7 @@ impl Host for Stub {
     }
     fn plan_adjustments(&self) -> Result<PlanAdjustments, AgentError> {
         Ok(PlanAdjustments {
+            additional_verification: self.additional.clone(),
             verification: self.verification.clone(),
             allow_network: self.network,
         })
@@ -107,7 +110,7 @@ impl Approver for Stub {
     fn plan(
         &self,
         _: &PlanView,
-        verification: Option<&[String]>,
+        verification: &[Vec<String>],
         sandbox: &SandboxView,
         network: bool,
         _: &Limits,
@@ -116,7 +119,7 @@ impl Approver for Stub {
     ) -> bool {
         *self.planned_mcp.lock().unwrap() = mcp.to_vec();
         *self.planned.lock().unwrap() = Some((
-            verification.map(<[_]>::to_vec),
+            verification.first().cloned(),
             sandbox.label.clone(),
             network,
         ));
@@ -254,6 +257,10 @@ impl Fixture {
     /// Binds a memory to this workspace with the given lessons (text, scoped paths) and
     /// sets the task's initial section, built the way `agent_start` builds it.
     fn bind_memory(&self, lessons: &[(&str, &[&str])]) -> Vec<Uuid> {
+        self.bind_lessons(lessons, None)
+    }
+
+    fn bind_lessons(&self, lessons: &[(&str, &[&str])], command: Option<Vec<String>>) -> Vec<Uuid> {
         use crate::memory::{
             model::{Lesson, LessonKind, LessonSource, LessonStatus, Scope},
             store::{Actor, MemoryStore},
@@ -269,8 +276,13 @@ impl Fixture {
         let mut ids = Vec::new();
         for (version, (text, paths)) in lessons.iter().enumerate() {
             let lesson = Lesson {
+                command: command.clone(),
                 id: Uuid::new_v4(),
-                kind: LessonKind::Rule,
+                kind: if command.is_some() {
+                    LessonKind::Check
+                } else {
+                    LessonKind::Rule
+                },
                 text: (*text).into(),
                 scope: Scope {
                     paths: paths.iter().map(|p| (*p).into()).collect(),
@@ -2266,4 +2278,92 @@ fn followup_lessons_are_not_credited_when_no_request_carries_them() {
     let events = stub.events();
     assert_eq!(review(&events)["reason"]["kind"], "limit");
     assert_eq!(review(&events)["memory"]["lessonIds"], json!([ids[0]]));
+}
+
+#[test]
+fn check_lessons_match_plan_paths_but_never_authorize_a_run() {
+    let fixture = Fixture::new(&[("src/a.rs", "a\n")]);
+    let ids = fixture.bind_lessons(
+        &[("Exercise the parser", &["src"]), ("Other", &["docs"])],
+        Some(argv(&["cargo", "test"])),
+    );
+    let stub = Stub::default();
+    let mut verifier = FakeVerifier::new(true, &[]);
+    let proposal = one(
+        "submit_plan",
+        json!({"summary":"s","steps":["s"],"files":["src/a.rs"]}),
+    );
+    let (result, _) = fixture.run(
+        vec![proposal, one("run_tests", json!({})), finish()],
+        &stub,
+        &mut verifier,
+    );
+    assert_eq!(result, Ok(()));
+    let events = stub.events();
+    assert_eq!(
+        of_kind(&events, "plan")[0]["lessonChecks"],
+        json!([{"lessonId":ids[0],"text":"Exercise the parser","command":["cargo","test"]}])
+    );
+    assert!(verifier.runs().is_empty());
+    assert_review(&events, ReviewReason::Finished, Verification::NoCommand);
+}
+
+#[test]
+fn checks_run_in_order_and_a_later_success_does_not_hide_a_failure() {
+    let fixture = Fixture::new(&[("a.txt", "a\n")]);
+    let stub = Stub {
+        additional: vec![argv(&["cargo", "test"])],
+        ..Stub::tests(&["pnpm", "test"])
+    };
+    let mut verifier = FakeVerifier::new(false, &[Some(2), Some(0)]);
+    let (result, _) = fixture.run(
+        vec![
+            plan(None),
+            one("edit_file", json!({"path":"a.txt","old":"a","new":"b"})),
+            finish(),
+        ],
+        &stub,
+        &mut verifier,
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(
+        verifier.runs(),
+        vec![
+            (argv(&["pnpm", "test"]), true),
+            (argv(&["cargo", "test"]), true)
+        ]
+    );
+    assert_eq!(
+        stub.prompts(),
+        [AskReason::UnsandboxedTests, AskReason::UnsandboxedTests]
+    );
+    assert_review(
+        &stub.events(),
+        ReviewReason::Finished,
+        Verification::Failed {
+            exit_code: Some(2),
+            timed_out: false,
+        },
+    );
+}
+
+#[test]
+fn unsafe_or_excess_adjustments_stop_before_any_approval_or_probe() {
+    for additional in [
+        vec![argv(&["bash", "-c", "echo hi"])],
+        vec![argv(&["npm", "install"])],
+        vec![argv(&["cargo", "test"]); 6],
+    ] {
+        let fixture = Fixture::new(&[]);
+        let stub = Stub {
+            additional,
+            ..Stub::tests(&["cargo", "test"])
+        };
+        let mut verifier = FakeVerifier::new(true, &[]);
+        assert_eq!(
+            fixture.run(vec![plan(None)], &stub, &mut verifier).0,
+            Err(AgentError::InvalidRequest)
+        );
+        assert!(verifier.prepared.is_none() && stub.planned.lock().unwrap().is_none());
+    }
 }

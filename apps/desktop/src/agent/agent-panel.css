@@ -282,3 +282,53 @@
   padding: var(--nebula-s2);
   font: inherit;
 }
+
+.verification-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-top: 1px solid var(--nebula-border);
+  padding-top: var(--nebula-s3);
+}
+.verification-heading span,
+.plan-check small {
+  font-size: var(--nebula-xs);
+  color: var(--nebula-muted);
+}
+.plan-check {
+  display: grid;
+  gap: var(--nebula-s2);
+  padding: var(--nebula-s2);
+  min-width: 0;
+  border-inline-start: 2px solid var(--nebula-accent);
+  background: var(--nebula-raised);
+  overflow-wrap: anywhere;
+}
+.plan-check label {
+  display: flex;
+  gap: var(--nebula-s1);
+  align-items: center;
+  color: var(--nebula-accent);
+  cursor: pointer;
+}
+.plan-check input {
+  accent-color: var(--nebula-accent);
+}
+.plan-check:has(input:not(:checked)) {
+  border-color: var(--nebula-border);
+  color: var(--nebula-muted);
+}
+.agent-plan .plan-check textarea {
+  background: var(--nebula-canvas);
+  font: var(--nebula-sm)/1.5 var(--nebula-mono);
+  border-radius: var(--nebula-radius);
+}
+.plan-check textarea:disabled {
+  color: var(--nebula-muted);
+}
+.agent-plan .add-plan-check {
+  background: transparent;
+  color: var(--nebula-accent);
+  justify-self: start;
+  cursor: pointer;
+}

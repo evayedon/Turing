@@ -598,7 +598,7 @@ fn review_file(
     let protected = policy::decide(
         policy::Phase::Planning,
         &policy::Scope {
-            tests: None,
+            tests: &[],
             sandboxed: false,
         },
         &policy::Action::Read {
@@ -872,6 +872,7 @@ mod tests {
         service.detach();
         assert_eq!(
             job.session.submit_plan(PlanAdjustments {
+                additional_verification: vec![],
                 verification: None,
                 allow_network: false
             }),

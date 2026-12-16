@@ -1,3 +1,4 @@
+import { CheckEditor } from "./CheckEditor";
 import { Evidence } from "./Evidence";
 import type { MemoryProposal, MemoryView } from "@turing/contracts";
 import { TriangleAlert } from "lucide-react";
@@ -50,6 +51,9 @@ function Proposal({
   act: Act;
 }) {
   const id = useId();
+  const suggested =
+    "lesson" in proposal.change ? proposal.change.lesson.command : undefined;
+  const [command, setCommand] = useState(suggested?.join("\n") ?? "");
   const [edit, setEdit] = useState<string>();
   const approve = (edited: string | undefined) =>
     void act(
@@ -62,7 +66,13 @@ function Proposal({
             ? null
             : "brief" in proposal.change
               ? { brief: { ...proposal.change.brief, text: edited } }
-              : { lesson: { ...proposal.change.lesson, text: edited } },
+              : {
+                  lesson: {
+                    ...proposal.change.lesson,
+                    text: edited,
+                    ...(suggested ? { command: command.split("\n") } : {}),
+                  },
+                },
         ),
       "Proposal approved.",
     );
@@ -106,6 +116,16 @@ function Proposal({
           />
         </>
       )}
+      {suggested &&
+        (edit === undefined ? (
+          <section className="proposed-check">
+            <strong>Suggested check</strong>
+            <pre>{JSON.stringify(suggested)}</pre>
+            <small>Requires plan approval on every task.</small>
+          </section>
+        ) : (
+          <CheckEditor value={command} onChange={setCommand} />
+        ))}
       <div className="memory-actions">
         {edit === undefined ? (
           <>
@@ -129,6 +149,7 @@ function Proposal({
             <button
               className="quiet-button"
               type="button"
+              disabled={!!suggested && !command.trim()}
               onClick={() => approve(edit)}
             >
               Approve edited
@@ -136,7 +157,10 @@ function Proposal({
             <button
               className="quiet-button"
               type="button"
-              onClick={() => setEdit(undefined)}
+              onClick={() => {
+                setCommand(suggested?.join("\n") ?? "");
+                setEdit(undefined);
+              }}
             >
               Cancel edit
             </button>

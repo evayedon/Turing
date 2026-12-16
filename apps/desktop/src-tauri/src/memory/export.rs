@@ -131,6 +131,7 @@ mod tests {
 
     fn lesson(kind: LessonKind, text: &str, status: LessonStatus) -> Lesson {
         Lesson {
+            command: None,
             id: Uuid::new_v4(),
             kind,
             text: text.into(),

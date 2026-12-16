@@ -40,6 +40,7 @@ impl Host for Panel {
     }
     fn plan_adjustments(&self) -> Result<PlanAdjustments, AgentError> {
         Ok(PlanAdjustments {
+            additional_verification: vec![],
             verification: Some(vec!["node".into(), "check.js".into()]),
             allow_network: false,
         })
@@ -56,7 +57,7 @@ impl Approver for Panel {
     fn plan(
         &self,
         _: &PlanView,
-        verification: Option<&[String]>,
+        verification: &[Vec<String>],
         sandbox: &SandboxView,
         network: bool,
         _: &Limits,
@@ -64,7 +65,7 @@ impl Approver for Panel {
         _: &[crate::agent::mcp::McpToolView],
     ) -> bool {
         assert!(sandbox.label.starts_with("Tests run "), "{}", sandbox.label);
-        assert_eq!(verification.unwrap(), ["node", "check.js"]);
+        assert_eq!(verification[0], ["node", "check.js"]);
         assert!(!network);
         !self.deny_plan
     }

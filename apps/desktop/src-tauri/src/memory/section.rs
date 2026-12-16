@@ -30,25 +30,7 @@ pub struct MemorySection {
     pub lesson_ids: Vec<Uuid>,
 }
 
-pub fn build(input: &SectionInput, version: u64) -> MemorySection {
-    let mut text = String::from(MEMORY_HEADER);
-    let mut lesson_ids = Vec::new();
-    // Whole pieces only; the first one that does not fit ends the section so
-    // the ranking stays honest.
-    let fits = |text: &mut String, piece: String| {
-        let ok = text.len() + piece.len() <= MAX_SECTION_BYTES;
-        if ok {
-            text.push_str(&piece);
-        }
-        ok
-    };
-    let mut open = true;
-    for (section, body) in &input.brief.sections {
-        if open && !body.trim().is_empty() {
-            open = fits(&mut text, format!("\n\n## {section:?}\n{body}"));
-        }
-    }
-
+pub(super) fn ranked<'a>(input: &SectionInput<'a>) -> Vec<(usize, &'a Lesson)> {
     let mut texts: Option<Vec<String>> = None;
     let mut ranked: Vec<(usize, &Lesson)> = Vec::new();
     for l in input
@@ -94,8 +76,30 @@ pub fn build(input: &SectionInput, version: u64) -> MemorySection {
             .then(b.updated.cmp(&a.updated))
             .then(a.id.cmp(&b.id))
     });
+    ranked
+}
+
+pub fn build(input: &SectionInput, version: u64) -> MemorySection {
+    let mut text = String::from(MEMORY_HEADER);
+    let mut lesson_ids = Vec::new();
+    // Whole pieces only; the first one that does not fit ends the section so
+    // the ranking stays honest.
+    let fits = |text: &mut String, piece: String| {
+        let ok = text.len() + piece.len() <= MAX_SECTION_BYTES;
+        if ok {
+            text.push_str(&piece);
+        }
+        ok
+    };
+    let mut open = true;
+    for (section, body) in &input.brief.sections {
+        if open && !body.trim().is_empty() {
+            open = fits(&mut text, format!("\n\n## {section:?}\n{body}"));
+        }
+    }
+
     if open {
-        for (_, l) in ranked {
+        for (_, l) in ranked(input) {
             if !fits(&mut text, format!("\n- {}", l.text)) {
                 break;
             }
@@ -209,6 +213,7 @@ mod tests {
 
     fn lesson(n: u128, text: &str, paths: &[&str], symbols: &[&str]) -> Lesson {
         Lesson {
+            command: None,
             id: Uuid::from_u128(n),
             kind: LessonKind::Rule,
             text: text.into(),

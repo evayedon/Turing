@@ -162,10 +162,7 @@ impl Task<'_> {
                 self.authorize_action(phase, &Action::Delete { path: &path })?;
                 self.mutate(checkpoint, Mutation::Delete { path })?
             }
-            ToolArgs::RunTests(_) => {
-                let approved = self.verification.clone().unwrap_or_default();
-                self.execute_command(phase, &approved, true)?
-            }
+            ToolArgs::RunTests(_) => self.run_checks(phase, checkpoint)?,
             ToolArgs::RunCommand(args) => self.execute_command(phase, &args.argv, false)?,
             ToolArgs::Finish(args) => {
                 self.authorize_action(phase, &Action::Finish)?;
@@ -373,7 +370,7 @@ fn readable(path: &str) -> bool {
     policy::decide(
         Phase::Planning,
         &Scope {
-            tests: None,
+            tests: &[],
             sandboxed: false,
         },
         &Action::Read { path },
@@ -390,7 +387,7 @@ fn read_safe(
     let check = policy::decide(
         Phase::Planning,
         &Scope {
-            tests: None,
+            tests: &[],
             sandboxed: false,
         },
         &Action::Read { path },

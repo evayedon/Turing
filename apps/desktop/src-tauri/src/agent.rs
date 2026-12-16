@@ -66,6 +66,8 @@ pub(crate) enum AgentEvent {
     Plan {
         plan: PlanView,
         verification: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        lesson_checks: Vec<crate::memory::LessonCheck>,
         limits: Limits,
         cloud: Option<CloudScope>,
         mcp_tools: Vec<mcp::McpToolView>,
@@ -291,6 +293,8 @@ pub(crate) enum ReviewDecision {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PlanAdjustments {
     pub verification: Option<Vec<String>>,
+    #[serde(default)]
+    pub additional_verification: Vec<Vec<String>>,
     pub allow_network: bool,
 }
 
@@ -345,6 +349,11 @@ mod contract_tests {
                     files: vec![path.into()],
                 },
                 verification: Some(argv.clone()),
+                lesson_checks: vec![crate::memory::LessonCheck {
+                    lesson_id: uuid::Uuid::from_u128(1),
+                    text: "Run the parser suite".into(),
+                    command: vec!["cargo".into(), "test".into(), "parser".into()],
+                }],
                 limits: Limits::MAX,
                 cloud: None,
                 mcp_tools: vec![mcp::McpToolView {

@@ -59,7 +59,7 @@ pub(crate) trait Approver: Send + Sync {
     fn plan(
         &self,
         plan: &PlanView,
-        verification: Option<&[String]>,
+        verification: &[Vec<String>],
         sandbox: &SandboxView,
         network: bool,
         limits: &Limits,
@@ -161,6 +161,8 @@ impl Verifier for ArgvVerifier {
         network: bool,
         record: &mut dyn FnMut(&Path) -> io::Result<()>,
     ) -> SandboxView {
+        // Switching executables must never reuse another program's sandbox or grants.
+        self.sandbox = None;
         self.network = network;
         let unavailable = |label: &str| SandboxView {
             sandboxed: false,
@@ -253,7 +255,9 @@ struct Task<'a> {
     tool_calls: u32,
     messages: Vec<Value>,
     sources: Vec<Source>,
-    verification: Option<Vec<String>>,
+    verification: Vec<Vec<String>>,
+    prepared_program: Option<String>,
+    check_results: Vec<Value>,
     network: bool,
     sandboxed: bool,
     latest_test: Option<ArgvOutcome>,
@@ -324,7 +328,9 @@ pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
         tool_calls: 0,
         messages,
         sources: vec![],
-        verification: None,
+        verification: vec![],
+        prepared_program: None,
+        check_results: vec![],
         network: false,
         sandboxed: false,
         latest_test: None,
@@ -433,7 +439,8 @@ impl Task<'_> {
             cloud: self.ctx.endpoint.is_cloud(),
             verification: json!({
             "startHead":self.start_head,
-            "command": self.verification.as_ref().map(|a|excerpt(&a.join(" "),512)),
+            "command": self.verification.first().map(|a|excerpt(&a.join(" "),512)),
+            "checks":self.check_results,
             "result":review.map(|v|&v.verification),
             "reason":review.map(|v|&v.reason),
             "rejected":rejected,
@@ -692,7 +699,7 @@ impl Task<'_> {
         plan: tools::PlanArgs,
     ) -> Result<(), AgentError> {
         self.limits = self.limits.within(plan.limits.as_ref());
-        self.verification = plan.verification.or_else(|| {
+        let verification = plan.verification.or_else(|| {
             self.registry().ok().and_then(|registry| {
                 registry
                     .authorize(self.ctx.owner, self.ctx.workspace_id)
@@ -706,21 +713,30 @@ impl Task<'_> {
             steps: plan.steps,
             files: plan.files,
         };
+        let lesson_checks = self.lesson_checks(&planned_files).unwrap_or_default();
         self.emit(AgentEvent::Plan {
             plan: plan.clone(),
-            verification: self.verification.clone(),
+            verification,
+            lesson_checks,
             limits: self.limits,
             cloud: self.ctx.cloud.clone(),
             mcp_tools: self.mcp.tools.clone(),
         })?;
         let adjustments = self.ctx.host.plan_adjustments()?;
         self.check().map_err(phase_error)?;
-        if adjustments.verification.as_deref().is_some_and(|argv| {
-            !tools::valid_argv(argv) || policy::ordinary_verification(argv).is_err()
-        }) {
+        let commands: Vec<_> = adjustments
+            .verification
+            .into_iter()
+            .chain(adjustments.additional_verification)
+            .collect();
+        if commands.len() > 6
+            || commands.iter().any(|argv| {
+                !tools::valid_argv(argv) || policy::ordinary_verification(argv).is_err()
+            })
+        {
             return Err(AgentError::InvalidRequest);
         }
-        self.verification = adjustments.verification;
+        self.verification = commands;
         self.network = adjustments.allow_network;
         let (identity, display) = {
             let registry = self.registry().map_err(|_| AgentError::WorkspaceDenied)?;
@@ -731,13 +747,20 @@ impl Task<'_> {
         let mut checkpoint =
             Checkpoint::create(self.ctx.app_data, self.ctx.task_id, identity, display)
                 .map_err(|_| AgentError::CheckpointIo)?;
-        let sandbox_preview = self
-            .ctx
-            .verifier
-            .preview(self.verification.as_deref(), self.network);
+        let first = self.verification.first().map(Vec::as_slice);
+        let mut sandbox_preview = self.ctx.verifier.preview(first, self.network);
+        if self.verification.len() > 1 {
+            let mut labels = vec![format!("1. {}", sandbox_preview.label)];
+            for (index, argv) in self.verification.iter().enumerate().skip(1) {
+                let view = self.ctx.verifier.preview(Some(argv), self.network);
+                sandbox_preview.sandboxed &= view.sandboxed;
+                labels.push(format!("{}. {}", index + 1, view.label));
+            }
+            sandbox_preview.label = labels.join("\n");
+        }
         if !self.ctx.approver.plan(
             &plan,
-            self.verification.as_deref(),
+            &self.verification,
             &sandbox_preview,
             self.network,
             &self.limits,
@@ -751,12 +774,10 @@ impl Task<'_> {
         let baseline = self.fingerprints();
         // Detect may run the selected executable with --version in the
         // workspace. The plan must already be approved before any launch.
-        let sandbox =
-            self.ctx
-                .verifier
-                .prepare(self.verification.as_deref(), self.network, &mut |path| {
-                    checkpoint.note_acl_grant(path)
-                });
+        self.prepared_program = first.and_then(|a| a.first()).cloned();
+        let sandbox = self.ctx.verifier.prepare(first, self.network, &mut |path| {
+            checkpoint.note_acl_grant(path)
+        });
         self.sandboxed = sandbox.sandboxed;
         let execution = async {
             self.emit(AgentEvent::Executing {
@@ -769,8 +790,14 @@ impl Task<'_> {
                 // Credited in `next_completion`, once the request carrying it is sent.
                 self.pending_memory = section.lesson_ids;
             }
+            // Preserve the original model payload for zero or one check.
+            let verification = if self.verification.len() > 1 {
+                json!(self.verification)
+            } else {
+                json!(self.verification.first())
+            };
             self.messages.push(json!({"role":"user","content":json!({
-                "status":"approved", "verification":self.verification, "network":self.network,
+                "status":"approved", "verification":verification, "network":self.network,
                 "instruction":"Execute the approved plan using tools."
             }).to_string()}));
             let PhaseEnd::Review(mut reason, summary) =
@@ -790,12 +817,11 @@ impl Task<'_> {
                     ReviewReason::Cancelled | ReviewReason::Failed { .. }
                 )
                 && self.check().is_ok()
+                && !self.verification.is_empty()
             {
-                if let Some(argv) = self.verification.clone() {
-                    let _ = self.execute_command(Phase::Executing, &argv, true);
-                    if self.ctx.host.cancelled() {
-                        reason = ReviewReason::Cancelled;
-                    }
+                let _ = self.run_checks(Phase::Executing, Some(&mut checkpoint));
+                if self.ctx.host.cancelled() {
+                    reason = ReviewReason::Cancelled;
                 }
             }
             checkpoint
@@ -867,6 +893,27 @@ impl Task<'_> {
         } else {
             Err(AgentError::RollbackIncomplete)
         }
+    }
+
+    fn lesson_checks(&self, files: &[String]) -> Option<Vec<crate::memory::LessonCheck>> {
+        let root = self.memory_root.as_ref()?;
+        let key = {
+            let r = self.registry().ok()?;
+            crate::drafts::approved(&r, self.ctx.owner, self.ctx.workspace_id)
+                .ok()?
+                .0
+        };
+        let store = crate::memory::for_workspace(self.ctx.app_data, &key)?;
+        if store.root != *root {
+            return None;
+        }
+        crate::memory::checks_for(&store, self.ctx.request, files, &|path| {
+            self.registry()
+                .ok()?
+                .read(self.ctx.owner, self.ctx.workspace_id, path)
+                .ok()
+                .map(|f| f.content)
+        })
     }
 
     /// Lessons scoped to the planned files that the model has not seen yet. A broken
@@ -952,7 +999,7 @@ impl Task<'_> {
                 .collect();
         }
         let verification = match (
-            self.verification.is_some(),
+            !self.verification.is_empty(),
             &self.latest_test,
             self.verify_pending,
         ) {
@@ -1005,7 +1052,7 @@ impl Task<'_> {
     /// The policy decision alone, without asking.
     fn decision(&self, phase: Phase, action: &Action<'_>) -> Decision {
         let scope = Scope {
-            tests: self.verification.as_deref(),
+            tests: &self.verification,
             sandboxed: self.sandboxed,
         };
         policy::decide(phase, &scope, action, &self.ctx.host.dirty())
@@ -1019,7 +1066,7 @@ impl Task<'_> {
     ) -> Result<(), ToolRefusal> {
         self.check().map_err(|_| ToolRefusal::Interrupted)?;
         let scope = Scope {
-            tests: self.verification.as_deref(),
+            tests: &self.verification,
             sandboxed: self.sandboxed,
         };
         let decide = || policy::decide(phase, &scope, action, &self.ctx.host.dirty());
@@ -1055,6 +1102,71 @@ impl Task<'_> {
                     _ => Err(ToolRefusal::ApprovalDeclined),
                 }
             }
+        }
+    }
+
+    /// Both run_tests and final verification use the same immutable approved list.
+    fn run_checks(
+        &mut self,
+        phase: Phase,
+        checkpoint: Option<&mut Checkpoint>,
+    ) -> Result<Value, ToolRefusal> {
+        let checkpoint = checkpoint.ok_or(policy::Denial::NotInPhase)?;
+        if self.verification.is_empty() {
+            return Err(policy::Denial::TestsNotApproved.into());
+        }
+        self.latest_test = None;
+        self.check_results.clear();
+        self.verify_pending = false;
+        let mut aggregate: Option<ArgvOutcome> = None;
+        let mut results = Vec::new();
+        for argv in self.verification.clone() {
+            self.check().map_err(|_| ToolRefusal::Interrupted)?;
+            if self.prepared_program.as_ref() != argv.first() {
+                let view = self.ctx.verifier.prepare(
+                    self.git_warnings.is_empty().then_some(argv.as_slice()),
+                    self.network,
+                    &mut |path| checkpoint.note_acl_grant(path),
+                );
+                self.sandboxed = view.sandboxed && self.git_warnings.is_empty();
+                self.prepared_program = argv.first().cloned();
+            }
+            let mut result = self.execute_command(phase, &argv, true).inspect_err(|_| {
+                self.latest_test = None;
+            })?;
+            let outcome = self.latest_test.take().ok_or(ToolRefusal::Interrupted)?;
+            let cancelled = outcome.cancelled;
+            self.check_results.push(json!({
+                "command":crate::memory::store::learning::excerpt(&argv.join(" "),512),
+                "exitCode":outcome.exit_code,"timedOut":outcome.timed_out,"cancelled":cancelled
+            }));
+            let sandboxed = outcome.sandboxed && aggregate.as_ref().is_none_or(|old| old.sandboxed);
+            // A later success cannot mask an earlier failure.
+            if cancelled
+                || aggregate
+                    .as_ref()
+                    .is_none_or(|old| old.exit_code == Some(0) && !old.timed_out)
+            {
+                aggregate = Some(outcome);
+            }
+            if let Some(summary) = &mut aggregate {
+                summary.sandboxed = sandboxed;
+            }
+            if self.verification.len() > 1 {
+                for key in ["stdout", "stderr"] {
+                    result[key] = json!(tail(result[key].as_str().unwrap_or(""), 1024));
+                }
+            }
+            results.push(result);
+            if cancelled {
+                break;
+            }
+        }
+        self.latest_test = aggregate;
+        if self.verification.len() == 1 {
+            results.into_iter().next().ok_or(ToolRefusal::Interrupted)
+        } else {
+            Ok(json!({"checks":results}))
         }
     }
 

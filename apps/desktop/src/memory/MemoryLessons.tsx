@@ -1,3 +1,4 @@
+import { CheckEditor } from "./CheckEditor";
 import { Evidence } from "./Evidence";
 import type {
   Lesson,
@@ -98,6 +99,8 @@ function LessonRow({
 }) {
   const id = useId();
   const field = useRef<HTMLTextAreaElement>(null);
+  const [command, setCommand] = useState(lesson.command?.join("\n") ?? "");
+  const [check, setCheck] = useState(lesson.kind === "check");
   const [text, setText] = useState(lesson.text);
   const [paths, setPaths] = useState(lesson.scope.paths.join(", "));
   const [symbols, setSymbols] = useState(lesson.scope.symbols.join(", "));
@@ -155,14 +158,30 @@ function LessonRow({
         value={symbols}
         onChange={(event) => setSymbols(event.target.value)}
       />
+      <label>
+        <input
+          type="checkbox"
+          checked={check}
+          onChange={(e) => setCheck(e.currentTarget.checked)}
+        />{" "}
+        Suggest a verification check
+      </label>
+      {check && <CheckEditor value={command} onChange={setCommand} />}
       <div className="memory-actions">
         <button
+          disabled={check && !command.trim()}
           className="quiet-button"
           type="button"
           onClick={() =>
             save(
               {
                 ...lesson,
+                kind: check
+                  ? "check"
+                  : lesson.kind === "check"
+                    ? "rule"
+                    : lesson.kind,
+                command: check ? command.split("\n") : undefined,
                 text,
                 scope: { paths: list(paths), symbols: list(symbols) },
               },

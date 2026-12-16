@@ -267,6 +267,7 @@ pub(super) fn parse(file: &str, text: &str) -> Vec<Proposal> {
             }
             flags.extend(scope_flags.clone());
             let lesson = Lesson {
+                command: None,
                 id: Uuid::new_v4(),
                 kind: LessonKind::Rule,
                 text,

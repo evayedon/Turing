@@ -124,7 +124,7 @@ pub(crate) fn execution_tools() -> Value {
         tool("write_file", "Write a whole workspace text file.", json!({"path": string_schema(PATH_BYTES), "text": string_schema(TEXT_BYTES)}), &["path", "text"]),
         tool("rename_path", "Rename a workspace path, subject to developer approval.", json!({"from": string_schema(PATH_BYTES), "to": string_schema(PATH_BYTES)}), &["from", "to"]),
         tool("delete_path", "Delete a workspace file, subject to developer approval.", json!({"path": string_schema(PATH_BYTES)}), &["path"]),
-        tool("run_tests", "Run the developer-approved verification command.", json!({}), &[]),
+        tool("run_tests", "Run all developer-approved verification commands in order.", json!({}), &[]),
         tool("run_command", "Request approval to run a command as an argv array.", json!({"argv": argv_schema()}), &["argv"]),
         tool("finish", "End execution with a factual summary and leave changes for review.", json!({"summary": string_schema(SUMMARY_CHARS)}), &["summary"]),
     ]);
