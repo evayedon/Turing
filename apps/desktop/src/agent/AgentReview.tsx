@@ -76,15 +76,18 @@ export function AgentReview({
   workspaceId: string;
   review: Review;
   openLesson?: (id: string) => void;
-  onDecide: (decision: AgentReviewDecision) => Promise<void>;
+  onDecide: (decision: AgentReviewDecision, teaching?: string) => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
+  const [teach, setTeach] = useState(false);
+  const [note, setNote] = useState("");
   async function decide(decision: AgentReviewDecision) {
     setBusy(true);
     setError(false);
     try {
-      await onDecide(decision);
+      if (teach) await onDecide(decision, note.trim());
+      else await onDecide(decision);
     } catch {
       setError(true);
       setBusy(false);
@@ -106,6 +109,36 @@ export function AgentReview({
       <p>
         <strong>{verificationText(review.verification)}</strong>
       </p>
+      {review.memory && (
+        <div className="teach-review">
+          <button
+            type="button"
+            className="quiet-button"
+            aria-expanded={teach}
+            disabled={busy}
+            onClick={() => setTeach(!teach)}
+          >
+            Teach Turing
+          </button>
+          {teach && (
+            <label>
+              What should change next time?
+              <textarea
+                rows={3}
+                maxLength={512}
+                value={note}
+                onChange={(event) => setNote(event.target.value)}
+                placeholder="Explain a rejected step or correction (optional)"
+                disabled={busy}
+              />
+              <small>
+                After Keep or Roll back, Turing can draft a lesson if learning
+                is on. You review it before it takes effect.
+              </small>
+            </label>
+          )}
+        </div>
+      )}
       {review.sandboxed !== null && (
         <p>
           {review.sandboxed ? "Tests ran sandboxed" : "Tests ran unsandboxed"}

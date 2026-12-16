@@ -184,6 +184,16 @@ pub(crate) fn root_commit(root: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The commit at task start. The workspace may also contain local edits.
+pub(crate) fn replay_head(root: &Path) -> Option<String> {
+    let output = run_git(root, &["rev-parse", "--verify", "HEAD"]).ok()?;
+    let oid = std::str::from_utf8(&output.stdout).ok()?.trim();
+    (output.status.success()
+        && matches!(oid.len(), 40 | 64)
+        && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then(|| oid.to_owned())
+}
+
 fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
     Command::new("git")
         .arg("-C")

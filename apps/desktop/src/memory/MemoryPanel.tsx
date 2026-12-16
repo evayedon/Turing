@@ -11,6 +11,9 @@ import { memoryChanged } from "./memory-events";
 import { memory } from "./memory-ipc";
 import "./memory-panel.css";
 
+function destination(focus?: LessonFocus): Tab {
+  return focus?.id === "proposals" ? "Proposals" : focus ? "Lessons" : "Brief";
+}
 const tabs = ["Brief", "Lessons", "Proposals", "History"] as const;
 type Tab = (typeof tabs)[number];
 
@@ -75,11 +78,11 @@ function BoundMemory({
   const id = useId();
   const [view, setView] = useState<MemoryView>();
   const latest = useRef<MemoryView>(undefined);
-  const [active, setActive] = useState<Tab>(focusLesson ? "Lessons" : "Brief");
+  const [active, setActive] = useState<Tab>(destination(focusLesson));
   const [shownNonce, setShownNonce] = useState(focusLesson?.nonce);
   if (focusLesson?.nonce !== shownNonce) {
     setShownNonce(focusLesson?.nonce);
-    if (focusLesson) setActive("Lessons");
+    if (focusLesson) setActive(destination(focusLesson));
   }
   const [history, setHistory] = useState<MemoryLogEntry[]>([]);
   const [busy, setBusy] = useState(false);
@@ -115,6 +118,12 @@ function BoundMemory({
     };
   }, [active, workspaceId, view?.status, view?.version]);
 
+  useEffect(() => {
+    const refresh = () =>
+      void reload().catch(() => setStatus("Could not refresh memory."));
+    window.addEventListener("turing:learned", refresh);
+    return () => window.removeEventListener("turing:learned", refresh);
+  }, [reload]);
   const act: Act = async (call, done) => {
     setBusy(true);
     setStatus("");
@@ -226,6 +235,29 @@ function BoundMemory({
 
   return (
     <div className="memory-panel" aria-busy={busy}>
+      {view.status === "bound" && (
+        <label className="learning-switch">
+          <input
+            type="checkbox"
+            checked={view.learning !== false}
+            disabled={busy}
+            onChange={(event) => {
+              const on = event.currentTarget.checked;
+              void act(
+                () => memory.learning(workspaceId, on),
+                on ? "Learning enabled." : "Learning paused.",
+              );
+            }}
+          />
+          <span>
+            Learn from outcomes
+            <small>
+              Adjust lesson weights and draft proposals for review. Task
+              evidence stays on this device unless you approve sharing.
+            </small>
+          </span>
+        </label>
+      )}
       <div className="extensions-tabs" role="tablist" aria-label="Memory">
         {tabs.map((tab, index) => (
           <button

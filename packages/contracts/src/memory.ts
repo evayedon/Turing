@@ -52,7 +52,8 @@ export interface MemoryProposal {
   created: number;
 }
 
-export type MemoryActor = "developer" | "proposal" | "import" | "restore";
+export type MemoryActor =
+  "outcome" | "developer" | "proposal" | "import" | "restore";
 
 export interface MemoryLogEntry {
   version: number;
@@ -71,6 +72,7 @@ export interface MemoryOffer {
 }
 
 export interface MemoryView {
+  learning?: boolean;
   /** "offer": a memory of the same Git project exists; nothing is bound yet. */
   status: "bound" | "offer" | "none";
   version: number;
@@ -81,4 +83,28 @@ export interface MemoryView {
   boundFolders: number;
   /** The oldest version a restore can still return to. */
   historyFrom: number | null;
+}
+
+/** Read-only excerpts from the caller's bound project. */
+export interface LearningEvidence {
+  id: string;
+  at: number;
+  outcome: string;
+  request: string;
+  plan: string;
+  correction: string | null;
+  model: string;
+  files: {
+    path: string;
+    before?: string;
+    after?: string;
+    edited: boolean;
+    change: string;
+  }[];
+  verification: {
+    command: string | null;
+    result: { status: string } | null;
+    startHead?: string | null;
+    rejected: string[];
+  } | null;
 }

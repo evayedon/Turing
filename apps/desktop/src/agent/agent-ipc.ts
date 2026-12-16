@@ -32,8 +32,12 @@ export function stopAgent(taskId: string) {
 export function reportDirtyFiles(taskId: string, paths: string[]) {
   return invoke<void>("agent_dirty_files", { taskId, paths });
 }
-export function reviewAgent(taskId: string, decision: AgentReviewDecision) {
-  return invoke<void>("agent_review", { taskId, decision });
+export function reviewAgent(
+  taskId: string,
+  decision: AgentReviewDecision,
+  teaching?: string,
+) {
+  return invoke<void>("agent_review", { taskId, decision, teaching });
 }
 export function agentReviewFile(taskId: string, relativePath: string) {
   return invoke<AgentReviewFile>("agent_review_file", { taskId, relativePath });

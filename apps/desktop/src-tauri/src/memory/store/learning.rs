@@ -1,0 +1,397 @@
+//! Outcome evidence stays in the bound memory, never in a checkout.
+use super::*;
+use crate::memory::model::LessonStatus;
+use crate::memory::section::{path_matches, whole_word};
+use serde_json::json;
+
+const TASK_LIMIT: usize = 128;
+const RECORD_LIMIT: usize = 96 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Evidence {
+    pub id: Uuid,
+    pub model: String,
+    pub cloud: bool,
+    pub outcome: String,
+    pub request: String,
+    pub plan: String,
+    pub files: Vec<Value>,
+    pub verification: Value,
+    pub lesson_ids: Vec<Uuid>,
+    pub brief_version: u64,
+    pub correction: Option<String>,
+    pub at: u64,
+    #[serde(default)]
+    pub vote: Option<bool>,
+    #[serde(default)]
+    pub drafted: bool,
+}
+
+pub(crate) fn excerpt(text: &str, limit: usize) -> String {
+    if crate::workspace::ask::excluded_content(text) {
+        return "[redacted]".into();
+    }
+    crate::agent::task::redact_output(&text[..text.floor_char_boundary(limit.min(text.len()))])
+}
+
+fn applies(l: &Lesson, files: &[Value]) -> bool {
+    let scope = &l.scope;
+    (scope.paths.is_empty() && scope.symbols.is_empty())
+        || files.iter().any(|file| {
+            scope
+                .paths
+                .iter()
+                .any(|p| path_matches(p, file["path"].as_str().unwrap_or("")))
+                || scope.symbols.iter().any(|s| {
+                    ["before", "after"]
+                        .iter()
+                        .any(|k| whole_word(file[*k].as_str().unwrap_or(""), s))
+                })
+        })
+}
+
+impl MemoryStore {
+    pub(crate) fn learning(&self) -> Result<bool> {
+        Ok(read_json(&self.root.join("learning.json"))?.unwrap_or(true))
+    }
+    pub(crate) fn set_learning(&self, on: bool) -> Result<()> {
+        let _lock = guard();
+        self.reconcile()?;
+        write_json(&self.root, "learning.json", &on)
+    }
+    fn adjust(&self, e: &Evidence, delta: i32, scoped: bool) -> Result<()> {
+        let affected: Vec<_> = e
+            .files
+            .iter()
+            .filter(|file| e.outcome != "keptAfterEdits" || file["edited"] == true)
+            .cloned()
+            .collect();
+        for mut l in self.lessons()? {
+            if l.status != LessonStatus::Active
+                || !e.lesson_ids.contains(&l.id)
+                || (scoped && !applies(&l, &affected))
+            {
+                continue;
+            }
+            let next = l.weight.saturating_add(delta).clamp(-3, 3);
+            if l.weight == next {
+                continue;
+            }
+            l.weight = next;
+            if next <= -2 {
+                l.status = LessonStatus::Demoted;
+            }
+            l.updated = now();
+            self.save_lesson_locked(self.version()?, &l, Actor::Outcome)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn record_task(&self, e: &Evidence) -> Result<()> {
+        let _lock = guard();
+        self.reconcile()?;
+        let dir = self.root.join("tasks");
+        private_dir(&dir).map_err(|_| MemoryError::Io)?;
+        let name = format!("{}.json", e.id);
+        if dir.join(&name).try_exists().map_err(|_| MemoryError::Io)? {
+            return Err(MemoryError::Conflict);
+        }
+        let bytes = serde_json::to_vec(e).map_err(|_| MemoryError::InvalidInput)?;
+        if bytes.len() > RECORD_LIMIT {
+            return Err(MemoryError::TooLarge);
+        }
+        let mut records = Vec::new();
+        for entry in fs::read_dir(&dir).map_err(|_| MemoryError::Io)? {
+            let item = entry.map_err(|_| MemoryError::Io)?;
+            let path = item.path();
+            if path.extension().is_none_or(|x| x != "json") {
+                continue;
+            }
+            if !item.file_type().is_ok_and(|t| t.is_file()) {
+                return Err(MemoryError::InvalidInput);
+            }
+            records.push((
+                item.metadata()
+                    .and_then(|m| m.modified())
+                    .map_err(|_| MemoryError::Io)?,
+                path,
+            ));
+        }
+        if records.len() >= TASK_LIMIT {
+            let mut pinned = std::collections::HashSet::new();
+            for l in self.lessons()? {
+                pinned.extend(l.evidence)
+            }
+            for p in self.proposals()? {
+                if let ProposedChange::Lesson(l) = p.change {
+                    pinned.extend(l.evidence)
+                }
+            }
+            records.sort();
+            let path = records
+                .into_iter()
+                .map(|(_, p)| p)
+                .find(|p| {
+                    p.file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| !pinned.contains(s))
+                })
+                .ok_or(MemoryError::TooMany)?;
+            fs::remove_file(path).map_err(|_| MemoryError::Io)?;
+        }
+        atomic_write(&dir, &name, &bytes).map_err(|_| MemoryError::Io)?;
+        if self.learning()? {
+            if e.correction.is_some() {
+                self.adjust(e, -1, true)?
+            } else if e.outcome == "kept" {
+                self.adjust(e, 1, false)?
+            }
+        }
+        Ok(())
+    }
+
+    fn evidence(&self, id: Uuid, ask: bool) -> Result<(PathBuf, String, Evidence)> {
+        let dir = self.root.join(if ask { "turns" } else { "tasks" });
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return Err(MemoryError::NotFound);
+        }
+        let name = format!("{id}.json");
+        let path = dir.join(&name);
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= RECORD_LIMIT as u64)
+        {
+            return Err(MemoryError::NotFound);
+        }
+        let e: Evidence = read_json(&path)?.ok_or(MemoryError::NotFound)?;
+        if e.id != id {
+            return Err(MemoryError::InvalidInput);
+        }
+        Ok((dir, name, e))
+    }
+
+    pub(crate) fn inspect_evidence(&self, id: Uuid) -> Result<Evidence> {
+        let _lock = guard();
+        self.reconcile()?;
+        match self.evidence(id, false) {
+            Err(MemoryError::NotFound) => self.evidence(id, true),
+            other => other,
+        }
+        .map(|(_, _, e)| e)
+    }
+    pub(crate) fn feedback(
+        &self,
+        id: Uuid,
+        vote: Option<bool>,
+        note: &str,
+    ) -> Result<Option<Evidence>> {
+        let _lock = guard();
+        self.reconcile()?;
+        let (dir, name, mut e) = self.evidence(id, vote.is_some())?;
+        if !self.learning()? {
+            return Ok(None);
+        }
+        if let Some(v) = vote {
+            if e.vote != Some(v) {
+                let delta = if e.vote.is_none() { 1 } else { 2 };
+                e.vote = Some(v);
+                e.correction = (!v).then(|| excerpt(note, 1024));
+                write_json(&dir, &name, &e)?;
+                self.adjust(&e, if v { delta } else { -delta }, false)?;
+            }
+        }
+        Ok((e.correction.is_some() && !e.drafted).then_some(e))
+    }
+
+    pub(crate) fn finish_draft(&self, original: &Evidence, proposals: &[Proposal]) -> Result<()> {
+        let _lock = guard();
+        self.reconcile()?;
+        let (dir, name, mut e) = self.evidence(original.id, original.vote.is_some())?;
+        if !self.learning()? || e.drafted || e.vote != original.vote || e.at != original.at {
+            return Err(MemoryError::Conflict);
+        }
+        self.add_proposals_locked(proposals)?;
+        e.drafted = true;
+        write_json(&dir, &name, &e)
+    }
+
+    pub(super) fn log_dismissal(&self, id: Uuid) -> Result<()> {
+        let path = self.root.join("dismissed.json");
+        let mut entries: Vec<Value> = read_json(&path)?.unwrap_or_default();
+        let origin = self
+            .proposals()?
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or(MemoryError::NotFound)?
+            .origin;
+        entries.insert(0, json!({"id":id,"at":now(),"origin":origin}));
+        entries.truncate(500);
+        write_json(&self.root, "dismissed.json", &entries)
+    }
+}
+
+pub(crate) fn hunk(before: &str, after: &str) -> (String, String) {
+    let offset = before
+        .bytes()
+        .zip(after.bytes())
+        .take_while(|(a, b)| a == b)
+        .count()
+        .saturating_sub(128);
+    let start = before.floor_char_boundary(offset);
+    (
+        excerpt(&before[start..], 2048),
+        excerpt(&after[start..], 2048),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{
+        learn,
+        model::{LessonKind, Scope},
+        turns,
+    };
+
+    fn fixture() -> (tempfile::TempDir, MemoryStore, Evidence) {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            MemoryStore::open_with_log_cap(dir.path(), Uuid::new_v4(), LOG_CAP_BYTES).unwrap();
+        let l = Lesson {
+            id: Uuid::new_v4(),
+            kind: LessonKind::Fact,
+            text: "Use pnpm".into(),
+            source: LessonSource::Hand,
+            status: LessonStatus::Active,
+            weight: 0,
+            evidence: vec![],
+            scope: Scope {
+                paths: vec!["src".into()],
+                symbols: vec![],
+            },
+            created: 1,
+            updated: 1,
+        };
+        store.save_lesson(0, &l, Actor::Developer).unwrap();
+        let e = Evidence {
+            id: Uuid::new_v4(),
+            at: 1,
+            cloud: false,
+            model: String::new(),
+            outcome: "kept".into(),
+            request: "Fix tests".into(),
+            plan: String::new(),
+            verification: Value::Null,
+            files: vec![json!({"path":"src/test.ts"})],
+            lesson_ids: vec![l.id],
+            brief_version: 1,
+            correction: None,
+            vote: None,
+            drafted: false,
+        };
+        (dir, store, e)
+    }
+
+    #[test]
+    fn only_used_in_scope_corrections_demote_and_restore_reverses_them() {
+        let (_dir, s, mut e) = fixture();
+        s.record_task(&e).unwrap();
+        assert_eq!(s.record_task(&e), Err(MemoryError::Conflict));
+        assert_eq!(s.lessons().unwrap()[0].weight, 1);
+        e.outcome = "rolledBack".into();
+        e.correction = Some("Use yarn".into());
+        e.id = Uuid::new_v4();
+        e.files[0]["path"] = json!("docs/t.md");
+        s.record_task(&e).unwrap();
+        assert_eq!(s.lessons().unwrap()[0].weight, 1);
+        e.files[0]["path"] = json!("src/t.ts");
+        for _ in 0..3 {
+            e.id = Uuid::new_v4();
+            s.record_task(&e).unwrap();
+        }
+        assert_eq!(s.lessons().unwrap()[0].status, LessonStatus::Demoted);
+        assert_eq!(s.history().unwrap()[0].actor, Actor::Outcome);
+        s.restore(s.version().unwrap(), 2).unwrap();
+        assert_eq!(s.lessons().unwrap()[0].status, LessonStatus::Active);
+    }
+
+    #[test]
+    fn ratings_require_a_real_turn_and_never_double_count() {
+        let (_dir, s, e) = fixture();
+        assert!(matches!(
+            s.feedback(e.id, Some(false), ""),
+            Err(MemoryError::NotFound)
+        ));
+        turns::record_turn(&s, &e).unwrap();
+        s.set_learning(false).unwrap();
+        assert!(s.feedback(e.id, Some(false), "").unwrap().is_none());
+        assert_eq!(s.version(), Ok(1));
+        s.set_learning(true).unwrap();
+        for _ in 0..2 {
+            s.feedback(e.id, Some(true), "").unwrap();
+        }
+        assert_eq!(s.version(), Ok(2));
+        let evidence = s
+            .feedback(e.id, Some(false), "Wrong command")
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.lessons().unwrap()[0].weight, -1);
+        assert!(learn::payload(&evidence).contains("Wrong command"));
+        assert!(learn::parse(
+            &evidence,
+            r#"{"kind":"rule","text":"ok","scope":{"paths":["../x"],"symbols":[]}}"#
+        )
+        .is_err());
+        let proposals = learn::parse(
+            &evidence,
+            r#"{"kind":"correction","text":"Use yarn","scope":{"paths":["src"],"symbols":[]}}"#,
+        )
+        .unwrap();
+        s.finish_draft(&evidence, &proposals).unwrap();
+        assert_eq!(s.lessons().unwrap().len(), 1);
+        s.dismiss_proposal(proposals[0].id).unwrap();
+        assert_eq!(
+            s.finish_draft(&evidence, &proposals),
+            Err(MemoryError::Conflict)
+        );
+        assert!(s.feedback(e.id, Some(false), "").unwrap().is_none());
+        assert!(s.proposals().unwrap().is_empty());
+    }
+    #[test]
+    fn pruning_preserves_cited_tasks_and_refuses_oversized_records() {
+        let (_dir, s, mut e) = fixture();
+        let pinned = e.id;
+        s.record_task(&e).unwrap();
+        let mut lesson = s.lessons().unwrap().remove(0);
+        lesson.evidence.push(pinned.to_string());
+        s.save_lesson(s.version().unwrap(), &lesson, Actor::Developer)
+            .unwrap();
+        e.lesson_ids.clear();
+        for _ in 0..TASK_LIMIT {
+            e.id = Uuid::new_v4();
+            s.record_task(&e).unwrap();
+        }
+        assert!(s.inspect_evidence(pinned).is_ok());
+        assert_eq!(
+            fs::read_dir(s.root.join("tasks")).unwrap().count(),
+            TASK_LIMIT
+        );
+        e.id = Uuid::new_v4();
+        e.request = "x".repeat(RECORD_LIMIT);
+        assert_eq!(s.record_task(&e), Err(MemoryError::TooLarge));
+    }
+
+    #[test]
+    fn bounded_excerpt_retains_utf8_and_redacts_secrets() {
+        let pre = "界".repeat(1200);
+        let (before, after) = hunk(&format!("{pre}old"), &format!("{pre}new"));
+        assert!(before.ends_with("old") && after.ends_with("new"));
+        assert_eq!(excerpt("password=secret", 64), "[redacted]");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_evidence_is_denied() {
+        let (dir, s, e) = fixture();
+        std::os::unix::fs::symlink(dir.path(), s.root.join("tasks")).unwrap();
+        assert_eq!(s.record_task(&e), Err(MemoryError::Io));
+        assert!(!dir.path().join(format!("{}.json", e.id)).exists());
+    }
+}

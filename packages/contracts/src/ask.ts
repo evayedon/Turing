@@ -12,6 +12,7 @@ export interface AskRequest {
   modelId: AskModel["id"];
   question: string;
   conventions?: string;
+  retainHistory?: boolean;
   /** `http://<loopback>:<port>` of the local OpenAI-compatible server; Rust revalidates it. */
   localServer: string;
   /** Sent as the local request's `model` field when set (required by Ollama). */

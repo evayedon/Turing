@@ -1,4 +1,5 @@
 import { AgentPanel } from "../agent/AgentPanel";
+import { learnFrom } from "../memory/learn";
 import { UsedMemory } from "../memory/UsedMemory";
 import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
@@ -346,7 +347,15 @@ function AskModePanel({
     setLocalServer(next);
   }
 
-  function vote(turn: Turn, feedback: AskFeedback) {
+  function vote(turn: Turn, feedback: AskFeedback, note: string) {
+    if (retain && turn.result?.memory && turn.result.turnId) {
+      void learnFrom(
+        workspaceId,
+        turn.result.turnId,
+        feedback === "helpful",
+        note,
+      ).then((notice) => update(turn.id, () => ({ notice })));
+    }
     update(turn.id, () => ({ feedback }));
     if (retain)
       persist((current) => ({
@@ -397,6 +406,7 @@ function AskModePanel({
         workspaceId,
         modelId,
         question: trimmedQuestion,
+        ...(retain ? { retainHistory: true } : {}),
         localServer: localUrl,
         ...(localServer.model ? { localModel: localServer.model } : {}),
         ...(preferences.conventions
@@ -596,7 +606,8 @@ function AskModePanel({
                 latest={turn === latest}
                 workspaceId={workspaceId}
                 openLesson={openLesson}
-                vote={(feedback) => vote(turn, feedback)}
+                retain={retain}
+                vote={(feedback, note) => vote(turn, feedback, note)}
                 openSource={async (source) => {
                   const opened = await openSource(source);
                   update(turn.id, () => ({
@@ -776,6 +787,7 @@ function TurnView({
   latest,
   workspaceId,
   openLesson,
+  retain,
   vote,
   openSource,
 }: {
@@ -783,9 +795,11 @@ function TurnView({
   workspaceId: string;
   openLesson?: (id: string) => void;
   latest: boolean;
-  vote: (feedback: AskFeedback) => void;
+  retain: boolean;
+  vote: (feedback: AskFeedback, note: string) => void;
   openSource: (source: AskSource) => Promise<void>;
 }) {
+  const [reason, setReason] = useState("");
   const { result } = turn;
   const pending =
     !turn.answer && (turn.phase === "running" || turn.phase === "approval");
@@ -858,12 +872,24 @@ function TurnView({
                   {result.usage.outputTokens} output tokens (measured)
                 </p>
               )}
+              {retain && result.memory && (
+                <details className="teach-review">
+                  <summary>Explain a correction</summary>
+                  <textarea
+                    aria-label="Reason for an unhelpful rating"
+                    maxLength={512}
+                    value={reason}
+                    placeholder="Optional reason to include with a thumbs down"
+                    onChange={(e) => setReason(e.target.value)}
+                  />
+                </details>
+              )}
               <div className="ask-actions" aria-label="Answer feedback">
                 <button
                   type="button"
                   aria-label="Helpful"
                   aria-pressed={turn.feedback === "helpful"}
-                  onClick={() => vote("helpful")}
+                  onClick={() => vote("helpful", "")}
                 >
                   <ThumbsUp size={12} aria-hidden="true" />
                 </button>
@@ -871,13 +897,22 @@ function TurnView({
                   type="button"
                   aria-label="Unhelpful"
                   aria-pressed={turn.feedback === "unhelpful"}
-                  onClick={() => vote("unhelpful")}
+                  onClick={() => vote("unhelpful", reason.trim())}
                 >
                   <ThumbsDown size={12} aria-hidden="true" />
                 </button>
               </div>
               <div role="status" className="ask-source-notice">
-                {turn.notice}
+                {turn.notice}{" "}
+                {turn.notice === "Proposal ready." && openLesson && (
+                  <button
+                    type="button"
+                    className="quiet-button"
+                    onClick={() => openLesson("proposals")}
+                  >
+                    Review proposal
+                  </button>
+                )}
               </div>
             </section>
           )}

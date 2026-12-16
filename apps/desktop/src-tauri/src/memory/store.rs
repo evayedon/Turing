@@ -3,6 +3,7 @@
 //! Files live under `<app_local_data>/memory/<memory_id>/`: `brief.json`,
 //! `lessons/<id>.json`, `proposals/<id>.json`, `log.jsonl` and `version`.
 
+pub(crate) mod learning;
 use super::model::{validate_brief, validate_lesson, Brief, BriefSection, Lesson, LessonSource};
 use super::MemoryError;
 use crate::agent::checkpoint::atomic_write;
@@ -54,6 +55,7 @@ fn failpoint(_name: &'static str) -> Result<()> {
 #[serde(rename_all = "camelCase")]
 pub enum Actor {
     Developer,
+    Outcome,
     Proposal,
     Import,
     Restore,
@@ -103,6 +105,7 @@ pub(crate) struct Snapshot {
     pub(crate) lessons: Vec<Lesson>,
     pub(crate) proposals: Vec<Proposal>,
     /// Newest first.
+    pub(crate) learning: bool,
     pub(crate) history: Vec<LogEntry>,
 }
 
@@ -114,7 +117,7 @@ fn make_root(app_local_data: &Path, memory_id: Uuid) {
 }
 
 pub(crate) struct MemoryStore {
-    root: PathBuf,
+    pub(crate) root: PathBuf,
     log_cap: u64,
 }
 
@@ -208,6 +211,7 @@ impl MemoryStore {
             brief: self.brief()?,
             lessons: self.lessons()?,
             proposals: self.proposals()?,
+            learning: self.learning()?,
             history: self.history()?,
         })
     }
@@ -225,6 +229,13 @@ impl MemoryStore {
         self.reconcile()?;
         let dir = self.root.join("turns");
         private_dir(&dir).map_err(|_| MemoryError::Io)?;
+        if dir
+            .join(format!("{id}.json"))
+            .try_exists()
+            .map_err(|_| MemoryError::Io)?
+        {
+            return Err(MemoryError::Conflict);
+        }
         atomic_write(&dir, &format!("{id}.json"), body).map_err(|_| MemoryError::Io)?;
         let mut files: Vec<_> = fs::read_dir(&dir)
             .map_err(|_| MemoryError::Io)?
@@ -328,8 +339,11 @@ impl MemoryStore {
     /// before anything is written. A crash while writing can leave some behind, which is
     /// harmless because proposals are only pending suggestions.
     pub(crate) fn add_proposals(&self, batch: &[Proposal]) -> Result<()> {
-        batch.iter().try_for_each(check_proposal)?;
         let _guard = guard();
+        self.add_proposals_locked(batch)
+    }
+    fn add_proposals_locked(&self, batch: &[Proposal]) -> Result<()> {
+        batch.iter().try_for_each(check_proposal)?;
         self.reconcile()?;
         let spent = self.read_log()?.0;
         if batch
@@ -406,6 +420,7 @@ impl MemoryStore {
     pub(crate) fn dismiss_proposal(&self, id: Uuid) -> Result<()> {
         let _guard = guard();
         self.reconcile()?;
+        self.log_dismissal(id)?;
         self.remove_proposal(id)
     }
 

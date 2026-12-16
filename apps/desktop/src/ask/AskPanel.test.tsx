@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { memory } from "../memory/memory-ipc";
 
 import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -11,6 +12,7 @@ import { cancelAsk, cloudCredential, localAskStatus, runAsk } from "./ask-ipc";
 
 vi.mock("../memory/memory-ipc", () => ({
   memory: {
+    feedback: vi.fn().mockResolvedValue(false),
     state: vi
       .fn()
       .mockResolvedValue({ lessons: [{ id: "l1", text: "Use pnpm" }] }),
@@ -68,6 +70,8 @@ describe("Ask panel", () => {
       memory: { briefVersion: 2, lessonIds: ["l1"] },
     });
     const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Unhelpful" }));
+    expect(memory.feedback).not.toHaveBeenCalled();
     await user.click(screen.getByText("Used memory: 1 lesson · brief v2"));
     expect(
       await screen.findByRole("button", { name: "Use pnpm" }),
@@ -225,7 +229,7 @@ describe("Ask panel", () => {
         indexCoverage: "complete",
         indexFreshness: "current",
         turnId: "turn-1",
-        memory: null,
+        memory: { briefVersion: 2, lessonIds: ["l1"] },
       });
     };
     await submit("First question");
@@ -246,8 +250,16 @@ describe("Ask panel", () => {
     );
     await submit("Second question");
     expect(run.mock.lastCall?.[1].conventions).toBe("Use snake_case.");
+    expect(run.mock.lastCall?.[1].retainHistory).toBe(true);
     complete("Retained answer");
     await user.click(screen.getAllByRole("button", { name: "Helpful" })[1]);
+    expect(memory.feedback).toHaveBeenCalledWith(
+      "old-grant",
+      "turn-1",
+      true,
+      "",
+      expect.any(String),
+    );
     first.unmount();
 
     const other = render(

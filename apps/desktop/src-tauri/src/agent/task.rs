@@ -75,6 +75,9 @@ pub(crate) trait Host: Send + Sync {
     fn cancelled(&self) -> bool;
     fn dirty(&self) -> HashSet<String>;
     fn plan_adjustments(&self) -> Result<PlanAdjustments, AgentError>;
+    fn teaching(&self) -> Option<String> {
+        None
+    }
     fn review_decision(&self) -> Result<ReviewDecision, AgentError>;
 }
 
@@ -237,6 +240,11 @@ pub(crate) struct TaskContext<'a> {
 }
 
 struct Task<'a> {
+    plan_summary: String,
+    rejected: std::sync::Mutex<Vec<String>>,
+    recorded: bool,
+    start_head: Option<String>,
+    memory_root: Option<std::path::PathBuf>,
     ctx: TaskContext<'a>,
     started: Instant,
     limits: Limits,
@@ -291,7 +299,23 @@ pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
     messages.push(json!({"role":"user","content":ctx.request}));
     let memory_used = ctx.memory.as_ref().map(MemorySection::used);
     let client = model::client(ctx.cloud.is_some())?;
+    let memory_root = ctx.memory.as_ref().and_then(|m| m.binding.clone());
+    let start_head = memory_root.as_ref().and_then(|_| {
+        let root = ctx
+            .workspace
+            .registry()
+            .ok()?
+            .language_root(ctx.owner, ctx.workspace_id)
+            .ok()?
+            .to_owned();
+        crate::git::replay_head(&root)
+    });
     let mut task = Task {
+        plan_summary: String::new(),
+        rejected: Default::default(),
+        recorded: false,
+        memory_root,
+        start_head,
         ctx,
         started: Instant::now(),
         limits,
@@ -311,14 +335,32 @@ pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
         memory_used,
         pending_memory: Vec::new(),
     };
-    task.emit(AgentEvent::Planning)?;
-    let plan = match task.run_phase(&client, None).await {
-        PhaseEnd::Plan(plan) => plan,
-        PhaseEnd::Review(ReviewReason::Cancelled, _) => return Err(AgentError::Cancelled),
-        PhaseEnd::Review(ReviewReason::Failed { code }, _) => return Err(code),
-        PhaseEnd::Review(_, _) => return Err(AgentError::InvalidRequest),
-    };
-    task.execute_plan(&client, plan).await
+    let result = async {
+        task.emit(AgentEvent::Planning)?;
+        let plan = match task.run_phase(&client, None).await {
+            PhaseEnd::Plan(plan) => plan,
+            PhaseEnd::Review(ReviewReason::Cancelled, _) => return Err(AgentError::Cancelled),
+            PhaseEnd::Review(ReviewReason::Failed { code }, _) => return Err(code),
+            PhaseEnd::Review(_, _) => return Err(AgentError::InvalidRequest),
+        };
+        task.plan_summary = plan.summary.clone();
+        task.execute_plan(&client, plan).await
+    }
+    .await;
+    if let Err(code) = &result {
+        if !task.recorded {
+            task.record(
+                if *code == AgentError::Cancelled {
+                    "cancelled"
+                } else {
+                    "failed"
+                },
+                None,
+                &[],
+            );
+        }
+    }
+    result
 }
 
 enum PhaseEnd {
@@ -333,6 +375,85 @@ enum ToolResult {
 }
 
 impl Task<'_> {
+    fn record(&self, outcome: &str, review: Option<&ReviewView>, edits: &[String]) {
+        use crate::memory::store::learning::{excerpt, Evidence};
+        let (Some(root), Some(used)) = (&self.memory_root, &self.memory_used) else {
+            return;
+        };
+        let Some(key) = self
+            .registry()
+            .ok()
+            .and_then(|r| crate::drafts::approved(&r, self.ctx.owner, self.ctx.workspace_id).ok())
+            .map(|x| x.0)
+        else {
+            return;
+        };
+        let Some(store) = crate::memory::for_workspace(self.ctx.app_data, &key) else {
+            return;
+        };
+        if store.root != *root {
+            return;
+        }
+        let mut files = Vec::new();
+        let mut budget = 48000;
+        if let Some(view) = review {
+            for f in view.files.iter().take(128) {
+                let mut item = json!({"path":excerpt(&f.relative_path,512),"change":f.change,"edited":edits.contains(&f.relative_path)});
+                if budget > 0 {
+                    let (before, after) = crate::memory::store::learning::hunk(
+                        f.before.as_deref().unwrap_or(""),
+                        f.after.as_deref().unwrap_or(""),
+                    );
+                    if before.len() + after.len() <= budget {
+                        budget -= before.len() + after.len();
+                        item["before"] = json!(before);
+                        item["after"] = json!(after);
+                    }
+                }
+                files.push(item);
+            }
+        }
+        let rejected = self.rejected.lock().map(|v| v.clone()).unwrap_or_default();
+        let correction = self
+            .ctx
+            .host
+            .teaching()
+            .map(|t| excerpt(&t, 1024))
+            .or_else(|| match outcome {
+                "rolledBack" | "rollbackIncomplete" | "keptAfterEdits" => Some(outcome.into()),
+                _ => None,
+            });
+        let mut evidence = Evidence {
+            id: self.ctx.task_id,
+            at: crate::memory::commands::now(),
+            request: excerpt(self.ctx.request, 2048),
+            plan: excerpt(&self.plan_summary, 1024),
+            files,
+            model: self.ctx.endpoint.name().to_owned(),
+            cloud: self.ctx.endpoint.is_cloud(),
+            verification: json!({
+            "startHead":self.start_head,
+            "command": self.verification.as_ref().map(|a|excerpt(&a.join(" "),512)),
+            "result":review.map(|v|&v.verification),
+            "reason":review.map(|v|&v.reason),
+            "rejected":rejected,
+            "editedPaths":edits.iter().take(32).map(|p|excerpt(p,256)).collect::<Vec<_>>()
+            }),
+            lesson_ids: used.lesson_ids.clone(),
+            brief_version: used.brief_version,
+            outcome: outcome.into(),
+            correction,
+            vote: None,
+            drafted: false,
+        };
+        while serde_json::to_vec(&evidence).is_ok_and(|v| v.len() > 90000)
+            && !evidence.files.is_empty()
+        {
+            evidence.files.pop();
+        }
+        let _ = store.record_task(&evidence);
+    }
+
     fn emit(&self, event: AgentEvent) -> Result<(), AgentError> {
         self.ctx.host.emit(event)
     }
@@ -686,8 +807,26 @@ impl Task<'_> {
         self.release(&checkpoint)?;
         let (reason, summary) = execution?;
         let review = self.review(&checkpoint, baseline, reason, summary)?;
-        self.emit(AgentEvent::Review(review))?;
+        self.emit(AgentEvent::Review(review.clone()))?;
         let decision = self.ctx.host.review_decision()?;
+        let edits = if decision == ReviewDecision::Keep && self.memory_root.is_some() {
+            let mut registry = self.registry().map_err(|_| AgentError::WorkspaceDenied)?;
+            checkpoint.edited_paths(&mut registry, self.ctx.owner, self.ctx.workspace_id)
+        } else {
+            vec![]
+        };
+        // Re-read the bounded, redacted diff after a saved edit during review.
+        let final_view = if edits.is_empty() {
+            review
+        } else {
+            self.review(
+                &checkpoint,
+                None,
+                review.reason.clone(),
+                review.summary.clone(),
+            )
+            .unwrap_or(review)
+        };
         let report = if decision == ReviewDecision::RollBack {
             Some(checkpoint.rollback(
                 &|| self.registry().ok(),
@@ -704,6 +843,21 @@ impl Task<'_> {
         if complete {
             checkpoint.discard().map_err(|_| AgentError::CheckpointIo)?;
         }
+        let outcome = if !complete {
+            "rollbackIncomplete"
+        } else if decision == ReviewDecision::RollBack {
+            "rolledBack"
+        } else if !edits.is_empty() {
+            "keptAfterEdits"
+        } else {
+            match final_view.reason {
+                ReviewReason::Cancelled => "cancelled",
+                ReviewReason::Failed { .. } => "failed",
+                _ => "kept",
+            }
+        };
+        self.record(outcome, Some(&final_view), &edits);
+        self.recorded = true;
         self.emit(AgentEvent::Finished {
             outcome: decision,
             report,
@@ -720,6 +874,9 @@ impl Task<'_> {
     fn memory_followup(&self, key: &str, files: &[String]) -> Option<MemorySection> {
         let used = self.memory_used.as_ref()?;
         let store = crate::memory::for_workspace(self.ctx.app_data, key)?;
+        if self.memory_root.as_ref() != Some(&store.root) {
+            return None;
+        }
         let read = |path: &str| {
             let registry = self.registry().ok()?;
             let file = registry.read(self.ctx.owner, self.ctx.workspace_id, path);
@@ -881,6 +1038,11 @@ impl Task<'_> {
                 .map_err(|_| ToolRefusal::WorkspaceError)?;
                 self.check().map_err(|_| ToolRefusal::Interrupted)?;
                 if !granted {
+                    if let Ok(mut rejected) = self.rejected.lock() {
+                        if rejected.len() < 16 {
+                            rejected.push(approval_reason(reason).to_owned());
+                        }
+                    }
                     return Err(ToolRefusal::ApprovalDeclined);
                 }
                 match decide() {
@@ -1153,7 +1315,7 @@ fn unified_diff(before: &str, after: &str) -> String {
 /// mentions a token, secret, key, password or credential, in any case. When that value is
 /// empty, the immediately following line (a YAML or wrapped value) is redacted after its
 /// indentation instead.
-fn redact_output(text: &str) -> String {
+pub(crate) fn redact_output(text: &str) -> String {
     const KEY: &str = r#"(?i)(\b[A-Z0-9_]*(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*["']?[ \t]*[=:][ \t]*)"#;
     static CREDENTIAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(&format!(r"{KEY}\S[^\r\n]*")).expect("built-in credential pattern")

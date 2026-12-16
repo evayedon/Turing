@@ -2178,6 +2178,14 @@ fn memory_is_sent_as_a_separate_system_message_after_the_policy() {
     let used = &review(&events)["memory"];
     assert_eq!(used["lessonIds"], json!([ids[0]]));
     assert_eq!(used["briefVersion"], 1);
+    let key = crate::drafts::approved(&fixture.service.registry().unwrap(), OWNER, &fixture.id)
+        .unwrap()
+        .0;
+    let store = crate::memory::for_workspace(fixture.app_data.path(), &key).unwrap();
+    let evidence = store.inspect_evidence(fixture.task).unwrap();
+    assert_eq!(evidence.outcome, "kept");
+    assert_eq!(evidence.lesson_ids, ids);
+    assert_eq!(store.lessons().unwrap()[0].weight, 1);
 }
 
 #[test]

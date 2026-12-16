@@ -19,6 +19,9 @@ pub(crate) struct Endpoint {
 }
 
 impl Endpoint {
+    pub(super) fn name(&self) -> &str {
+        self.model.as_deref().unwrap_or_default()
+    }
     pub(crate) fn is_cloud(&self) -> bool {
         self.cloud
     }

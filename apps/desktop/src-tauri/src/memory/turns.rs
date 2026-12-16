@@ -2,7 +2,9 @@
 
 use super::store::MemoryStore;
 use super::MemoryError;
+#[cfg(test)]
 use serde_json::json;
+#[cfg(test)]
 use uuid::Uuid;
 
 const MAX_TURNS: usize = 1000;
@@ -11,14 +13,14 @@ const MAX_TURNS: usize = 1000;
 /// `MAX_TURNS` files are kept.
 pub fn record_turn(
     store: &MemoryStore,
-    turn_id: Uuid,
-    lesson_ids: &[Uuid],
-    brief_version: u64,
+    e: &super::store::learning::Evidence,
 ) -> Result<(), MemoryError> {
-    record_capped(store, turn_id, lesson_ids, brief_version, MAX_TURNS)
+    let bytes = serde_json::to_vec(e).map_err(|_| MemoryError::Io)?;
+    store.write_turn(e.id, &bytes, MAX_TURNS)
 }
 
-fn record_capped(
+#[cfg(test)]
+pub(crate) fn record_capped(
     store: &MemoryStore,
     turn_id: Uuid,
     lesson_ids: &[Uuid],

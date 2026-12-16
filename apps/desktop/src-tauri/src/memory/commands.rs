@@ -113,6 +113,8 @@ pub(crate) struct MemoryView {
     bound_folders: usize,
     /// The oldest version a restore can still return to.
     history_from: Option<u64>,
+    #[serde(skip_serializing_if = "enabled")]
+    learning: bool,
 }
 
 impl MemoryView {
@@ -126,6 +128,7 @@ impl MemoryView {
             offer,
             bound_folders: 0,
             history_from: None,
+            learning: true,
         }
     }
 }
@@ -188,6 +191,7 @@ impl Workspace {
                 proposals: snap.proposals,
                 offer: None,
                 bound_folders,
+                learning: snap.learning,
                 history_from: snap.history.last().map(|e| e.version - 1),
             });
         }
@@ -290,7 +294,7 @@ fn normalized_change(change: ProposedChange) -> Result<ProposedChange> {
     })
 }
 
-pub(super) fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -321,6 +325,113 @@ async fn command<T: Send + 'static>(
     })
     .await
     .map_err(|_| MemoryError::Io)?
+}
+
+fn enabled(value: &bool) -> bool {
+    *value
+}
+
+#[tauri::command]
+pub(crate) async fn memory_evidence(
+    window: WebviewWindow,
+    workspace_id: String,
+    id: Uuid,
+) -> Result<super::store::learning::Evidence> {
+    command(window, workspace_id, move |ws, _| {
+        ws.bound_store()?.inspect_evidence(id)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_learning(
+    window: WebviewWindow,
+    workspace_id: String,
+    on: bool,
+) -> Result<MemoryView> {
+    command(window, workspace_id, move |ws, _| {
+        ws.write(|s| s.set_learning(on))
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_feedback(
+    window: WebviewWindow,
+    workspace_id: String,
+    id: Uuid,
+    vote: Option<bool>,
+    note: String,
+    local_server: String,
+) -> Result<bool> {
+    use super::learn;
+    use crate::ask::{self, cloud};
+    if note.len() > 4096 {
+        return Err(MemoryError::TooLarge);
+    }
+    let (root, evidence) = command(window.clone(), workspace_id.clone(), move |ws, _| {
+        let store = ws.bound_store()?;
+        let evidence = store.feedback(id, vote, &note)?;
+        Ok((store.root, evidence))
+    })
+    .await?;
+    let Some(e) = evidence else { return Ok(false) };
+    let payload = learn::payload(&e);
+    let client = ask::inference_client(e.cloud).map_err(|_| MemoryError::Io)?;
+    let request = if e.cloud {
+        let resources = workbench(&window).map_err(|_| MemoryError::WorkspaceDenied)?;
+        let check = || {
+            resources
+                .workspace
+                .registry()
+                .and_then(|r| r.language_root(window.label(), &workspace_id).map(drop))
+                .map_err(|_| ask::Error::WorkspaceDenied)
+        };
+        let key = tauri::async_runtime::spawn_blocking(cloud::authorization)
+            .await
+            .map_err(|_| MemoryError::Io)?
+            .map_err(|_| MemoryError::ApprovalDeclined)?;
+        cloud::approve_review(
+            &window,
+            "Send this evidence once to OpenRouter for a lesson?",
+            String::new(),
+            format!("{}\n\n{}", cloud::MODEL, cloud::dialog_text(&payload)),
+            &check,
+        )
+        .await
+        .map_err(|_| MemoryError::ApprovalDeclined)?;
+        client
+            .post(cloud::ENDPOINT)
+            .header(reqwest::header::AUTHORIZATION, key)
+    } else {
+        let base = ask::local_base(&local_server).map_err(|_| MemoryError::InvalidInput)?;
+        client.post(format!("{base}/v1/chat/completions"))
+    };
+    let model = if e.cloud {
+        Some(cloud::MODEL)
+    } else {
+        (!e.model.is_empty()).then_some(e.model.as_str())
+    };
+    let reply = draft::complete(
+        request,
+        e.cloud,
+        model,
+        vec![
+            serde_json::json!({"role":"system","content":learn::SYSTEM}),
+            serde_json::json!({"role":"user","content":payload}),
+        ],
+    )
+    .await?;
+    let batch = learn::parse(&e, &reply)?;
+    command(window, workspace_id, move |ws, _| {
+        let store = ws.bound_store()?;
+        if store.root != root {
+            return Err(MemoryError::Conflict);
+        }
+        store.finish_draft(&e, &batch)?;
+        Ok(true)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -805,7 +916,7 @@ mod tests {
             include_str!("../../permissions/memory.toml"),
             "allow-memory",
             "memory::commands::",
-            18,
+            21,
         );
     }
 

@@ -32,6 +32,8 @@ pub struct AskRequest {
     workspace_id: String,
     model_id: String,
     question: String,
+    #[serde(default)]
+    retain_history: bool,
     conventions: Option<String>,
     /// Base URL of the local OpenAI-compatible server; validated by `local_base`.
     local_server: String,
@@ -472,13 +474,27 @@ pub async fn ask_run(
         check()?;
         // The turn is named by its request ID; a failed record never blocks the answer.
         let used = memory.map(MemorySection::used);
-        if let (Some(store), Some(used)) = (&memory_store, &used) {
-            let _ = crate::memory::turns::record_turn(
-                store,
-                request_id,
-                &used.lesson_ids,
-                used.brief_version,
-            );
+        if request.retain_history {
+            if let (Some(store), Some(used)) = (&memory_store, &used) {
+                use crate::memory::store::learning::{excerpt, Evidence};
+                let evidence = Evidence {
+                    id: request_id,
+                    at: crate::memory::commands::now(),
+                    request: excerpt(&request.question, 1024),
+                    plan: String::new(),
+                    files: vec![],
+                    verification: serde_json::Value::Null,
+                    lesson_ids: used.lesson_ids.clone(),
+                    brief_version: used.brief_version,
+                    model: model.unwrap_or_default().into(),
+                    cloud,
+                    outcome: "Ask".into(),
+                    correction: None,
+                    vote: None,
+                    drafted: false,
+                };
+                let _ = crate::memory::turns::record_turn(store, &evidence);
+            }
         }
         events
             .send(Event::Completed {
@@ -1421,8 +1437,14 @@ mod tests {
         assert!(!prompt(question, None, &[], false).contains("Limits are checked"));
 
         let turn = Uuid::new_v4();
-        crate::memory::turns::record_turn(&store, turn, &section.lesson_ids, section.brief_version)
-            .unwrap();
+        crate::memory::turns::record_capped(
+            &store,
+            turn,
+            &section.lesson_ids,
+            section.brief_version,
+            1000,
+        )
+        .unwrap();
         let record = local
             .path()
             .join("memory")

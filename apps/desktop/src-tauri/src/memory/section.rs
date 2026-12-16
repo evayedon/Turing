@@ -24,6 +24,7 @@ pub struct SectionInput<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemorySection {
+    pub(crate) binding: Option<std::path::PathBuf>,
     pub text: String,
     pub brief_version: u64,
     pub lesson_ids: Vec<Uuid>,
@@ -102,6 +103,7 @@ pub fn build(input: &SectionInput, version: u64) -> MemorySection {
         }
     }
     MemorySection {
+        binding: None,
         text,
         brief_version: version,
         lesson_ids,
@@ -126,7 +128,7 @@ pub fn paths_in(request: &str) -> Vec<String> {
     out
 }
 
-fn path_matches(scope: &str, path: &str) -> bool {
+pub(super) fn path_matches(scope: &str, path: &str) -> bool {
     scope == path
         || path.strip_prefix(scope).is_some_and(|r| r.starts_with('/'))
         || (scope.contains(['*', '?']) && glob(scope, path))
@@ -192,7 +194,7 @@ fn glob(pattern: &str, path: &str) -> bool {
     prev[t.len()]
 }
 
-fn whole_word(hay: &str, word: &str) -> bool {
+pub(super) fn whole_word(hay: &str, word: &str) -> bool {
     let is_word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
     !word.is_empty()
         && hay.match_indices(word).any(|(i, m)| {

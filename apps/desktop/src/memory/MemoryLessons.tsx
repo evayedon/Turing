@@ -1,3 +1,4 @@
+import { Evidence } from "./Evidence";
 import type {
   Lesson,
   LessonKind,
@@ -115,8 +116,25 @@ function LessonRow({
       role="group"
     >
       <p className="memory-muted">
-        {lesson.kind} · {lesson.status}
+        {lesson.kind} · {lesson.status} · Weight {lesson.weight}
+        {lesson.status === "demoted" && lesson.weight <= -2 && (
+          <span> · Hidden after repeated corrections</span>
+        )}
       </p>
+      {lesson.status === "demoted" && (
+        <button
+          className="quiet-button"
+          type="button"
+          onClick={() =>
+            save({ ...lesson, status: "active", weight: 0 }, "Lesson restored.")
+          }
+        >
+          Restore lesson
+        </button>
+      )}
+      {lesson.evidence.map((ref) => (
+        <Evidence key={ref} workspaceId={workspaceId} id={ref} />
+      ))}
       <label htmlFor={`${id}-text`}>Lesson text</label>
       <textarea
         id={`${id}-text`}

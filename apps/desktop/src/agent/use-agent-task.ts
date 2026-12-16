@@ -1,3 +1,4 @@
+import { learnFrom } from "../memory/learn";
 import { useEffect, useRef, useState } from "react";
 import type {
   AgentEvent,
@@ -77,6 +78,8 @@ export function useAgentTask(
   const [stopping, setStopping] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [actionError, setActionError] = useState<string>();
+  const [learning, setLearning] = useState("");
+  const latestTask = useRef<string>(undefined);
   const active = useRef<string>(undefined);
   const dirty = useRef(dirtyPaths);
   useEffect(() => {
@@ -103,6 +106,9 @@ export function useAgentTask(
     if (active.current) return false;
     const taskId = crypto.randomUUID();
     active.current = taskId;
+    latestTask.current = taskId;
+    setLearning("");
+    let usedMemory = false;
     setStopping(false);
     setSubmitting(false);
     setActionError(undefined);
@@ -120,6 +126,13 @@ export function useAgentTask(
       },
       (event) => {
         if (active.current !== taskId) return;
+        if (event.kind === "review") usedMemory = !!event.memory;
+        if (event.kind === "finished" && usedMemory) {
+          setLearning("Checking project memory…");
+          void learnFrom(workspaceId, taskId, null, "").then((message) => {
+            if (latestTask.current === taskId) setLearning(message);
+          });
+        }
         if (event.kind === "edit") {
           if (!original.has(event.relativePath))
             original.set(event.relativePath, event.before);
@@ -209,10 +222,10 @@ export function useAgentTask(
     });
   }
 
-  function review(decision: AgentReviewDecision) {
+  function review(decision: AgentReviewDecision, teaching?: string) {
     const taskId = active.current;
     if (!taskId) return Promise.reject(new Error("No active agent task"));
-    return reviewAgent(taskId, decision);
+    return reviewAgent(taskId, decision, teaching);
   }
 
   return {
@@ -224,5 +237,6 @@ export function useAgentTask(
     submitting,
     stopping,
     actionError,
+    learning,
   };
 }

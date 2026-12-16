@@ -1141,8 +1141,8 @@ command output stay out of the archive. Clear history removes the saved list
 for that path after confirmation. It leaves the current conversation and
 native recovery checkpoints intact.
 
-This frontend history is separate from the planned Rust evidence records
-for learning. It cannot reconstruct diffs or recover interrupted tasks.
+The frontend list and native learning evidence have separate retention. Clearing
+the list leaves project memory intact. Clear project memory to erase evidence.
 
 Modules under `apps/desktop/src-tauri/src/`:
 
@@ -1514,9 +1514,40 @@ Ask builds a memory section of at most 24 KiB from the brief and the lessons
 scoped to the question. It is sent as its own system message after the Ask
 policy and before the user message. The Agent does the same at task start, and
 may send one extra memory system message after plan approval, for the planned
-files. Ask records a best-effort turn record in `turns/`; the Agent writes no
-turn record and reports the brief version and lesson IDs in its review. Both
-show them under "Used memory".
+files. Both show the brief version and lesson IDs under "Used memory".
+
+**Learning from outcomes.** For a bound project the Rust host records task
+evidence in `tasks/<uuid>.json`. It includes the request, plan, model, starting
+Git commit when available, reviewed paths and excerpts, verification command
+and result, lesson IDs, decision, and optional correction. Sensitive-content
+filters and size limits apply. The host compares saved versions against the
+checkpoint when the developer chooses Keep. Unsaved buffers are invisible to
+this comparison. A later save by another process can also count as an edit.
+The host stores up to 128 records of 96 KiB each, retaining cited records in
+preference to uncited ones. If all records are pinned, new evidence cannot be
+stored. A Git commit and bounded excerpts cannot reproduce a dirty worktree.
+
+With Ask retention on, up to 1,000 local turn records link Ask request IDs
+to the question excerpt, model and lessons used. The host looks up ratings
+in the authorized memory and rejects unknown IDs. Repeating a vote has no
+additional weight. Reversing a vote applies the two-point difference.
+Disabling retention prevents future records. Existing evidence remains until
+pruned or the project memory is cleared.
+
+**Learn from outcomes** defaults on for a bound memory, shared by its attached
+folders. Pausing stops weight updates and drafting. Evidence capture is separate.
+Active lessons used in a clean Keep or rated helpful gain one point. Rollbacks,
+Teach Turing corrections in scope, and unhelpful answers subtract one. Saved
+edits narrow penalties to edited paths or matching symbols. Weights clamp to
+−3 through +3. At −2 a lesson is demoted and stops appearing in prompts.
+Restore lesson returns it to active at zero. History can undo score changes.
+
+A correction can yield a pending lesson and an optional structure or decisions
+proposal. The model gets a bounded excerpt with up to three changed files.
+Cloud drafting requires separate native approval showing the excerpt.
+The developer can review the scope and evidence, edit the text, approve or
+dismiss. Dismissals are logged locally and completed drafts are marked on the
+evidence record to prevent repeated suggestions. No training runs here.
 
 Import reads `AGENTS.md` or another picked file and turns it into pending
 proposals with flags for risky text. Proposals are persisted immediately, and
@@ -1527,9 +1558,9 @@ into `AGENTS.md` between `<!-- turing-memory:start -->` and
 brief" reuses the Ask model route and its per-request cloud consent, and its
 output only becomes proposals.
 
-The 18 `memory_*` commands (state, attach, brief save, lesson save and delete,
+The 21 `memory_*` commands (state, attach, brief save, lesson save and delete,
 proposal approve and dismiss, history, restore, propose conventions, import
-scan, import, import pick, export preview, export, draft brief, unbind and
+scan, import, import pick, export preview, export, draft brief, feedback, learning, evidence, unbind and
 clear) all resolve the workspace through Rust's workspace authorization; a
 frontend workspace ID alone grants nothing.
 

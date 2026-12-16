@@ -1,3 +1,4 @@
+import { Evidence } from "./Evidence";
 import type { MemoryProposal, MemoryView } from "@turing/contracts";
 import { TriangleAlert } from "lucide-react";
 import { useId, useState } from "react";
@@ -69,6 +70,20 @@ function Proposal({
     <li className="memory-card">
       <strong>{titleOf(proposal)}</strong>
       <p className="memory-muted">From {proposal.origin}</p>
+      {"lesson" in proposal.change && (
+        <>
+          <p className="memory-muted">
+            Scope ·{" "}
+            {[
+              ...proposal.change.lesson.scope.paths,
+              ...proposal.change.lesson.scope.symbols,
+            ].join(", ") || "Entire project"}
+          </p>
+          {proposal.change.lesson.evidence.map((ref) => (
+            <Evidence key={ref} workspaceId={workspaceId} id={ref} />
+          ))}
+        </>
+      )}
       {proposal.flags.length > 0 && (
         <ul className="memory-flags" aria-label="Warnings">
           {proposal.flags.map((flag) => (

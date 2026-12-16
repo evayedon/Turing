@@ -5,6 +5,7 @@ mod draft;
 mod export;
 pub mod identity;
 mod import;
+mod learn;
 pub mod model;
 mod section;
 pub mod store;
@@ -77,7 +78,7 @@ pub(crate) fn section_for(
         }
     }
     let file_text = |p: &str| read(p).filter(|t| t.len() <= MAX_FILE_TEXT_BYTES);
-    Some(build(
+    let mut section = build(
         &SectionInput {
             brief: &brief,
             lessons: &lessons,
@@ -87,7 +88,9 @@ pub(crate) fn section_for(
             file_text: &file_text,
         },
         version,
-    ))
+    );
+    section.binding = Some(store.root.clone());
+    Some(section)
 }
 
 /// Scoped lessons for `files` that were not sent yet, as one follow-up section;

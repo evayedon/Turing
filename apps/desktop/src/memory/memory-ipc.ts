@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   Brief,
+  LearningEvidence,
   Lesson,
   MemoryLogEntry,
   MemoryView,
@@ -8,6 +9,24 @@ import type {
 } from "@turing/contracts";
 
 export const memory = {
+  evidence: (workspaceId: string, id: string) =>
+    invoke<LearningEvidence>("memory_evidence", { workspaceId, id }),
+  learning: (workspaceId: string, on: boolean) =>
+    invoke<MemoryView>("memory_learning", { workspaceId, on }),
+  feedback: (
+    workspaceId: string,
+    id: string,
+    vote: boolean | null,
+    note: string,
+    localServer: string,
+  ) =>
+    invoke<boolean>("memory_feedback", {
+      workspaceId,
+      id,
+      vote,
+      note,
+      localServer,
+    }),
   state: (workspaceId: string) =>
     invoke<MemoryView>("memory_state", { workspaceId }),
   attach: (workspaceId: string, accept: boolean) =>

@@ -87,7 +87,7 @@ fn section_for(heading: &str) -> Option<BriefSection> {
     }
 }
 
-fn flags_for(text: &str) -> Vec<String> {
+pub(super) fn flags_for(text: &str) -> Vec<String> {
     let lower = text.to_lowercase();
     let mut flags = Vec::new();
     if WEAKENING.iter().any(|w| lower.contains(w)) {

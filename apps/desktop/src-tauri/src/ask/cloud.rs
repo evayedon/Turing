@@ -339,6 +339,7 @@ mod tests {
     #[test]
     fn the_cloud_review_lists_project_memory() {
         let section = MemorySection {
+            binding: None,
             text: "Project memory approved.\n\n- Use 50% <tabs>.".into(),
             brief_version: 2,
             lesson_ids: vec![uuid::Uuid::nil()],

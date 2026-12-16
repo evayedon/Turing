@@ -220,3 +220,24 @@ it("clears used memory on workspace switches and retries failed lookups", async 
   expect(screen.queryByText(/Couldn't load the lessons/)).toBeNull();
   expect(screen.getByText(/Used memory/).closest("details")?.open).toBe(false);
 });
+
+it("attaches a teaching note only when the developer chooses to teach", async () => {
+  const user = userEvent.setup();
+  const decide = vi.fn(async () => {});
+  render(
+    <AgentReview
+      workspaceId="ws"
+      taskId="task"
+      review={{ ...review, memory: { briefVersion: 1, lessonIds: [] } }}
+      onDecide={decide}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "Teach Turing" }));
+  await user.type(
+    screen.getByRole("textbox", { name: /What should change/ }),
+    "Preserve the public API",
+  );
+  expect(decide).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Roll back" }));
+  expect(decide).toHaveBeenCalledWith("rollBack", "Preserve the public API");
+});

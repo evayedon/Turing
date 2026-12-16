@@ -79,3 +79,45 @@
 .memory-panel [role="status"]:empty {
   display: none;
 }
+.learning-switch {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--nebula-s2);
+  padding-block: var(--nebula-s2);
+  accent-color: var(--nebula-accent);
+  cursor: pointer;
+}
+.learning-switch small,
+.teach-review small {
+  display: block;
+  font-size: var(--nebula-xs);
+  color: var(--nebula-muted);
+  line-height: 1.5;
+  margin-block-start: var(--nebula-s1);
+}
+.learning-evidence {
+  min-width: 0;
+  border-inline-start: 2px solid var(--nebula-accent-border);
+  padding-inline: var(--nebula-s2);
+  line-height: 1.55;
+}
+.learning-evidence summary {
+  color: var(--nebula-accent);
+  cursor: pointer;
+}
+.learning-evidence :is(blockquote, pre) {
+  margin: var(--nebula-s2) 0;
+  background: var(--nebula-canvas);
+  padding: var(--nebula-s2);
+  border-radius: var(--nebula-radius);
+  white-space: pre-wrap;
+  max-height: 12rem;
+  overflow: auto;
+}
+.learning-evidence pre {
+  font: var(--nebula-xs)/1.6 var(--nebula-mono);
+}
+.learning-evidence summary:focus-visible,
+.learning-switch input:focus-visible {
+  outline: var(--nebula-focus);
+}

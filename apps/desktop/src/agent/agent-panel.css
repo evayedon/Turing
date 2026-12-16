@@ -256,3 +256,29 @@
 .history-evidence strong:not(:first-child) {
   margin-top: var(--nebula-s2);
 }
+.teach-review,
+.learn-notice {
+  margin-block: var(--nebula-s2);
+  padding: var(--nebula-s2);
+  border-inline-start: 2px solid var(--nebula-accent);
+  background: var(--nebula-panel);
+  overflow-wrap: anywhere;
+}
+.teach-review label {
+  display: block;
+  margin-top: var(--nebula-s2);
+}
+.teach-review textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 4rem;
+  resize: vertical;
+  margin-top: var(--nebula-s1);
+  background: var(--nebula-canvas);
+  color: var(--nebula-text);
+  border: 1px solid var(--nebula-border);
+  border-radius: var(--nebula-radius);
+  padding: var(--nebula-s2);
+  font: inherit;
+}

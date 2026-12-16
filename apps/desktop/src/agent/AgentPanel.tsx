@@ -112,6 +112,20 @@ export function AgentPanel({
         <p role="status" className="agent-status">
           {status}
         </p>
+        {agent.learning && (
+          <div className="learn-notice" role="status">
+            {agent.learning}{" "}
+            {agent.learning === "Proposal ready." && openLesson && (
+              <button
+                type="button"
+                className="quiet-button"
+                onClick={() => openLesson("proposals")}
+              >
+                Review proposal
+              </button>
+            )}
+          </div>
+        )}
         {agent.actionError && <p role="alert">{agent.actionError}</p>}
 
         {state.phase === "review" && state.review && state.taskId && (

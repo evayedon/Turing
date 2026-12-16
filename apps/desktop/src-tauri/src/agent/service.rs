@@ -72,6 +72,7 @@ enum Phase {
 }
 
 struct Input {
+    teaching: Option<String>,
     phase: Phase,
     stopped: bool,
     detached: bool,
@@ -98,7 +99,11 @@ impl Session {
         Err(AgentError::InvalidRequest)
     }
 
-    fn submit_review(&self, value: ReviewDecision) -> Result<(), AgentError> {
+    fn submit_review(
+        &self,
+        value: ReviewDecision,
+        teaching: Option<String>,
+    ) -> Result<(), AgentError> {
         let mut state = self.lock()?;
         if state.detached {
             return Err(AgentError::Cancelled);
@@ -106,6 +111,7 @@ impl Session {
         if let Phase::Review { input } = &mut state.phase {
             if input.is_none() {
                 *input = Some(value);
+                state.teaching = teaching;
                 self.notify.notify_all();
                 return Ok(());
             }
@@ -149,6 +155,7 @@ impl AgentService {
             id,
             started: Instant::now(),
             input: Mutex::new(Input {
+                teaching: None,
                 phase: Phase::Working,
                 stopped: false,
                 detached: false,
@@ -278,6 +285,9 @@ impl Host for ChannelHost {
         }
     }
 
+    fn teaching(&self) -> Option<String> {
+        self.session.lock().ok()?.teaching.clone()
+    }
     fn review_decision(&self) -> Result<ReviewDecision, AgentError> {
         let mut state = self.session.lock()?;
         loop {
@@ -536,8 +546,14 @@ pub(crate) fn agent_review(
     window: WebviewWindow,
     task_id: Uuid,
     decision: ReviewDecision,
+    teaching: Option<String>,
 ) -> Result<(), AgentError> {
-    active(&window, task_id)?.1.submit_review(decision)
+    if teaching.as_ref().is_some_and(|s| s.len() > 4096) {
+        return Err(AgentError::InvalidRequest);
+    }
+    active(&window, task_id)?
+        .1
+        .submit_review(decision, teaching)
 }
 
 #[tauri::command]
@@ -850,7 +866,7 @@ mod tests {
             Err(AgentError::Busy)
         ));
         assert_eq!(
-            job.session.submit_review(ReviewDecision::Keep),
+            job.session.submit_review(ReviewDecision::Keep, None),
             Err(AgentError::InvalidRequest)
         );
         service.detach();

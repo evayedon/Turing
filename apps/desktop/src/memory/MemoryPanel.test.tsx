@@ -9,6 +9,8 @@ import { memory } from "./memory-ipc";
 vi.mock("./memory-ipc", () => ({
   memory: {
     state: vi.fn(),
+    learning: vi.fn(),
+    saveLesson: vi.fn(),
     attach: vi.fn(),
     saveBrief: vi.fn(),
     history: vi.fn(),
@@ -271,4 +273,35 @@ it("refocuses the same lesson on every request, even from another tab", async ()
   );
   const again = await screen.findByRole("textbox", { name: "Lesson text" });
   await waitFor(() => expect(document.activeElement).toBe(again));
+});
+
+it("pauses learning and restores demoted lessons at neutral weight", async () => {
+  const user = userEvent.setup();
+  const lesson: Lesson = {
+    id: "l",
+    kind: "rule",
+    status: "demoted",
+    weight: -2,
+    created: 1,
+    updated: 2,
+    source: "hand",
+    evidence: [],
+    scope: { paths: [], symbols: [] },
+    text: "Use pnpm",
+  };
+  const paused = { ...view, lessons: [lesson], learning: false };
+  ipc.learning.mockResolvedValue(paused);
+  ipc.saveLesson.mockResolvedValue(paused);
+  panel();
+  await user.click(
+    await screen.findByRole("checkbox", { name: /Learn from outcomes/ }),
+  );
+  expect(ipc.learning).toHaveBeenCalledWith("w", false);
+  await user.click(screen.getByRole("tab", { name: "Lessons" }));
+  await user.click(screen.getByRole("button", { name: "Restore lesson" }));
+  expect(ipc.saveLesson).toHaveBeenCalledWith("w", 7, {
+    ...lesson,
+    status: "active",
+    weight: 0,
+  });
 });

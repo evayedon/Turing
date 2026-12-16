@@ -383,6 +383,26 @@ impl Checkpoint {
         self.update(|manifest| manifest.state = state)
     }
 
+    pub(super) fn edited_paths(
+        &self,
+        registry: &mut Registry,
+        owner: &str,
+        id: &str,
+    ) -> Vec<String> {
+        self.manifest
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let version = match registry.read(owner, id, &entry.path) {
+                    Ok(file) => Some(file.version),
+                    Err(WorkspaceError::NotFound) => None,
+                    Err(_) => return Some(entry.path.clone()),
+                };
+                (version != entry.last_agent_version).then(|| entry.path.clone())
+            })
+            .collect()
+    }
+
     pub(crate) fn changed_paths(&self) -> Vec<ChangedFile> {
         self.manifest
             .entries
@@ -906,14 +926,21 @@ mod tests {
 
     #[test]
     fn rollback_asks_before_overwriting_a_file_changed_after_the_agent() {
-        let f = fixture();
+        let mut f = fixture();
         fs::write(f.folder.path().join("a.txt"), "original").unwrap();
         let mut checkpoint = f.checkpoint("A");
         f.agent_write(&mut checkpoint, "a.txt", "agent");
+        assert!(checkpoint
+            .edited_paths(&mut f.registry, OWNER, &f.id)
+            .is_empty());
         let agent_version = f.version("a.txt");
         f.registry
             .write(OWNER, &f.id, "a.txt", &agent_version, "developer, later")
             .unwrap();
+        assert_eq!(
+            checkpoint.edited_paths(&mut f.registry, OWNER, &f.id),
+            ["a.txt"]
+        );
 
         let mut asked = Vec::new();
         let report = f.rollback(&mut checkpoint, &mut |path| {

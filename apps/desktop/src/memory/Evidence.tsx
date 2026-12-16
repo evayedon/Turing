@@ -1,0 +1,76 @@
+import { useState } from "react";
+import type { LearningEvidence } from "@turing/contracts";
+import { memory } from "./memory-ipc";
+
+export function Evidence({
+  workspaceId,
+  id,
+}: {
+  workspaceId: string;
+  id: string;
+}) {
+  const [record, setRecord] = useState<LearningEvidence>();
+  const [failed, setFailed] = useState(false);
+  return (
+    <details
+      className="learning-evidence"
+      onToggle={(event) => {
+        if (!event.currentTarget.open || record) return;
+        setFailed(false);
+        void memory
+          .evidence(workspaceId, id)
+          .then(setRecord, () => setFailed(true));
+      }}
+    >
+      <summary>View evidence · {id.slice(0, 8)}</summary>
+      {!record ? (
+        <p role="status">
+          {failed
+            ? "Evidence unavailable. Reopen to retry."
+            : "Loading evidence…"}
+        </p>
+      ) : (
+        <>
+          <p className="memory-muted">
+            {record.outcome} · {new Date(record.at * 1000).toLocaleString()} ·{" "}
+            {record.model || "Local model"}
+          </p>
+          <p>{record.request}</p>
+          {record.plan && <p>{record.plan}</p>}
+          {record.correction && record.correction !== record.outcome && (
+            <blockquote>{record.correction}</blockquote>
+          )}
+          {record.verification && (
+            <>
+              <p>
+                {record.verification.command || "Verification"} ·{" "}
+                {record.verification.result?.status ?? "No result"}
+              </p>
+              {record.verification.rejected.length > 0 && (
+                <p>
+                  Declined steps · {record.verification.rejected.join(", ")}
+                </p>
+              )}
+              {record.verification.startHead && (
+                <p>
+                  Starting commit ·{" "}
+                  <code>{record.verification.startHead.slice(0, 10)}</code>
+                </p>
+              )}
+            </>
+          )}
+          {record.files.map((file) => (
+            <details key={file.path}>
+              <summary>
+                {file.path} · {file.edited ? "edited before Keep" : file.change}
+              </summary>
+              {file.before && <pre aria-label="Before">{file.before}</pre>}
+              {file.after && <pre aria-label="After">{file.after}</pre>}
+              {!file.before && !file.after && <p>No excerpt saved.</p>}
+            </details>
+          ))}
+        </>
+      )}
+    </details>
+  );
+}
