@@ -433,6 +433,8 @@ mod tests {
     #[test]
     fn check_drafts_require_safe_argv_and_approval_before_matching() {
         let (_dir, s, e) = fixture();
+        // A drafted lesson cites the task record it came from.
+        s.record_task(&e).unwrap();
         let mut draft = serde_json::json!({"kind":"check","text":"Run Rust tests","scope":{"paths":["src"],"symbols":[]}});
         assert!(learn::parse(&e, &draft.to_string()).is_err());
         for command in [
@@ -474,7 +476,30 @@ mod tests {
         flagged(
             serde_json::json!({"kind":"check","command":["cargo","test","--token=abc123"],"text":"Run the tests","scope":{"paths":["src"],"symbols":[]}}),
         );
+        // Adjacent argv tokens are scanned together, for warnings and approval alike.
+        flagged(
+            serde_json::json!({"kind":"check","command":["cargo","test","token:","shortvalue"],"text":"Run the tests","scope":{"paths":["src"],"symbols":[]}}),
+        );
         assert_eq!(s.lessons().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn uuid_evidence_must_cite_a_record_or_already_be_there() {
+        let (_dir, s, e) = fixture();
+        let mut l = s.lessons().unwrap().remove(0);
+        let save = |l: &Lesson| s.save_lesson(s.version().unwrap(), l, Actor::Developer);
+        l.evidence = vec!["0123456789abcdef0123456789abcdef".into()];
+        assert_eq!(save(&l), Err(MemoryError::Credential));
+        l.evidence = vec![Uuid::new_v4().to_string()];
+        assert_eq!(save(&l), Err(MemoryError::Credential));
+        l.evidence = vec![e.id.to_string()];
+        assert_eq!(save(&l), Err(MemoryError::Credential));
+        s.record_task(&e).unwrap();
+        save(&l).unwrap();
+        // Once stored, the citation stays valid even after its record is pruned.
+        fs::remove_file(s.root.join("tasks").join(format!("{}.json", e.id))).unwrap();
+        l.text = "Use pnpm, not npm".into();
+        save(&l).unwrap();
     }
 
     #[test]

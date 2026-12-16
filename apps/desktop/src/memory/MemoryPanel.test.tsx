@@ -118,6 +118,26 @@ it("reports a conflict and reloads", async () => {
   await waitFor(() => expect(ipc.state).toHaveBeenCalledTimes(2));
 });
 
+it("discards drafts when a conflict reload finds another memory", async () => {
+  ipc.saveBrief.mockRejectedValue("CONFLICT");
+  panel();
+  const field = await screen.findByLabelText("Purpose");
+  ipc.state.mockResolvedValue({ ...view, memoryId: "m2" });
+  await userEvent.type(field, "x");
+  await userEvent.click(screen.getByRole("button", { name: "Save Purpose" }));
+  expect((await screen.findByRole("status")).textContent).toBe(
+    "This folder now uses a different memory. Unsaved edits were discarded.",
+  );
+  const fresh = screen.getByLabelText("Purpose");
+  expect((fresh as HTMLTextAreaElement).value).toBe("Old purpose");
+  await userEvent.click(screen.getByRole("button", { name: "Save Purpose" }));
+  expect(ipc.saveBrief).toHaveBeenCalledTimes(1);
+  expect(ipc.saveBrief.mock.calls[0][1]).toEqual({
+    memoryId: "m1",
+    version: 7,
+  });
+});
+
 it("shows proposal flags before the Approve button", async () => {
   ipc.state.mockResolvedValue({
     ...view,
@@ -169,6 +189,44 @@ it("restores a history entry by its version", async () => {
     "w",
     { memoryId: "m1", version: 7 },
     3,
+  );
+});
+
+it("drops another memory's history and restores the one it loaded", async () => {
+  const entry = (version: number) => ({
+    version,
+    at: 0,
+    actor: "developer" as const,
+    target: "brief" as const,
+    before: null,
+    after: null,
+  });
+  ipc.history.mockResolvedValue([entry(3)]);
+  ipc.restore.mockResolvedValue({ ...view, memoryId: "m2" });
+  panel();
+  await userEvent.click(await screen.findByRole("tab", { name: "History" }));
+  await screen.findByRole("button", { name: "Restore version 3" });
+  let release = () => {};
+  ipc.history.mockReturnValue(
+    new Promise((resolve) => {
+      release = () => resolve([entry(4)]);
+    }),
+  );
+  ipc.state.mockResolvedValue({ ...view, memoryId: "m2" });
+  window.dispatchEvent(new Event("turing:learned"));
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("button", { name: "Restore version 3" }),
+    ).toBeNull(),
+  );
+  release();
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Restore version 4" }),
+  );
+  expect(ipc.restore).toHaveBeenCalledWith(
+    "w",
+    { memoryId: "m2", version: 7 },
+    4,
   );
 });
 

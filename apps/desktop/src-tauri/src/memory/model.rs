@@ -165,18 +165,36 @@ pub fn validate_brief_shape(brief: &Brief) -> Result<(), MemoryError> {
 
 pub fn validate_lesson(lesson: &Lesson) -> Result<(), MemoryError> {
     validate_lesson_shape(lesson)?;
-    no_credential(&lesson.text)?;
-    // An evidence entry may cite a task record by its UUID, which is not a secret.
-    lesson
-        .evidence
-        .iter()
-        .filter(|e| Uuid::parse_str(e).is_err())
-        .try_for_each(|e| no_credential(e))?;
-    lesson
-        .command
-        .iter()
-        .flatten()
-        .try_for_each(|a| no_credential(a))
+    if lesson_has_credential(lesson) {
+        return Err(MemoryError::Credential);
+    }
+    Ok(())
+}
+
+/// A canonical hyphenated UUID (8-4-4-4-12), the form task and turn record IDs take.
+/// The store accepts one as evidence only when it cites a record or was already there.
+pub(crate) fn is_citation(evidence: &str) -> bool {
+    evidence.len() == 36 && Uuid::try_parse(evidence).is_ok()
+}
+
+/// The one scan for approval and proposal warnings alike: text, evidence other than
+/// citations, the check command with its argv kept in order (so `token:` and its value
+/// stay adjacent), and every scope path, path component and symbol.
+pub(crate) fn lesson_has_credential(lesson: &Lesson) -> bool {
+    let Scope { paths, symbols } = &lesson.scope;
+    has_credential(&lesson.text)
+        || lesson
+            .evidence
+            .iter()
+            .any(|e| !is_citation(e) && has_credential(e))
+        || lesson
+            .command
+            .as_ref()
+            .is_some_and(|argv| has_credential(&argv.join(" ")))
+        || symbols.iter().any(|s| has_credential(s))
+        || paths
+            .iter()
+            .any(|p| has_credential(p) || p.split('/').any(has_credential))
 }
 
 pub fn validate_lesson_shape(lesson: &Lesson) -> Result<(), MemoryError> {
@@ -367,6 +385,46 @@ mod tests {
             l.scope.symbols = vec![bad.into()];
             assert_eq!(validate_lesson(&l), Err(InvalidInput), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn scope_and_commands_are_scanned_like_text() {
+        let base = Lesson {
+            id: Uuid::nil(),
+            kind: LessonKind::Rule,
+            command: None,
+            text: "Keep it short".into(),
+            scope: Scope::default(),
+            evidence: vec![],
+            weight: 0,
+            status: LessonStatus::Active,
+            source: LessonSource::Hand,
+            created: 1,
+            updated: 1,
+        };
+        let token = "FAKE-TOKEN-0123456789abcdef";
+        let mut l = base.clone();
+        l.scope.paths = vec![format!("src/{token}/x")];
+        assert_eq!(validate_lesson_shape(&l), Ok(()));
+        assert_eq!(validate_lesson(&l), Err(MemoryError::Credential));
+        let mut l = base.clone();
+        l.scope.symbols = vec![token.into()];
+        assert_eq!(validate_lesson(&l), Err(MemoryError::Credential));
+        let mut l = base.clone();
+        l.evidence = vec!["0123456789abcdef0123456789abcdef".into()];
+        assert_eq!(validate_lesson(&l), Err(MemoryError::Credential));
+        l.evidence = vec![Uuid::new_v4().simple().to_string()];
+        assert_eq!(validate_lesson(&l), Err(MemoryError::Credential));
+        l.evidence = vec![Uuid::new_v4().to_string()];
+        assert_eq!(validate_lesson(&l), Ok(()));
+        let mut l = base;
+        l.command = Some(vec![
+            "cargo".into(),
+            "test".into(),
+            "token:".into(),
+            "shortvalue".into(),
+        ]);
+        assert!(lesson_has_credential(&l));
     }
 
     #[test]

@@ -1596,16 +1596,27 @@ checked workspace writer, re-checking the binding and version under the guard.
 "Draft brief" reuses the Ask model route and its per-request cloud consent, and
 its output only becomes proposals.
 
-Approved memory never holds a credential: brief sections, lesson text,
-evidence and a check lesson's command with a long token-like value (20 or more
-of `[A-Za-z0-9._-]` with a digit and a letter) or a `name=value` /
-`name: value` assignment whose name names a secret (token, secret, password,
-passwd, API key, auth, bearer) and whose value is not a placeholder are refused
-(`CREDENTIAL`). An evidence entry that is a task record's UUID is a citation,
-not a secret. Imported, drafted and Teach Turing proposals may carry such text,
-flagged "May contain a credential."; approving one unedited is refused. Lesson
-evidence is capped at 16 entries of 1 KiB without control characters, and a
-lesson record at 32 KiB.
+Approved memory never holds a credential. One scan serves approval and the
+proposal warnings alike: brief sections, lesson text, evidence, a check
+lesson's command (its argv joined in order, so `token:` and its value stay
+together), and every scope path, path component and symbol. It refuses
+(`CREDENTIAL`) a long token-like value (20 or more of `[A-Za-z0-9._-]` with a
+digit and a letter) or a `name=value` / `name: value` assignment whose name
+names a secret (token, secret, password, passwd, API key, auth, bearer) and
+whose value is not a placeholder. Only a canonical hyphenated UUID in evidence
+is exempt, and only as a citation: the store accepts it when the stored lesson
+already has it or when it names a task or turn record in the same memory,
+checked under the guard. Imported, drafted and Teach Turing proposals may carry
+such text, flagged "May contain a credential."; approving one unedited is
+refused. Lesson evidence is capped at 16 entries of 1 KiB without control
+characters, and a lesson record at 32 KiB.
+
+Clear names the memory it confirmed: the retirement re-checks, inside the
+locked bindings change, that the folder is still bound to it, and otherwise
+returns a conflict and changes nothing. The Memory panel keeps edits and
+loaded history per memory ID: when a reload shows the folder now uses another
+memory, unsaved edits and the old history are discarded, and a write from them
+is never sent under the new ID.
 
 The 21 `memory_*` commands (state, attach, brief save, lesson save and delete,
 proposal approve and dismiss, history, restore, propose conventions, import

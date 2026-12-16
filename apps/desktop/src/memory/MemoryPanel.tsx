@@ -22,11 +22,19 @@ function destination(focus?: LessonFocus): Tab {
 const tabs = ["Brief", "Lessons", "Proposals", "History"] as const;
 type Tab = (typeof tabs)[number];
 
-/** Runs a write against the viewed memory and version; reports whether it succeeded. */
+/**
+ * Runs a write against the viewed memory and version; reports whether it succeeded.
+ * `from` is the memory an edit or a loaded list belongs to: if the folder now uses
+ * another memory, nothing is sent.
+ */
 export type Act = (
   call: (expected: MemoryExpected) => Promise<MemoryView>,
   done?: string,
+  from?: string | null,
 ) => Promise<boolean>;
+
+const switched =
+  "This folder now uses a different memory. Unsaved edits were discarded.";
 
 /** A new nonce is a new request, so re-selecting the same lesson refocuses it. */
 export type LessonFocus = { id: string; nonce: number };
@@ -89,15 +97,21 @@ function BoundMemory({
     setShownNonce(focusLesson?.nonce);
     if (focusLesson) setActive(destination(focusLesson));
   }
-  const [history, setHistory] = useState<MemoryLogEntry[]>([]);
+  const [history, setHistory] = useState<{
+    memoryId: string | null;
+    entries: MemoryLogEntry[];
+  }>({ memoryId: null, entries: [] });
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [imports, setImports] = useState<string[]>();
   const [preview, setPreview] = useState<MemoryExportPreview>();
 
   const show = useCallback((next: MemoryView) => {
+    const before = latest.current?.memoryId;
     latest.current = next;
     setView(next);
+    // Editors remount per memory, so drafts from the old one are gone.
+    if (before && before !== next.memoryId) setStatus(switched);
   }, []);
 
   const reload = useCallback(
@@ -111,17 +125,18 @@ function BoundMemory({
     );
   }, [reload]);
 
+  const memoryId = view?.memoryId ?? null;
   useEffect(() => {
     if (active !== "History" || view?.status !== "bound") return;
     let current = true;
     void memory.history(workspaceId).then(
-      (entries) => current && setHistory(entries),
+      (entries) => current && setHistory({ memoryId, entries }),
       () => current && setStatus("Couldn't load history."),
     );
     return () => {
       current = false;
     };
-  }, [active, workspaceId, view?.status, view?.version]);
+  }, [active, workspaceId, view?.status, view?.version, memoryId]);
 
   useEffect(() => {
     const refresh = () =>
@@ -129,7 +144,11 @@ function BoundMemory({
     window.addEventListener("turing:learned", refresh);
     return () => window.removeEventListener("turing:learned", refresh);
   }, [reload]);
-  const act: Act = async (call, done) => {
+  const act: Act = async (call, done, from) => {
+    if (from !== undefined && from !== (latest.current?.memoryId ?? null)) {
+      setStatus(switched);
+      return false;
+    }
     setBusy(true);
     setStatus("");
     try {
@@ -308,7 +327,7 @@ function BoundMemory({
       </div>
       {tabs.map((tab, index) => (
         <section
-          key={tab}
+          key={`${tab}-${memoryId ?? "none"}`}
           role="tabpanel"
           id={`${id}-panel-${index}`}
           aria-labelledby={`${id}-tab-${index}`}
@@ -333,7 +352,9 @@ function BoundMemory({
             ) : (
               <MemoryHistory
                 view={view}
-                entries={history}
+                // Entries of another memory are never shown or restored from.
+                entries={history.memoryId === memoryId ? history.entries : []}
+                memoryId={history.memoryId}
                 workspaceId={workspaceId}
                 act={act}
               />

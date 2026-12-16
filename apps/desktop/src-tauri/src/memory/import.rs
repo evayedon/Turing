@@ -2,7 +2,7 @@
 //! proposes: nothing here changes the brief or a lesson.
 
 use super::commands::now;
-use super::model::has_credential;
+use super::model::{has_credential, lesson_has_credential};
 use super::model::{
     normalize_scope_path, BriefSection, Lesson, LessonKind, LessonSource, LessonStatus, Scope,
     MAX_LESSON_TEXT_BYTES, MAX_SCOPE_ENTRIES, MAX_SECTION_BYTES,
@@ -85,6 +85,15 @@ fn section_for(heading: &str) -> Option<BriefSection> {
     } else {
         None
     }
+}
+
+/// A lesson's warnings: its text's, plus a credential anywhere approval would scan.
+pub(super) fn lesson_flags(lesson: &Lesson) -> Vec<String> {
+    let mut flags = flags_for(&lesson.text);
+    if !flags.iter().any(|f| f == CREDENTIAL) && lesson_has_credential(lesson) {
+        flags.push(CREDENTIAL.to_owned());
+    }
+    flags
 }
 
 pub(super) fn flags_for(text: &str) -> Vec<String> {
@@ -261,11 +270,7 @@ pub(super) fn parse(file: &str, text: &str) -> Vec<Proposal> {
             continue;
         }
         for mut text in lines.iter().filter_map(|l| bullet(l)).map(str::to_owned) {
-            let mut flags = flags_for(&text);
-            if truncate(&mut text, MAX_LESSON_TEXT_BYTES) {
-                flags.push(SHORTENED.into());
-            }
-            flags.extend(scope_flags.clone());
+            let shortened = truncate(&mut text, MAX_LESSON_TEXT_BYTES);
             let lesson = Lesson {
                 command: None,
                 id: Uuid::new_v4(),
@@ -282,6 +287,11 @@ pub(super) fn parse(file: &str, text: &str) -> Vec<Proposal> {
                 created,
                 updated: created,
             };
+            let mut flags = lesson_flags(&lesson);
+            if shortened {
+                flags.push(SHORTENED.into());
+            }
+            flags.extend(scope_flags.clone());
             push(ProposedChange::Lesson(lesson), flags);
         }
     }

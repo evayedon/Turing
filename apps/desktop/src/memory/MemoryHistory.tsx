@@ -7,11 +7,14 @@ const date = (seconds: number) => new Date(seconds * 1000).toLocaleString();
 export function MemoryHistory({
   view,
   entries,
+  memoryId,
   workspaceId,
   act,
 }: {
   view: MemoryView;
   entries: MemoryLogEntry[];
+  /** The memory the entries were loaded for; restore is sent only to it. */
+  memoryId: string | null;
   workspaceId: string;
   act: Act;
 }) {
@@ -19,10 +22,11 @@ export function MemoryHistory({
     (first, entry) => (!first || entry.version < first.version ? entry : first),
     undefined,
   );
-  const restore = (version: number) =>
+  const restore = (version: number, from: string | null) =>
     void act(
       (expected) => memory.restore(workspaceId, expected, version),
       `Restored version ${version}.`,
+      from,
     );
   return (
     <div className="memory-list">
@@ -47,13 +51,7 @@ export function MemoryHistory({
                   className="quiet-button"
                   type="button"
                   aria-label={`Restore version ${entry.version}`}
-                  onClick={() =>
-                    void act(
-                      (expected) =>
-                        memory.restore(workspaceId, expected, entry.version),
-                      `Restored version ${entry.version}.`,
-                    )
-                  }
+                  onClick={() => restore(entry.version, memoryId)}
                 >
                   Restore this version
                 </button>
@@ -67,7 +65,9 @@ export function MemoryHistory({
               <button
                 className="quiet-button"
                 type="button"
-                onClick={() => restore(view.historyFrom as number)}
+                onClick={() =>
+                  restore(view.historyFrom as number, view.memoryId)
+                }
               >
                 Restore version {view.historyFrom}
               </button>

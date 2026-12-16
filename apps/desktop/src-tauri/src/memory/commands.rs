@@ -336,7 +336,7 @@ impl Workspace {
         }
         // Retire the memory in one locked change, then erase; a failed erase is
         // finished by the next sweep.
-        identity::unbind_memory(&self.local, id)?;
+        identity::unbind_memory(&self.local, &self.key, id)?;
         drop(store);
         identity::erase(&self.local, id)?;
         self.view()
@@ -948,8 +948,8 @@ mod tests {
         answer: bool,
         asked: Cell<usize>,
         picked: Option<PathBuf>,
-        /// Runs while the export dialog is open.
-        during_export: Option<Box<dyn Fn()>>,
+        /// Runs while the export or clear dialog is open.
+        during_dialog: Option<Box<dyn Fn()>>,
     }
 
     impl Approver {
@@ -958,7 +958,7 @@ mod tests {
                 answer,
                 asked: Cell::new(0),
                 picked: None,
-                during_export: None,
+                during_dialog: None,
             }
         }
     }
@@ -970,11 +970,14 @@ mod tests {
         }
         fn clear(&self, _: &str, _: usize) -> bool {
             self.asked.set(self.asked.get() + 1);
+            if let Some(hook) = &self.during_dialog {
+                hook();
+            }
             self.answer
         }
         fn export(&self, _: &str, _: bool) -> bool {
             self.asked.set(self.asked.get() + 1);
-            if let Some(hook) = &self.during_export {
+            if let Some(hook) = &self.during_dialog {
                 hook();
             }
             self.answer
@@ -1355,7 +1358,7 @@ mod tests {
         let preview = ws.export_preview().unwrap();
         let (app, key) = (ws.local.clone(), ws.key.clone());
         let mut yes = Approver::new(true);
-        yes.during_export = Some(Box::new(move || identity::unbind(&app, &key).unwrap()));
+        yes.during_dialog = Some(Box::new(move || identity::unbind(&app, &key).unwrap()));
         assert!(matches!(
             ws.export(&yes, preview.memory_id, preview.version),
             Err(MemoryError::Conflict)
@@ -1391,7 +1394,7 @@ mod tests {
         let mut yes = Approver::new(true);
         let (service2, other) = (service.clone(), other_dir.path().to_owned());
         // Another folder becomes the active workspace while the dialog is open.
-        yes.during_export = Some(Box::new(move || {
+        yes.during_dialog = Some(Box::new(move || {
             service2
                 .registry()
                 .unwrap()
@@ -1501,6 +1504,38 @@ mod tests {
         let after = MemoryStore::open(&ws.local, view.memory_id.unwrap()).unwrap();
         assert_eq!(after.lessons().unwrap(), view.lessons);
         assert_eq!(after.version().unwrap(), view.version);
+    }
+
+    #[test]
+    fn a_credential_in_a_scope_path_is_flagged_and_refused() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ws = with_files(local.path(), files.path());
+        let path = "src/FAKE-TOKEN-0123456789abcdef";
+        assert!(matches!(
+            save(&ws, &lesson("Keep it short", path)),
+            Err(MemoryError::Credential)
+        ));
+        let rules = files.path().join(".cursor").join("rules");
+        std::fs::create_dir_all(&rules).unwrap();
+        std::fs::write(
+            rules.join("a.mdc"),
+            format!("---\nglobs: {path}\n---\n- Keep it short\n"),
+        )
+        .unwrap();
+        let view = ws
+            .import_file(memory_id(&ws), ".cursor/rules/a.mdc")
+            .unwrap();
+        let proposal = &view.proposals[0];
+        let ProposedChange::Lesson(l) = &proposal.change else {
+            panic!("expected a lesson");
+        };
+        assert_eq!(l.scope.paths, [path]);
+        assert!(proposal.flags.iter().any(|f| f == import::CREDENTIAL));
+        let approved = ws.write(view.memory_id, |s| {
+            s.approve_proposal(view.version, proposal.id, None)
+                .map(drop)
+        });
+        assert!(matches!(approved, Err(MemoryError::Credential)));
     }
 
     #[test]
@@ -1658,6 +1693,28 @@ mod tests {
             save(&ws, &lesson("Escape", "../etc")),
             Err(MemoryError::InvalidInput)
         ));
+    }
+
+    #[test]
+    fn a_rebind_while_the_clear_dialog_is_open_is_a_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let a = folder(p, "A", "turing");
+        save(&a, &lesson("Use pnpm", "src")).unwrap();
+        let b = folder(p, "B", "turing");
+        b.attach(&Approver::new(true), true).unwrap();
+        let old = memory_id(&a).unwrap();
+        let local = p.to_owned();
+        let mut yes = Approver::new(true);
+        yes.during_dialog = Some(Box::new(move || {
+            identity::unbind(&local, "A").unwrap();
+            identity::create(&local, "A", None, None).unwrap();
+        }));
+        assert!(matches!(a.clear(&yes), Err(MemoryError::Conflict)));
+        assert!(p.join("memory").join(old.to_string()).is_dir());
+        assert_eq!(memory_id(&b), Some(old));
+        assert_eq!(b.view().unwrap().lessons.len(), 1);
+        assert_ne!(memory_id(&a), Some(old));
     }
 
     #[test]

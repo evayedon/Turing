@@ -53,6 +53,7 @@ export function MemoryBrief({
                         sections: { ...view.brief.sections, [section]: text },
                       }),
                     `${label} saved.`,
+                    view.memoryId,
                   ).then((ok) => {
                     if (ok)
                       setDrafts((current) => ({

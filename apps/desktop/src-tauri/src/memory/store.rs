@@ -5,8 +5,8 @@
 
 pub(crate) mod learning;
 use super::model::{
-    validate_brief, validate_brief_shape, validate_lesson, validate_lesson_shape, Brief,
-    BriefSection, Lesson, LessonSource,
+    is_citation, validate_brief, validate_brief_shape, validate_lesson, validate_lesson_shape,
+    Brief, BriefSection, Lesson, LessonSource,
 };
 use super::MemoryError;
 use crate::agent::checkpoint::atomic_write;
@@ -324,6 +324,7 @@ impl MemoryStore {
 
     fn save_lesson_locked(&self, expected: u64, lesson: &Lesson, actor: Actor) -> Result<u64> {
         self.check_lesson_cap(expected, lesson)?;
+        self.check_citations(lesson)?;
         let target = Target::Lesson(lesson.id);
         self.commit(actor, target, Some(to_value(lesson)?), None, true)
     }
@@ -333,6 +334,31 @@ impl MemoryStore {
         let existing = self.lessons()?;
         if existing.len() >= MAX_LESSONS && !existing.iter().any(|l| l.id == lesson.id) {
             return Err(MemoryError::TooMany);
+        }
+        Ok(())
+    }
+
+    /// A UUID-shaped evidence entry is exempt from the credential scan only as a real
+    /// citation: already on the stored lesson, or naming a task or turn record in this
+    /// memory. Call with the lock held.
+    fn check_citations(&self, lesson: &Lesson) -> Result<()> {
+        let stored: Option<Lesson> = read_json(
+            &self
+                .root
+                .join("lessons")
+                .join(format!("{}.json", lesson.id)),
+        )?;
+        for e in lesson.evidence.iter().filter(|e| is_citation(e)) {
+            let kept = stored.as_ref().is_some_and(|l| l.evidence.contains(e));
+            let recorded = || {
+                ["tasks", "turns"].iter().any(|dir| {
+                    fs::symlink_metadata(self.root.join(dir).join(format!("{e}.json")))
+                        .is_ok_and(|m| m.is_file())
+                })
+            };
+            if !kept && !recorded() {
+                return Err(MemoryError::Credential);
+            }
         }
         Ok(())
     }
@@ -436,6 +462,7 @@ impl MemoryStore {
             ProposedChange::Lesson(mut lesson) => {
                 lesson.source = LessonSource::Proposal;
                 self.check_lesson_cap(expected, &lesson)?;
+                self.check_citations(&lesson)?;
                 let target = Target::Lesson(lesson.id);
                 self.commit(
                     Actor::Proposal,
@@ -812,7 +839,7 @@ mod tests {
 
         let id = super::super::identity::create(dir.path(), "A", None, None).unwrap();
         let stale = MemoryStore::open(dir.path(), id).unwrap();
-        super::super::identity::unbind_memory(dir.path(), id).unwrap();
+        super::super::identity::unbind_memory(dir.path(), "A", id).unwrap();
         super::super::identity::erase(dir.path(), id).unwrap();
         let root = dir.path().join("memory").join(id.to_string());
         assert!(stale.save_brief(0, &brief("x"), Actor::Developer).is_err());

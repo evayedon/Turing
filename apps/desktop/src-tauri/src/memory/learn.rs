@@ -88,13 +88,10 @@ pub(super) fn parse(e: &Evidence, reply: &str) -> Result<Vec<Proposal>, MemoryEr
     validate_lesson_shape(&lesson)?;
     let proposal = |change| Proposal {
         id: Uuid::new_v4(),
-        flags: super::import::flags_for(&match &change {
-            ProposedChange::Brief { text, .. } => text.clone(),
-            ProposedChange::Lesson(l) => {
-                let command = l.command.as_deref().unwrap_or_default().join(" ");
-                format!("{} {command}", l.text)
-            }
-        }),
+        flags: match &change {
+            ProposedChange::Brief { text, .. } => super::import::flags_for(text),
+            ProposedChange::Lesson(l) => super::import::lesson_flags(l),
+        },
         change,
         origin: format!("Teach Turing · {} · {}", e.outcome, e.id),
         created,

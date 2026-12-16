@@ -218,9 +218,13 @@ pub fn unbind(app_local_data: &Path, key: &str) -> Result<()> {
 }
 
 /// Retires a memory in one locked change: every folder binding, its index entry and a
-/// tombstone for its folder. A late `bind` then fails with `NotFound`.
-pub fn unbind_memory(app_local_data: &Path, memory_id: Uuid) -> Result<()> {
+/// tombstone for its folder. A late `bind` then fails with `NotFound`. `key` must still
+/// be bound to `memory_id`; otherwise it is a `Conflict` and nothing changes.
+pub fn unbind_memory(app_local_data: &Path, key: &str, memory_id: Uuid) -> Result<()> {
     change(app_local_data, |b| {
+        if b.workspaces.get(key) != Some(&memory_id) {
+            return Err(MemoryError::Conflict);
+        }
         b.workspaces.retain(|_, id| *id != memory_id);
         b.projects.remove(&memory_id);
         b.clearing.insert(memory_id);
@@ -370,7 +374,7 @@ mod tests {
         let m = create(p, "A", None, None).unwrap();
         bind(p, "B", m, None).unwrap();
         let other = create(p, "C", None, None).unwrap();
-        unbind_memory(p, m).unwrap();
+        unbind_memory(p, "A", m).unwrap();
         assert_eq!(bound_folders(p, m).unwrap(), 0);
         assert_eq!(resolve(p, "C", None).unwrap(), Resolution::Bound(other));
         assert_eq!(bind(p, "D", m, None), Err(MemoryError::NotFound));
@@ -383,7 +387,7 @@ mod tests {
         let i = id("c1", "turing");
         let m = create(p, "A", Some(i.clone()), None).unwrap();
         let kept = create(p, "K", None, None).unwrap();
-        unbind_memory(p, m).unwrap();
+        unbind_memory(p, "A", m).unwrap();
         assert_eq!(bind(p, "A", m, None), Err(MemoryError::NotFound));
         assert_eq!(resolve(p, "A", Some(&i)).unwrap(), Resolution::Unbound);
         let orphan = memory_dir(p, Uuid::new_v4());
@@ -410,7 +414,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
         let m = create(p, "A", None, None).unwrap();
-        unbind_memory(p, m).unwrap();
+        unbind_memory(p, "A", m).unwrap();
         // A file where the folder should be makes the erase fail.
         fs::remove_dir_all(memory_dir(p, m)).unwrap();
         fs::write(memory_dir(p, m), "x").unwrap();
