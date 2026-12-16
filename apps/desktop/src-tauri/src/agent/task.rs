@@ -271,6 +271,8 @@ struct Task<'a> {
     memory_used: Option<MemoryUse>,
     /// Follow-up lessons already in `messages` but not yet sent to the model.
     pending_memory: Vec<Uuid>,
+    /// Bytes of memory text already in `messages`; one budget covers the whole task.
+    memory_bytes: usize,
 }
 
 pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
@@ -302,6 +304,7 @@ pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
     }
     messages.push(json!({"role":"user","content":ctx.request}));
     let memory_used = ctx.memory.as_ref().map(MemorySection::used);
+    let memory_bytes = ctx.memory.as_ref().map_or(0, |m| m.text.len());
     let client = model::client(ctx.cloud.is_some())?;
     let memory_root = ctx.memory.as_ref().and_then(|m| m.binding.clone());
     let start_head = memory_root.as_ref().and_then(|_| {
@@ -340,6 +343,7 @@ pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
         mcp_gone: HashSet::new(),
         memory_used,
         pending_memory: Vec::new(),
+        memory_bytes,
     };
     let result = async {
         task.emit(AgentEvent::Planning)?;
@@ -440,6 +444,8 @@ impl Task<'_> {
             verification: json!({
             "startHead":self.start_head,
             "command": self.verification.first().map(|a|excerpt(&a.join(" "),512)),
+            // The exact approved argv list, in order, for replay.
+            "commands": self.verification.iter().map(|argv| argv.iter().map(|arg| excerpt(arg, 512)).collect::<Vec<_>>()).collect::<Vec<_>>(),
             "checks":self.check_results,
             "result":review.map(|v|&v.verification),
             "reason":review.map(|v|&v.reason),
@@ -785,6 +791,7 @@ impl Task<'_> {
                 sandbox,
             })?;
             if let Some(section) = followup {
+                self.memory_bytes += section.text.len();
                 self.messages
                     .push(json!({"role":"system","content":section.text}));
                 // Credited in `next_completion`, once the request carrying it is sent.
@@ -929,7 +936,14 @@ impl Task<'_> {
             let file = registry.read(self.ctx.owner, self.ctx.workspace_id, path);
             file.ok().map(|f| f.content)
         };
-        crate::memory::followup_for(&store, self.ctx.request, files, &used.lesson_ids, &read)
+        crate::memory::followup_for(
+            &store,
+            self.ctx.request,
+            files,
+            &used.lesson_ids,
+            self.memory_bytes,
+            &read,
+        )
     }
 
     fn release(&mut self, checkpoint: &Checkpoint) -> Result<(), AgentError> {

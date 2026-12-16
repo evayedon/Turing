@@ -104,9 +104,11 @@ pub(crate) struct Snapshot {
     pub(crate) brief: Brief,
     pub(crate) lessons: Vec<Lesson>,
     pub(crate) proposals: Vec<Proposal>,
-    /// Newest first.
     pub(crate) learning: bool,
+    /// Newest first.
     pub(crate) history: Vec<LogEntry>,
+    /// New task outcomes cannot be recorded: every kept record is cited.
+    pub(crate) task_history_full: bool,
 }
 
 /// Test setup standing in for `identity::create`, the only maker of a memory's root.
@@ -213,6 +215,7 @@ impl MemoryStore {
             proposals: self.proposals()?,
             learning: self.learning()?,
             history: self.history()?,
+            task_history_full: self.task_history_full_locked()?,
         })
     }
 

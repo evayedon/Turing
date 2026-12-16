@@ -135,14 +135,17 @@ pub(crate) fn checks_for(
 }
 
 /// Scoped lessons for `files` that were not sent yet, as one follow-up section;
-/// `None` when nothing new matches.
+/// `None` when nothing new matches. `spent` is the memory text already sent, so
+/// the first section and the follow-up together stay within one budget.
 pub(crate) fn followup_for(
     store: &MemoryStore,
     request: &str,
     files: &[String],
     sent: &[Uuid],
+    spent: usize,
     read: &dyn Fn(&str) -> Option<String>,
 ) -> Option<MemorySection> {
+    let budget = section::MAX_SECTION_BYTES.checked_sub(spent)?;
     let (version, _, mut lessons) = store.prompt_inputs().ok()?;
     lessons.retain(|l| {
         !sent.contains(&l.id) && !(l.scope.paths.is_empty() && l.scope.symbols.is_empty())
@@ -150,7 +153,7 @@ pub(crate) fn followup_for(
     let file_text = |p: &str| read(p).filter(|t| t.len() <= MAX_FILE_TEXT_BYTES);
     let mut paths = paths_in(request);
     paths.extend(files.iter().cloned());
-    let section = build(
+    let section = section::build_within(
         &SectionInput {
             brief: &model::Brief::default(),
             lessons: &lessons,
@@ -160,8 +163,9 @@ pub(crate) fn followup_for(
             file_text: &file_text,
         },
         version,
+        budget,
     );
-    (!section.lesson_ids.is_empty()).then_some(section)
+    (!section.lesson_ids.is_empty() && section.text.len() <= budget).then_some(section)
 }
 
 #[cfg(test)]

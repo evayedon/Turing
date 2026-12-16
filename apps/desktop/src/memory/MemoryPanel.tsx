@@ -258,6 +258,13 @@ function BoundMemory({
           </span>
         </label>
       )}
+      {view.status === "bound" && view.taskHistoryFull && (
+        <p className="memory-warning" role="note">
+          Task history is full. New Agent outcomes are not being recorded,
+          because lessons or proposals cite every stored task. Delete or edit
+          lessons that cite old tasks, or dismiss proposals, to make room.
+        </p>
+      )}
       <div className="extensions-tabs" role="tablist" aria-label="Memory">
         {tabs.map((tab, index) => (
           <button

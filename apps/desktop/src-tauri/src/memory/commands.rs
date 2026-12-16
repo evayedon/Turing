@@ -115,6 +115,9 @@ pub(crate) struct MemoryView {
     history_from: Option<u64>,
     #[serde(skip_serializing_if = "enabled")]
     learning: bool,
+    /// New Agent outcomes are being dropped: the task history is full of cited records.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    task_history_full: bool,
 }
 
 impl MemoryView {
@@ -129,6 +132,7 @@ impl MemoryView {
             bound_folders: 0,
             history_from: None,
             learning: true,
+            task_history_full: false,
         }
     }
 }
@@ -192,6 +196,7 @@ impl Workspace {
                 offer: None,
                 bound_folders,
                 learning: snap.learning,
+                task_history_full: snap.task_history_full,
                 history_from: snap.history.last().map(|e| e.version - 1),
             });
         }

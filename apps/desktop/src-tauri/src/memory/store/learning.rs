@@ -3,6 +3,7 @@ use super::*;
 use crate::memory::model::LessonStatus;
 use crate::memory::section::{path_matches, whole_word};
 use serde_json::json;
+use std::collections::HashSet;
 
 const TASK_LIMIT: usize = 128;
 const RECORD_LIMIT: usize = 96 * 1024;
@@ -60,7 +61,11 @@ impl MemoryStore {
         self.reconcile()?;
         write_json(&self.root, "learning.json", &on)
     }
-    fn adjust(&self, e: &Evidence, delta: i32, scoped: bool) -> Result<()> {
+    /// Moves the weight of each active lesson `e` used by `delta`, within -3..=3; at -2 the
+    /// lesson is demoted. With `scoped`, only lessons whose scope covers the affected files
+    /// move. With `general` false, unscoped (general) lessons stay as they are: an outcome
+    /// with no reason given says nothing about a lesson that applies everywhere.
+    fn adjust(&self, e: &Evidence, delta: i32, scoped: bool, general: bool) -> Result<()> {
         let affected: Vec<_> = e
             .files
             .iter()
@@ -70,6 +75,7 @@ impl MemoryStore {
         for mut l in self.lessons()? {
             if l.status != LessonStatus::Active
                 || !e.lesson_ids.contains(&l.id)
+                || (!general && l.scope.paths.is_empty() && l.scope.symbols.is_empty())
                 || (scoped && !applies(&l, &affected))
             {
                 continue;
@@ -100,8 +106,34 @@ impl MemoryStore {
         if bytes.len() > RECORD_LIMIT {
             return Err(MemoryError::TooLarge);
         }
+        let records = self.task_records(&dir)?;
+        if records.len() >= TASK_LIMIT {
+            let cited = self.cited()?;
+            let path = records
+                .into_iter()
+                .map(|(_, p)| p)
+                .find(|p| !is_cited(&cited, p))
+                .ok_or(MemoryError::TooMany)?;
+            fs::remove_file(path).map_err(|_| MemoryError::Io)?;
+        }
+        atomic_write(&dir, &name, &bytes).map_err(|_| MemoryError::Io)?;
+        if self.learning()? {
+            if let Some(correction) = &e.correction {
+                // A bare roll back or a Keep after edits records the outcome as its
+                // correction; only a reason the developer wrote counts against
+                // general lessons.
+                self.adjust(e, -1, true, correction != &e.outcome)?
+            } else if e.outcome == "kept" {
+                self.adjust(e, 1, false, true)?
+            }
+        }
+        Ok(())
+    }
+
+    /// Task records in `dir`, oldest first.
+    fn task_records(&self, dir: &Path) -> Result<Vec<(std::time::SystemTime, PathBuf)>> {
         let mut records = Vec::new();
-        for entry in fs::read_dir(&dir).map_err(|_| MemoryError::Io)? {
+        for entry in fs::read_dir(dir).map_err(|_| MemoryError::Io)? {
             let item = entry.map_err(|_| MemoryError::Io)?;
             let path = item.path();
             if path.extension().is_none_or(|x| x != "json") {
@@ -117,37 +149,38 @@ impl MemoryStore {
                 path,
             ));
         }
-        if records.len() >= TASK_LIMIT {
-            let mut pinned = std::collections::HashSet::new();
-            for l in self.lessons()? {
-                pinned.extend(l.evidence)
-            }
-            for p in self.proposals()? {
-                if let ProposedChange::Lesson(l) = p.change {
-                    pinned.extend(l.evidence)
-                }
-            }
-            records.sort();
-            let path = records
-                .into_iter()
-                .map(|(_, p)| p)
-                .find(|p| {
-                    p.file_stem()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| !pinned.contains(s))
-                })
-                .ok_or(MemoryError::TooMany)?;
-            fs::remove_file(path).map_err(|_| MemoryError::Io)?;
+        records.sort();
+        Ok(records)
+    }
+
+    /// Evidence IDs that a lesson or a pending proposal cites; their records are never pruned.
+    fn cited(&self) -> Result<HashSet<String>> {
+        let mut cited = HashSet::new();
+        for l in self.lessons()? {
+            cited.extend(l.evidence)
         }
-        atomic_write(&dir, &name, &bytes).map_err(|_| MemoryError::Io)?;
-        if self.learning()? {
-            if e.correction.is_some() {
-                self.adjust(e, -1, true)?
-            } else if e.outcome == "kept" {
-                self.adjust(e, 1, false)?
+        for p in self.proposals()? {
+            if let ProposedChange::Lesson(l) = p.change {
+                cited.extend(l.evidence)
             }
         }
-        Ok(())
+        Ok(cited)
+    }
+
+    /// True when the task history is at its limit and every record is cited, so a new
+    /// task outcome cannot be recorded until a citing lesson or proposal goes. Caller
+    /// holds the lock.
+    pub(super) fn task_history_full_locked(&self) -> Result<bool> {
+        let dir = self.root.join("tasks");
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return Ok(false);
+        }
+        let records = self.task_records(&dir)?;
+        if records.len() < TASK_LIMIT {
+            return Ok(false);
+        }
+        let cited = self.cited()?;
+        Ok(records.iter().all(|(_, p)| is_cited(&cited, p)))
     }
 
     fn evidence(&self, id: Uuid, ask: bool) -> Result<(PathBuf, String, Evidence)> {
@@ -195,7 +228,7 @@ impl MemoryStore {
                 e.vote = Some(v);
                 e.correction = (!v).then(|| excerpt(note, 1024));
                 write_json(&dir, &name, &e)?;
-                self.adjust(&e, if v { delta } else { -delta }, false)?;
+                self.adjust(&e, if v { delta } else { -delta }, false, true)?;
             }
         }
         Ok((e.correction.is_some() && !e.drafted).then_some(e))
@@ -226,6 +259,12 @@ impl MemoryStore {
         entries.truncate(500);
         write_json(&self.root, "dismissed.json", &entries)
     }
+}
+
+fn is_cited(cited: &HashSet<String>, path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| cited.contains(s))
 }
 
 pub(crate) fn hunk(before: &str, after: &str) -> (String, String) {
@@ -315,6 +354,41 @@ mod tests {
     }
 
     #[test]
+    fn a_roll_back_without_a_reason_leaves_general_lessons_alone() {
+        let (_dir, s, mut e) = fixture();
+        let mut general = s.lessons().unwrap().remove(0);
+        general.id = Uuid::new_v4();
+        general.scope = Scope::default();
+        s.save_lesson(s.version().unwrap(), &general, Actor::Developer)
+            .unwrap();
+        e.lesson_ids.push(general.id);
+        let weight = |id: Uuid| {
+            let l = s
+                .lessons()
+                .unwrap()
+                .into_iter()
+                .find(|l| l.id == id)
+                .unwrap();
+            (l.weight, l.status)
+        };
+        for outcome in ["rolledBack", "rolledBack", "keptAfterEdits"] {
+            e.id = Uuid::new_v4();
+            e.outcome = outcome.into();
+            e.correction = Some(outcome.into());
+            e.files[0]["edited"] = json!(true);
+            s.record_task(&e).unwrap();
+        }
+        assert_eq!(weight(general.id), (0, LessonStatus::Active));
+        // The scoped lesson covers the touched file, so the bare outcomes still count.
+        assert_eq!(weight(e.lesson_ids[0]).1, LessonStatus::Demoted);
+        e.id = Uuid::new_v4();
+        e.outcome = "rolledBack".into();
+        e.correction = Some("Never edit generated files".into());
+        s.record_task(&e).unwrap();
+        assert_eq!(weight(general.id), (-1, LessonStatus::Active));
+    }
+
+    #[test]
     fn ratings_require_a_real_turn_and_never_double_count() {
         let (_dir, s, e) = fixture();
         assert!(matches!(
@@ -401,6 +475,25 @@ mod tests {
             fs::read_dir(s.root.join("tasks")).unwrap().count(),
             TASK_LIMIT
         );
+        assert!(!s.snapshot_locked().unwrap().task_history_full);
+        // Once every kept record is cited, new outcomes are refused and the panel is told.
+        lesson.evidence = fs::read_dir(s.root.join("tasks"))
+            .unwrap()
+            .map(|f| {
+                f.unwrap()
+                    .path()
+                    .file_stem()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        s.save_lesson(s.version().unwrap(), &lesson, Actor::Developer)
+            .unwrap();
+        assert!(s.snapshot_locked().unwrap().task_history_full);
+        e.id = Uuid::new_v4();
+        assert_eq!(s.record_task(&e), Err(MemoryError::TooMany));
         e.id = Uuid::new_v4();
         e.request = "x".repeat(RECORD_LIMIT);
         assert_eq!(s.record_task(&e), Err(MemoryError::TooLarge));

@@ -74,6 +74,8 @@ export interface MemoryOffer {
 
 export interface MemoryView {
   learning?: boolean;
+  /** Present and true when new Agent outcomes cannot be recorded: every kept record is cited. */
+  taskHistoryFull?: boolean;
   /** "offer": a memory of the same Git project exists; nothing is bound yet. */
   status: "bound" | "offer" | "none";
   version: number;
@@ -104,6 +106,8 @@ export interface LearningEvidence {
   }[];
   verification: {
     command: string | null;
+    /** Every approved verification argv, in order (records from v0.5 Part 3 on). */
+    commands?: string[][];
     checks?: {
       command: string;
       exitCode: number | null;

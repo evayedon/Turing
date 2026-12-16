@@ -1521,18 +1521,23 @@ Ask builds a memory section of at most 24 KiB from the brief and the lessons
 scoped to the question. It is sent as its own system message after the Ask
 policy and before the user message. The Agent does the same at task start, and
 may send one extra memory system message after plan approval, for the planned
-files. Both show the brief version and lesson IDs under "Used memory".
+files. That follow-up gets only what the first section left of the 24 KiB, so
+one task never sends more than 24 KiB of memory in total. The budget is a fixed
+size, not a share of the model's context window, which Turing does not know.
+Both show the brief version and lesson IDs under "Used memory".
 
 **Learning from outcomes.** For a bound project the Rust host records task
 evidence in `tasks/<uuid>.json`. It includes the request, plan, model, starting
 Git commit when available, reviewed paths and excerpts, per-check commands
-and results, lesson IDs, decision, and optional correction. Sensitive-content
+and results, the full ordered list of approved verification argv (for replay),
+lesson IDs, decision, and optional correction. Sensitive-content
 filters and size limits apply. The host compares saved versions against the
 checkpoint when the developer chooses Keep. Unsaved buffers are invisible to
 this comparison. A later save by another process can also count as an edit.
 The host stores up to 128 records of 96 KiB each, retaining cited records in
 preference to uncited ones. If all records are pinned, new evidence cannot be
-stored. A Git commit and bounded excerpts cannot reproduce a dirty worktree.
+stored; the Memory panel then shows a "Task history is full" notice until a
+citing lesson or proposal goes. A Git commit and bounded excerpts cannot reproduce a dirty worktree.
 
 With Ask retention on, up to 1,000 local turn records link Ask request IDs
 to the question excerpt, model and lessons used. The host looks up ratings
@@ -1544,7 +1549,11 @@ pruned or the project memory is cleared.
 **Learn from outcomes** defaults on for a bound memory, shared by its attached
 folders. Pausing stops weight updates and drafting. Evidence capture is separate.
 Active lessons used in a clean Keep or rated helpful gain one point. Rollbacks,
-Teach Turing corrections in scope, and unhelpful answers subtract one. Saved
+Teach Turing corrections in scope, and unhelpful answers subtract one. A
+rollback or Keep after edits with no reason typed only moves scoped lessons
+that cover the touched paths: it says nothing about a general (unscoped)
+lesson, so general lessons lose weight only from a written Teach Turing
+reason or an unhelpful rating. Saved
 edits narrow penalties to edited paths or matching symbols. Weights clamp to
 −3 through +3. At −2 a lesson is demoted and stops appearing in prompts.
 Restore lesson returns it to active at zero. History can undo score changes.

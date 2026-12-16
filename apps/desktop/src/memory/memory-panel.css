@@ -118,6 +118,15 @@
   font: var(--nebula-xs)/1.6 var(--nebula-mono);
 }
 .learning-evidence summary:focus-visible,
+.memory-warning {
+  margin: 0 0 var(--nebula-s2);
+  padding: var(--nebula-s2);
+  font-size: var(--nebula-xs);
+  line-height: 1.5;
+  background: var(--nebula-raised);
+  border: 1px solid var(--nebula-warning);
+  border-radius: 6px;
+}
 .learning-switch input:focus-visible {
   outline: var(--nebula-focus);
 }

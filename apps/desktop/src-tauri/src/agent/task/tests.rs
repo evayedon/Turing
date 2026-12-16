@@ -2246,6 +2246,40 @@ fn planned_files_add_their_lessons_once() {
 }
 
 #[test]
+fn the_first_section_and_the_followup_share_one_budget() {
+    let fixture = Fixture::new(&[("src/a.rs", "fn a() {}\n")]);
+    // General lessons alone fill the budget before the plan names any file.
+    let general: Vec<String> = (0..40)
+        .map(|i| format!("{i} {}", "g".repeat(1000)))
+        .collect();
+    let mut lessons: Vec<(&str, &[&str])> = general.iter().map(|t| (t.as_str(), &[][..])).collect();
+    // Longer than whatever the first section leaves, header included.
+    let scoped = format!("Rule for a. {}", "a".repeat(1000));
+    lessons.push((&scoped, &["src/a.rs"]));
+    fixture.bind_memory(&lessons);
+    let stub = Stub::default();
+    let plan_a = one(
+        "submit_plan",
+        json!({"summary":"s","steps":["s"],"files":["src/a.rs"]}),
+    );
+    let (result, requests) = fixture.run(
+        vec![plan_a, one("list_files", json!({})), finish()],
+        &stub,
+        &mut FakeVerifier::new(true, &[]),
+    );
+    assert_eq!(result, Ok(()));
+    let last = sent_messages(requests.last().unwrap());
+    let memory: usize = last
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .filter(|text| text.starts_with(crate::memory::MEMORY_HEADER))
+        .map(str::len)
+        .sum();
+    assert!(memory > 20 * 1024 && memory <= 24 * 1024, "{memory}");
+    assert!(!requests.last().unwrap().contains("Rule for a."));
+}
+
+#[test]
 fn no_memory_sends_the_v0_4_messages_unchanged() {
     let fixture = Fixture::new(&[("a.txt", "a\n")]);
     let stub = Stub::default();
@@ -2345,6 +2379,33 @@ fn checks_run_in_order_and_a_later_success_does_not_hide_a_failure() {
             timed_out: false,
         },
     );
+}
+
+#[test]
+fn the_task_record_keeps_every_approved_command_in_order() {
+    let fixture = Fixture::new(&[("a.txt", "a\n")]);
+    fixture.bind_memory(&[("Prefer small functions.", &[])]);
+    let stub = Stub {
+        additional: vec![argv(&["cargo", "test"])],
+        ..Stub::tests(&["pnpm", "test"])
+    };
+    let mut verifier = FakeVerifier::new(true, &[Some(0), Some(0)]);
+    let (result, _) = fixture.run(
+        vec![plan(None), one("run_tests", json!({})), finish()],
+        &stub,
+        &mut verifier,
+    );
+    assert_eq!(result, Ok(()));
+    let key = crate::drafts::approved(&fixture.service.registry().unwrap(), OWNER, &fixture.id)
+        .unwrap()
+        .0;
+    let store = crate::memory::for_workspace(fixture.app_data.path(), &key).unwrap();
+    let evidence = store.inspect_evidence(fixture.task).unwrap();
+    assert_eq!(
+        evidence.verification["commands"],
+        json!([["pnpm", "test"], ["cargo", "test"]])
+    );
+    assert_eq!(evidence.verification["command"], "pnpm test");
 }
 
 #[test]

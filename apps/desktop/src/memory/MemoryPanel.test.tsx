@@ -307,6 +307,20 @@ it("pauses learning and restores demoted lessons at neutral weight", async () =>
   });
 });
 
+it("warns only when the task history is full", async () => {
+  ipc.state.mockResolvedValue({ ...view, taskHistoryFull: true });
+  panel();
+  expect((await screen.findByRole("note")).textContent).toMatch(
+    /New Agent outcomes are not being recorded/,
+  );
+});
+
+it("shows no history warning while outcomes can be recorded", async () => {
+  panel();
+  await screen.findByRole("checkbox", { name: /Learn from outcomes/ });
+  expect(screen.queryByRole("note")).toBeNull();
+});
+
 it("previews and edits the exact check arguments before saving a lesson", async () => {
   const user = userEvent.setup();
   const lesson: Lesson = {
