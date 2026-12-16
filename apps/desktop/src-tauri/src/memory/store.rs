@@ -349,7 +349,11 @@ impl MemoryStore {
                 .join(format!("{}.json", lesson.id)),
         )?;
         for e in lesson.evidence.iter().filter(|e| is_citation(e)) {
-            let kept = stored.as_ref().is_some_and(|l| l.evidence.contains(e));
+            // Record files are named in lower case; citations compare without case.
+            let e = e.to_ascii_lowercase();
+            let kept = stored
+                .as_ref()
+                .is_some_and(|l| l.evidence.iter().any(|x| x.eq_ignore_ascii_case(&e)));
             let recorded = || {
                 ["tasks", "turns"].iter().any(|dir| {
                     fs::symlink_metadata(self.root.join(dir).join(format!("{e}.json")))

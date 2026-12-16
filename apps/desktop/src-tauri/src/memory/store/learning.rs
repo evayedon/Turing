@@ -495,6 +495,10 @@ mod tests {
         l.evidence = vec![e.id.to_string()];
         assert_eq!(save(&l), Err(MemoryError::Credential));
         s.record_task(&e).unwrap();
+        // An upper-case citation of a known record is the same citation.
+        l.evidence = vec![e.id.to_string().to_ascii_uppercase()];
+        save(&l).unwrap();
+        l.evidence = vec![e.id.to_string()];
         save(&l).unwrap();
         // Once stored, the citation stays valid even after its record is pruned.
         fs::remove_file(s.root.join("tasks").join(format!("{}.json", e.id))).unwrap();

@@ -103,10 +103,20 @@ fn checked(s: &str, max: usize, allow_empty: bool) -> Result<(), MemoryError> {
 /// "design" or "authorization" pass.
 pub(crate) fn has_credential(text: &str) -> bool {
     let tokens: Vec<&str> = text.split_whitespace().collect();
-    tokens.iter().enumerate().any(|(i, token)| {
-        crate::mcp::import::looks_like_secret_value(token)
-            || assignment(token, tokens.get(i + 1).copied())
-    })
+    tokens
+        .iter()
+        .enumerate()
+        .any(|(i, token)| secret_value(token) || assignment(token, tokens.get(i + 1).copied()))
+}
+
+/// Memory's stricter form of the MCP secret-value rule: the token must also hold an
+/// unbroken run of 16 or more ASCII letters and digits, so dated or kebab-case names
+/// such as `2026-12-11-v0.5-part1-memory-foundation` are not secrets.
+fn secret_value(token: &str) -> bool {
+    crate::mcp::import::looks_like_secret_value(token)
+        && token
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|run| run.len() >= 16)
 }
 
 const SECRET_NAMES: [&str; 7] = [
@@ -460,6 +470,33 @@ mod tests {
             l.text = prose.into();
             assert_eq!(validate_lesson(&l), Ok(()), "{prose:?}");
         }
+    }
+
+    #[test]
+    fn dated_names_pass_but_real_secret_values_do_not() {
+        let dated = "2026-12-11-v0.5-part1-memory-foundation";
+        let mut l = lesson();
+        for path in [dated, "src/2026-12-11-release-notes/x.md"] {
+            assert!(!has_credential(path), "{path:?}");
+            l.text = format!("Notes live in {path}");
+            assert_eq!(validate_lesson(&l), Ok(()), "{path:?}");
+            l.scope.paths = vec![path.into()];
+            assert_eq!(validate_lesson(&l), Ok(()), "{path:?}");
+        }
+        let github = format!("ghp_{}", "aB3".repeat(12));
+        for secret in [
+            "FAKE-TOKEN-0123456789abcdef",
+            "api_key: abc123",
+            "password=hunter2",
+            github.as_str(),
+        ] {
+            assert!(has_credential(secret), "{secret:?}");
+            l.text = format!("Use {secret}");
+            l.scope.paths.clear();
+            assert_eq!(validate_lesson(&l), Err(Credential), "{secret:?}");
+        }
+        // MCP import keeps its own, wider rule.
+        assert!(crate::mcp::import::looks_like_secret_value(dated));
     }
 
     #[test]

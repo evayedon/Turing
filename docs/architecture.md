@@ -1601,10 +1601,11 @@ proposal warnings alike: brief sections, lesson text, evidence, a check
 lesson's command (its argv joined in order, so `token:` and its value stay
 together), and every scope path, path component and symbol. It refuses
 (`CREDENTIAL`) a long token-like value (20 or more of `[A-Za-z0-9._-]` with a
-digit and a letter) or a `name=value` / `name: value` assignment whose name
+digit and a letter, holding an unbroken run of 16 or more ASCII letters and
+digits, so dated or kebab-case names pass; MCP import keeps its wider rule) or a `name=value` / `name: value` assignment whose name
 names a secret (token, secret, password, passwd, API key, auth, bearer) and
 whose value is not a placeholder. Only a canonical hyphenated UUID in evidence
-is exempt, and only as a citation: the store accepts it when the stored lesson
+is exempt, compared without case, and only as a citation: the store accepts it when the stored lesson
 already has it or when it names a task or turn record in the same memory,
 checked under the guard. Imported, drafted and Teach Turing proposals may carry
 such text, flagged "May contain a credential."; approving one unedited is
@@ -1627,7 +1628,8 @@ frontend workspace ID alone grants nothing.
 Known limits:
 
 - The credential check is a heuristic: a secret written as plain prose, or a
-  short value outside an assignment, is not detected.
+  value outside an assignment without a 16-character letter-and-digit run, is
+  not detected.
 - Directory sync is a no-op on Windows, so a crash there may lose the last
   write's durability.
 - The editor save path on Windows has a window where the target name is briefly
