@@ -137,24 +137,28 @@ it("lists the lessons a task used and opens one in the Memory panel", async () =
     lessons: [{ id: "l1", text: "Use pnpm" }],
   } as never);
   const openLesson = vi.fn();
-  render(
+  const panel = (workspaceId: string) => (
     <AgentReview
       taskId="task"
-      workspaceId="ws"
+      workspaceId={workspaceId}
       review={{
         ...review,
         memory: { briefVersion: 3, lessonIds: ["l1", "gone"] },
       }}
       openLesson={openLesson}
       onDecide={vi.fn()}
-    />,
+    />
   );
+  const { rerender } = render(panel("ws"));
   expect(memory.state).not.toHaveBeenCalled();
   const user = userEvent.setup();
   await user.click(screen.getByText("Used memory: 2 lessons · brief v3"));
   await user.click(await screen.findByRole("button", { name: "Use pnpm" }));
   expect(openLesson).toHaveBeenCalledWith("l1");
   expect(screen.getByText("(lesson removed)")).toBeTruthy();
+  rerender(panel("other"));
+  expect(screen.queryByText("Use pnpm")).toBeNull();
+  expect(memory.state).toHaveBeenCalledTimes(1);
 });
 
 it("shows no memory disclosure when none was used", () => {
@@ -190,4 +194,29 @@ it("drops stale lesson text after a memory change, discarding older lookups", as
   );
   expect(await screen.findByText("(lesson removed)")).toBeTruthy();
   expect(screen.queryByText("Old text")).toBeNull();
+});
+
+it("clears used memory on workspace switches and retries failed lookups", async () => {
+  vi.mocked(memory.state).mockReset();
+  const user = userEvent.setup();
+  const panel = (workspaceId: string) => (
+    <AgentReview
+      taskId="task"
+      workspaceId={workspaceId}
+      review={{ ...review, memory: { briefVersion: 1, lessonIds: ["l1"] } }}
+      onDecide={vi.fn()}
+    />
+  );
+  vi.mocked(memory.state)
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockRejectedValueOnce(new Error("retry failed"));
+  const { rerender } = render(panel("first"));
+  await user.click(screen.getByText(/Used memory/));
+  await user.click(await screen.findByRole("button", { name: "Try again" }));
+  expect(memory.state).toHaveBeenCalledTimes(2);
+  expect(await screen.findByText(/Couldn't load the lessons/)).toBeTruthy();
+  expect(screen.queryByText("Loading…")).toBeNull();
+  rerender(panel("second"));
+  expect(screen.queryByText(/Couldn't load the lessons/)).toBeNull();
+  expect(screen.getByText(/Used memory/).closest("details")?.open).toBe(false);
 });

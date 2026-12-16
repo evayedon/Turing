@@ -349,3 +349,103 @@ it("shows the MCP tools and their effective rules in the plan", async () => {
     "Issues · search · Ask",
   );
 });
+
+it("keeps local task outcomes and checks per workspace without saving source or output", async () => {
+  const ui = render(<AskPanel {...props} />);
+  const user = await start();
+  emit({
+    kind: "command",
+    argv: ["pnpm", "test"],
+    tests: true,
+    network: false,
+    outcome: {
+      exitCode: 0,
+      timedOut: false,
+      cancelled: false,
+      truncated: false,
+      stdout: "private output",
+      stderr: "",
+      sandboxed: true,
+    },
+  });
+  emit({
+    kind: "edit",
+    relativePath: "sum.js",
+    change: "modified",
+    before: "private source",
+    after: "private edit",
+  });
+  emit({
+    kind: "finished",
+    outcome: "rollBack",
+    report: {
+      complete: false,
+      files: [{ relativePath: "sum.js", outcome: "skipped" }],
+    },
+  });
+  ui.unmount();
+  expect(JSON.stringify(localStorage)).not.toContain("private");
+  const other = render(
+    <AskPanel {...props} workspaceId="other" workspacePath="/other" />,
+  );
+  await user.click(screen.getByRole("radio", { name: "Agent" }));
+  expect(screen.queryByText("Task history")).toBeNull();
+  other.unmount();
+  render(<AskPanel {...props} />);
+  await user.click(screen.getByText("Task history"));
+  await user.click(screen.getByText("Fix the sum"));
+  expect(screen.getByText("Rollback incomplete")).toBeTruthy();
+  expect(screen.getByText("modified · sum.js · skipped")).toBeTruthy();
+  expect(screen.getByText("pnpm test · Passed")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "Clear history" }));
+  await user.click(screen.getByRole("button", { name: "Confirm clear" }));
+  expect(screen.queryByText("Task history")).toBeNull();
+  expect(JSON.stringify(localStorage)).not.toContain("sum.js");
+});
+
+it("shows the final kept files and verification without retaining arbitrary arguments", async () => {
+  render(<AskPanel {...props} />);
+  const user = await start();
+  emit({
+    kind: "command",
+    argv: ["custom", "secret-argument"],
+    tests: true,
+    network: false,
+    outcome: {
+      exitCode: 2,
+      timedOut: false,
+      cancelled: false,
+      truncated: false,
+      stdout: "",
+      stderr: "",
+      sandboxed: true,
+    },
+  });
+  emit({
+    kind: "review",
+    reason: { kind: "finished" },
+    files: [
+      {
+        relativePath: "src/index.ts",
+        change: "created",
+        before: null,
+        after: "secret-code",
+      },
+    ],
+    untrackedChanges: [],
+    gitWarnings: [],
+    verification: { status: "failed", exitCode: 2, timedOut: false },
+    sandboxed: true,
+    summary: null,
+    memory: null,
+  });
+  emit({ kind: "finished", outcome: "keep", report: null });
+  const history = screen.getByText("Task history");
+  history.focus();
+  await user.keyboard("{Enter}");
+  await user.click(screen.getByText("Kept"));
+  expect(screen.getByText("created · src/index.ts")).toBeTruthy();
+  expect(screen.getByText("Verification failed")).toBeTruthy();
+  expect(screen.getByText("Test command · Exit 2")).toBeTruthy();
+  expect(JSON.stringify(localStorage)).not.toContain("secret");
+});

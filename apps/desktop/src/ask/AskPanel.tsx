@@ -152,6 +152,8 @@ export function AskPanel(props: AskPanelProps) {
       {visitedAgent && (
         <div className="assistant-view" hidden={mode !== "agent"}>
           <AgentPanel
+            key={props.workspaceId}
+            workspacePath={props.workspacePath}
             workspaceId={props.workspaceId}
             dirtyPaths={props.dirtyPaths ?? EMPTY_DIRTY_PATHS}
             openFile={props.openFile}

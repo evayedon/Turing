@@ -1130,6 +1130,20 @@ The agent loop runs in the Rust host (SAD ADR-011). Turing AI offers separate
 **Ask** and **Agent** modes. The frontend sends requests through scoped Tauri
 commands and renders the Rust event stream.
 
+**Local task history.** In Agent, expand Task history and select a task to
+inspect the decision, reviewed paths, and checks. The panel keeps up to 20
+completed or failed task summaries in localStorage per workspace path. Without
+a path, history lasts only while the panel is mounted. The first 180 characters
+of a request can contain sensitive information. Each summary includes up to
+20 file changes and 20 commands. Only recognized test commands retain their
+names. Other commands show a generic label and result. File contents and
+command output stay out of the archive. Clear history removes the saved list
+for that path after confirmation. It leaves the current conversation and
+native recovery checkpoints intact.
+
+This frontend history is separate from the planned Rust evidence records
+for learning. It cannot reconstruct diffs or recover interrupted tasks.
+
 Modules under `apps/desktop/src-tauri/src/`:
 
 - `agent.rs` defines events and errors. `agent/service.rs` binds sessions and

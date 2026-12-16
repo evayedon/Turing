@@ -1,3 +1,4 @@
+import { TaskHistory } from "./TaskHistory";
 import { AgentReview, RollbackIssues } from "./AgentReview";
 import { useEffect, useId, useRef, useState } from "react";
 import type { AgentEvent, AgentRequest } from "@turing/contracts";
@@ -10,6 +11,7 @@ type Plan = Extract<AgentEvent, { kind: "plan" }>;
 
 export function AgentPanel({
   workspaceId,
+  workspacePath,
   dirtyPaths,
   openFile,
   activeChanged,
@@ -17,6 +19,7 @@ export function AgentPanel({
   openLesson,
 }: {
   workspaceId: string;
+  workspacePath?: string | undefined;
   dirtyPaths: string[];
   openFile?: (path: string) => void;
   refreshFile?: (path: string, content: string) => void;
@@ -92,6 +95,12 @@ export function AgentPanel({
 
   return (
     <section className="agent-panel" aria-label="Supervised agent">
+      <TaskHistory
+        key={workspacePath}
+        path={workspacePath}
+        state={state}
+        prompt={submitted}
+      />
       <div className="agent-activity" ref={activity}>
         {history.map((entry, index) => (
           <div className="agent-turn" key={index}>

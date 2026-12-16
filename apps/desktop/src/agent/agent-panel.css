@@ -166,3 +166,93 @@
 .agent-activity-log {
   margin-top: var(--nebula-s3);
 }
+
+.task-history {
+  flex: none;
+  background: var(--nebula-panel);
+  border-bottom: 1px solid var(--nebula-border);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.task-history summary {
+  padding: var(--nebula-s2) var(--nebula-s3);
+}
+.task-history summary:hover {
+  background: var(--nebula-hover);
+}
+.task-history summary:focus-visible {
+  outline-offset: -2px;
+}
+.task-history > summary span {
+  margin-inline-start: var(--nebula-s1);
+  background: var(--nebula-active);
+  color: var(--nebula-accent);
+  padding: 1px 6px;
+  border-radius: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.agent-panel {
+  container-type: size;
+}
+.task-records {
+  max-height: 35cqh;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.history-tools,
+.history-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--nebula-s1);
+  font-size: var(--nebula-xs);
+  color: var(--nebula-muted);
+}
+.history-tools {
+  padding: var(--nebula-s1) var(--nebula-s3) var(--nebula-s2);
+}
+.history-tools button {
+  background: transparent;
+  border: 1px solid var(--nebula-border);
+  border-radius: var(--nebula-radius);
+  color: var(--nebula-text);
+  font: inherit;
+  cursor: pointer;
+  padding: var(--nebula-s1) var(--nebula-s2);
+}
+.history-tools button:hover {
+  background: var(--nebula-hover);
+}
+.task-record {
+  border-top: 1px solid var(--nebula-border);
+}
+.task-record[open] > summary {
+  background: var(--nebula-raised);
+}
+.history-meta {
+  margin: var(--nebula-s1) 0 0 var(--nebula-s4);
+}
+.history-meta b {
+  color: var(--nebula-accent);
+}
+.history-meta b[data-outcome="Kept"] {
+  color: var(--nebula-cyan);
+}
+.history-meta
+  b:is([data-outcome="Rollback incomplete"], [data-outcome="Failed"]) {
+  color: var(--nebula-danger);
+}
+.history-evidence {
+  display: grid;
+  gap: var(--nebula-s1);
+  padding: var(--nebula-s3);
+  background: var(--nebula-canvas);
+}
+.history-evidence code {
+  font: var(--nebula-xs)/1.6 var(--nebula-mono);
+  color: var(--nebula-muted);
+}
+.history-evidence strong:not(:first-child) {
+  margin-top: var(--nebula-s2);
+}
