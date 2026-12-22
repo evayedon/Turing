@@ -20,6 +20,8 @@ vi.mock("./memory-ipc", () => ({
     clear: vi.fn(),
     exportPreview: vi.fn(),
     exportToAgents: vi.fn(),
+    measureCandidates: vi.fn(() => Promise.resolve([])),
+    reports: vi.fn(() => Promise.resolve([])),
   },
 }));
 const ipc = vi.mocked(memory);
@@ -297,7 +299,7 @@ it("moves between tabs with arrow keys", async () => {
   ).toBeTruthy();
   await userEvent.keyboard("{End}");
   expect(
-    screen.getByRole("tab", { name: "History", selected: true }),
+    screen.getByRole("tab", { name: "Measure", selected: true }),
   ).toBeTruthy();
 });
 

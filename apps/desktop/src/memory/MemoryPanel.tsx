@@ -10,6 +10,7 @@ import { loadLocalServer, loadProjectAsk } from "../ask/ask-history";
 import { MemoryBrief } from "./MemoryBrief";
 import { MemoryHistory } from "./MemoryHistory";
 import { MemoryLessons } from "./MemoryLessons";
+import { MemoryMeasure } from "./MemoryMeasure";
 import { MemoryProposals } from "./MemoryProposals";
 import { memoryErrorMessage } from "./memory-errors";
 import { memoryChanged } from "./memory-events";
@@ -19,7 +20,7 @@ import "./memory-panel.css";
 function destination(focus?: LessonFocus): Tab {
   return focus?.id === "proposals" ? "Proposals" : focus ? "Lessons" : "Brief";
 }
-const tabs = ["Brief", "Lessons", "Proposals", "History"] as const;
+const tabs = ["Brief", "Lessons", "Proposals", "History", "Measure"] as const;
 type Tab = (typeof tabs)[number];
 
 /**
@@ -361,6 +362,8 @@ function BoundMemory({
                 workspaceId={workspaceId}
                 act={act}
               />
+            ) : tab === "Measure" ? (
+              <MemoryMeasure workspaceId={workspaceId} />
             ) : (
               <MemoryHistory
                 view={view}
