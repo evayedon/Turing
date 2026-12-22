@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 mod mcp_tools;
 mod measurement;
+mod start;
 mod workspace_tools;
 
 #[cfg(test)]
@@ -252,6 +253,7 @@ struct Task<'a> {
     rejected: std::sync::Mutex<Vec<String>>,
     recorded: bool,
     start_head: Option<String>,
+    start: Option<start::Capture>,
     memory_root: Option<std::path::PathBuf>,
     ctx: TaskContext<'a>,
     started: Instant,
@@ -319,22 +321,25 @@ pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
     let https = https && !TEST_PLAIN_CLOUD.get();
     let client = model::client(https)?;
     let memory_root = ctx.memory.as_ref().and_then(|m| m.binding.clone());
-    let start_head = memory_root.as_ref().and_then(|_| {
-        let root = ctx
-            .workspace
-            .registry()
-            .ok()?
-            .language_root(ctx.owner, ctx.workspace_id)
-            .ok()?
-            .to_owned();
-        crate::git::replay_head(&root)
+    let start_root = memory_root.as_ref().and_then(|_| {
+        Some(
+            ctx.workspace
+                .registry()
+                .ok()?
+                .language_root(ctx.owner, ctx.workspace_id)
+                .ok()?
+                .to_owned(),
+        )
     });
+    let start_head = start_root.as_deref().and_then(crate::git::replay_head);
+    let start = start_root.as_deref().and_then(start::capture);
     let mut task = Task {
         plan_summary: String::new(),
         rejected: Default::default(),
         recorded: false,
         memory_root,
         start_head,
+        start,
         ctx,
         started: Instant::now(),
         limits,
@@ -455,6 +460,7 @@ impl Task<'_> {
             cloud: self.ctx.endpoint.is_cloud(),
             verification: json!({
             "startHead":self.start_head,
+            "start":start::replay_start(self.start.as_ref(), review),
             "comparison":measurement::target(outcome, review, self.ctx.request, &self.verification),
             "command": self.verification.first().map(|a|excerpt(&a.join(" "),512)),
             // The exact approved argv list, in order, for replay.

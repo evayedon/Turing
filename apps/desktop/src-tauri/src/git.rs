@@ -210,7 +210,7 @@ pub(crate) fn project_name(root: &Path) -> Option<String> {
     Some(common.parent()?.file_name()?.to_string_lossy().into_owned())
 }
 
-fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
+pub(crate) fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
     Command::new("git")
         .arg("-C")
         .arg(root)

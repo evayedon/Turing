@@ -1,0 +1,289 @@
+//! What a later replay needs to recreate the tree an Agent task started from: the commit,
+//! the tracked changes on top of it, and the starting content of untracked files the task
+//! touched. Anything that cannot be kept faithfully and safely is named, never guessed.
+use super::ReviewView;
+use crate::git::{replay_head, run_git};
+use crate::memory::model::has_credential;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, path::Path};
+
+// shortcut: 32 KiB start inside the task record; move to a sidecar file if too many real tasks are TooLarge.
+const MAX_START_BYTES: usize = 32 * 1024;
+const MAX_UNTRACKED: usize = 4_000;
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum Start {
+    Replayable {
+        head: String,
+        patch: String,
+        untracked: Vec<UntrackedFile>,
+    },
+    NotReplayable {
+        reason: NotReplayable,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub(crate) struct UntrackedFile {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum NotReplayable {
+    NoGit,
+    TooLarge,
+    Sensitive,
+    Unreadable,
+}
+
+/// The starting point, read once before the agent changes anything.
+#[derive(Debug, Clone)]
+pub(super) struct Capture {
+    head: String,
+    patch: String,
+    untracked: BTreeSet<String>,
+    /// Set when the starting point could not be read or is too wide to keep.
+    problem: Option<NotReplayable>,
+}
+
+pub(super) fn capture(root: &Path) -> Option<Capture> {
+    let head = replay_head(root)?;
+    let mut capture = Capture {
+        head,
+        patch: String::new(),
+        untracked: BTreeSet::new(),
+        problem: None,
+    };
+    let git = |args: &[&str]| {
+        let mut full = vec!["-c", "core.hooksPath="];
+        full.extend_from_slice(args);
+        run_git(root, &full)
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+    };
+    let (Some(patch), Some(others)) = (
+        git(&["diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD"]),
+        git(&["ls-files", "--others", "--exclude-standard", "-z"]),
+    ) else {
+        capture.problem = Some(NotReplayable::Unreadable);
+        return Some(capture);
+    };
+    capture.patch = patch;
+    capture.untracked = others
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if capture.untracked.len() > MAX_UNTRACKED {
+        capture.problem = Some(NotReplayable::TooLarge);
+    }
+    Some(capture)
+}
+
+pub(super) fn replay_start(capture: Option<&Capture>, review: Option<&ReviewView>) -> Start {
+    let not = |reason| Start::NotReplayable { reason };
+    let Some(capture) = capture else {
+        return not(NotReplayable::NoGit);
+    };
+    if let Some(reason) = capture.problem {
+        return not(reason);
+    }
+    // A file the agent created needs no capture; only an untracked file it changed does.
+    let untracked: Vec<UntrackedFile> = review
+        .into_iter()
+        .flat_map(|view| &view.files)
+        .filter(|f| capture.untracked.contains(&f.relative_path))
+        .filter_map(|f| {
+            Some(UntrackedFile {
+                path: f.relative_path.clone(),
+                content: f.before.clone()?,
+            })
+        })
+        .collect();
+    let bytes = capture.patch.len() + untracked.iter().map(|f| f.content.len()).sum::<usize>();
+    if bytes > MAX_START_BYTES {
+        return not(NotReplayable::TooLarge);
+    }
+    if has_credential(&capture.patch) || untracked.iter().any(|f| has_credential(&f.content)) {
+        return not(NotReplayable::Sensitive);
+    }
+    Start::Replayable {
+        head: capture.head.clone(),
+        patch: capture.patch.clone(),
+        untracked,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::checkpoint::ChangeKind;
+    use crate::agent::{ChangedFile, ReviewReason, Verification};
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn git(root: &Path, args: &[&str]) -> String {
+        let out = run_git(root, args).expect("git runs");
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn repo() -> TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]);
+        fs::write(root.join("a.txt"), "one\n").unwrap();
+        git(root, &["add", "."]);
+        git(
+            root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-q",
+                "-m",
+                "x",
+            ],
+        );
+        dir
+    }
+
+    fn view(files: &[(&str, ChangeKind, Option<&str>)]) -> ReviewView {
+        ReviewView {
+            incomplete_diff: false,
+            reason: ReviewReason::Finished,
+            files: files
+                .iter()
+                .map(|(path, change, before)| ChangedFile {
+                    relative_path: (*path).into(),
+                    change: *change,
+                    before: before.map(Into::into),
+                    after: Some("after".into()),
+                })
+                .collect(),
+            untracked_changes: vec![],
+            git_warnings: vec![],
+            verification: Verification::NotRun,
+            sandboxed: None,
+            summary: None,
+            memory: None,
+        }
+    }
+
+    fn start_of(dir: &TempDir, review: Option<&ReviewView>) -> Start {
+        replay_start(capture(dir.path()).as_ref(), review)
+    }
+
+    fn not_replayable(start: Start) -> NotReplayable {
+        match start {
+            Start::NotReplayable { reason } => reason,
+            other => panic!("expected NotReplayable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clean_repo_is_replayable_with_empty_patch() {
+        let dir = repo();
+        let head = git(dir.path(), &["rev-parse", "HEAD"]);
+        assert_eq!(
+            start_of(&dir, None),
+            Start::Replayable {
+                head,
+                patch: String::new(),
+                untracked: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn dirty_tracked_change_is_in_the_patch() {
+        let dir = repo();
+        fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+        let Start::Replayable { patch, .. } = start_of(&dir, None) else {
+            panic!("replayable");
+        };
+        assert!(patch.contains("+two"));
+    }
+
+    #[test]
+    fn touched_untracked_file_keeps_its_starting_content() {
+        let dir = repo();
+        fs::write(dir.path().join("notes.txt"), "a").unwrap();
+        let review = view(&[("notes.txt", ChangeKind::Modified, Some("a"))]);
+        let Start::Replayable { untracked, .. } = start_of(&dir, Some(&review)) else {
+            panic!("replayable");
+        };
+        assert_eq!(
+            untracked,
+            vec![UntrackedFile {
+                path: "notes.txt".into(),
+                content: "a".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn agent_created_file_is_not_captured() {
+        let dir = repo();
+        let review = view(&[("new.txt", ChangeKind::Created, None)]);
+        let Start::Replayable { untracked, .. } = start_of(&dir, Some(&review)) else {
+            panic!("replayable");
+        };
+        assert!(untracked.is_empty());
+    }
+
+    #[test]
+    fn outside_git_is_not_replayable() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(capture(dir.path()).is_none());
+        assert_eq!(
+            not_replayable(replay_start(None, None)),
+            NotReplayable::NoGit
+        );
+    }
+
+    #[test]
+    fn large_patch_is_not_replayable() {
+        let dir = repo();
+        fs::write(dir.path().join("a.txt"), "x".repeat(40 * 1024)).unwrap();
+        assert_eq!(
+            not_replayable(start_of(&dir, None)),
+            NotReplayable::TooLarge
+        );
+    }
+
+    #[test]
+    fn credential_in_patch_is_not_replayable() {
+        let dir = repo();
+        fs::write(
+            dir.path().join("a.txt"),
+            "one\nAPI_KEY=sk-live-0123456789abcdef0123\n",
+        )
+        .unwrap();
+        assert_eq!(
+            not_replayable(start_of(&dir, None)),
+            NotReplayable::Sensitive
+        );
+    }
+
+    #[test]
+    fn start_round_trips_through_json() {
+        let start = Start::NotReplayable {
+            reason: NotReplayable::TooLarge,
+        };
+        let json = serde_json::to_value(&start).unwrap();
+        assert_eq!(json["status"], "notReplayable");
+        assert_eq!(json["reason"], "tooLarge");
+        assert_eq!(serde_json::from_value::<Start>(json).unwrap(), start);
+    }
+}

@@ -2616,3 +2616,43 @@ fn unsafe_or_excess_adjustments_stop_before_any_approval_or_probe() {
         assert!(verifier.prepared.is_none() && stub.planned.lock().unwrap().is_none());
     }
 }
+
+#[test]
+fn agent_task_record_carries_a_replayable_start() {
+    let fixture = Fixture::new(&[("a.txt", "a\n")]);
+    let git = |args: &[&str]| {
+        let out = crate::git::run_git(fixture.workspace.path(), args).unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "-m",
+        "x",
+    ]);
+    fixture.bind_memory(&[("Prefer small functions.", &[])]);
+    let mut verifier = FakeVerifier::new(true, &[]);
+    let (result, _) = fixture.run(
+        vec![
+            plan(None),
+            one("edit_file", json!({"path":"a.txt","old":"a","new":"b"})),
+            finish(),
+        ],
+        &Stub::default(),
+        &mut verifier,
+    );
+    assert_eq!(result, Ok(()));
+    let key = crate::drafts::approved(&fixture.service.registry().unwrap(), OWNER, &fixture.id)
+        .unwrap()
+        .0;
+    let store = crate::memory::for_workspace(fixture.app_data.path(), &key).unwrap();
+    let evidence = store.inspect_evidence(fixture.task).unwrap();
+    assert_eq!(evidence.verification["start"]["status"], "replayable");
+    assert_eq!(evidence.verification["start"]["patch"], "");
+}
