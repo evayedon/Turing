@@ -93,6 +93,9 @@ function BoundMemory({
   const [view, setView] = useState<MemoryView>();
   const latest = useRef<MemoryView>(undefined);
   const [active, setActive] = useState<Tab>(destination(focusLesson));
+  // Measure stays mounted once opened, so a running measurement keeps its progress and Stop.
+  const [measureSeen, setMeasureSeen] = useState(false);
+  if (active === "Measure" && !measureSeen) setMeasureSeen(true);
   const [shownNonce, setShownNonce] = useState(focusLesson?.nonce);
   if (focusLesson?.nonce !== shownNonce) {
     setShownNonce(focusLesson?.nonce);
@@ -346,7 +349,7 @@ function BoundMemory({
           aria-labelledby={`${id}-tab-${index}`}
           hidden={active !== tab}
         >
-          {active === tab &&
+          {(active === tab || (tab === "Measure" && measureSeen)) &&
             (tab === "Brief" ? (
               <MemoryBrief view={view} workspaceId={workspaceId} act={act} />
             ) : tab === "Lessons" ? (

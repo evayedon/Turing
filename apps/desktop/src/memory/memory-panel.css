@@ -181,6 +181,6 @@
 .measure-table thead th {
   color: var(--nebula-muted);
 }
-.memory-list label:has(input:focus-visible) {
+.measure-candidates label:has(input:focus-visible) {
   outline: var(--nebula-focus);
 }
