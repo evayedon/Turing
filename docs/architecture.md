@@ -1643,8 +1643,10 @@ or a real measurement with a real model; see `docs/testing/v0.5-acceptance.md`.
   `memory_measure_stop`, `memory_reports`, `memory_report`) are listed in
   `permissions/memory.toml`. One native consent names the model, provider, run
   count, token totals and recorded commands. It says agent commands are
-  refused, that unsandboxed runs execute code the model wrote and that the
-  network limit is environment-level only. For cloud runs it lists the memory
+  refused and that the network limit is environment-level only. When no
+  sandbox is available (`c.unsandboxed`) it also says the commands run
+  unsandboxed and execute code the model wrote; otherwise it says they run in
+  the sandbox (`measure_text`). For cloud runs it lists the memory
   in full. The source root is re-authorized before every clone. One measurement
   runs at a time per app, and Stop is bound to the owner that started it.
 - **UI** (`apps/desktop/src/memory/MemoryMeasure.tsx`). The Measure tab has its
