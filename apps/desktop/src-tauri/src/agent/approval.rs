@@ -206,8 +206,17 @@ pub(crate) fn measure_text(c: &MeasureConsent) -> String {
         c.tasks, c.runs, field(c.model), Limits::MAX.total_tokens, max_tokens,
     );
     if let Some(scope) = c.cloud {
-        text.push_str("\n\n");
-        text.push_str(&cloud_text(scope));
+        // The limits are per run, so the block shows what all the runs together may use.
+        let all = CloudScope {
+            max_calls: scope.max_calls.saturating_mul(c.runs as u32),
+            max_tokens: scope.max_tokens.saturating_mul(c.runs as u64),
+            ..scope.clone()
+        };
+        text.push_str(&format!(
+            "\n\nLimits below are totals for all {} runs.\n",
+            c.runs
+        ));
+        text.push_str(&cloud_text(&all));
         if let Some((brief, lessons)) = c.memory {
             let lessons: Vec<_> = lessons
                 .iter()
@@ -507,9 +516,18 @@ mod tests {
             memory: Some((&brief, &lessons)),
             ..consent(Some(&scope), false)
         });
-        for expected in ["Provider: OpenRouter", "An IDE", "- Use pnpm", "1 lessons"] {
+        for expected in [
+            "Provider: OpenRouter",
+            "An IDE",
+            "- Use pnpm",
+            "1 lessons",
+            "Limits below are totals for all 24 runs.",
+            "Maximum model calls: 720",
+            "Maximum tokens: 9600000",
+        ] {
             assert!(text.contains(expected), "{expected}: {text}");
         }
+        assert!(!text.contains("Maximum tokens: 400000"));
         assert!(!text.contains("Never served"));
     }
 

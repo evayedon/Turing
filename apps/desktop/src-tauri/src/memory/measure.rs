@@ -11,7 +11,7 @@ use report::{sandbox_summary, Done, Report, Summary, TaskResult};
 use run::{replay_once, RunResult, RunSpec};
 use serde::Serialize;
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -87,12 +87,22 @@ pub(crate) fn candidates(store: &MemoryStore) -> Result<Vec<Candidate>> {
         .collect())
 }
 
+/// The memory the developer consented to: version, brief and lessons.
+pub(crate) type Snapshot = (
+    u64,
+    crate::memory::model::Brief,
+    Vec<crate::memory::model::Lesson>,
+);
+
+/// `root` resolves the approved source folder again before every replay; a failure stops
+/// the measurement with `WorkspaceDenied` after the partial report is saved.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn measure(
     app_data: &Path,
-    source_root: &Path,
+    root: &dyn Fn() -> Result<PathBuf>,
     store: &MemoryStore,
     tasks: &[Uuid],
+    snapshot: Snapshot,
     endpoint: Endpoint,
     cloud: Option<CloudScope>,
     allow_unsandboxed: bool,
@@ -104,9 +114,10 @@ pub(crate) fn measure(
     let is_cloud = endpoint.is_cloud();
     let mut replay =
         |e: &Evidence, start: &Start, memory: Option<&ReplayMemory>, stop: &AtomicBool| {
+            let source = root().map_err(|_| CopyError::Io)?;
             replay_once(
                 app_data,
-                source_root,
+                &source,
                 RunSpec {
                     evidence: e,
                     start,
@@ -118,8 +129,20 @@ pub(crate) fn measure(
                 stop,
             )
         };
-    let report = measure_with(store, tasks, (model, is_cloud), progress, stop, &mut replay)?;
+    let (report, denied) = measure_with(
+        store,
+        tasks,
+        snapshot,
+        (model, is_cloud),
+        progress,
+        stop,
+        &|| root().is_ok(),
+        &mut replay,
+    )?;
     store.save_report(&report)?;
+    if denied {
+        return Err(MemoryError::WorkspaceDenied);
+    }
     Ok(report)
 }
 
@@ -132,14 +155,17 @@ type Replay<'a> = dyn FnMut(
     + 'a;
 
 /// The loop behind `measure`, with the replay itself passed in so tests can script it.
+#[allow(clippy::too_many_arguments)]
 fn measure_with(
     store: &MemoryStore,
     tasks: &[Uuid],
+    (version, brief, lessons): Snapshot,
     (model, cloud): (String, bool),
     progress: &dyn Fn(Progress),
     stop: &AtomicBool,
+    authorized: &dyn Fn() -> bool,
     replay: &mut Replay,
-) -> Result<Report> {
+) -> Result<(Report, bool)> {
     let mut unique = Vec::new();
     for id in tasks {
         if !unique.contains(id) {
@@ -157,8 +183,8 @@ fn measure_with(
     }) {
         return Err(MemoryError::InvalidInput);
     }
-    // One snapshot for the whole measurement, so what is learned meanwhile cannot leak in.
-    let (version, brief, lessons) = store.prompt_inputs()?;
+    // The consented snapshot is used as given, so nothing learned since can leak in.
+    let mut denied = false;
     let total = records.len() * REPEATS * 2;
     let mut done = 0;
     let mut results = Vec::new();
@@ -189,7 +215,11 @@ fn measure_with(
         let mut failed = None;
         for _ in 0..REPEATS {
             for with_memory in [true, false] {
-                if stop.load(Relaxed) {
+                // Before every clone, the approved folder must still be approved.
+                if !stop.load(Relaxed) {
+                    denied = !authorized();
+                }
+                if denied || stop.load(Relaxed) {
                     skipped = true;
                     results.push(TaskResult::new(e.id, &e.request, corrected, None, on, off));
                     break 'tasks;
@@ -233,7 +263,7 @@ fn measure_with(
             off,
         ));
     }
-    Ok(Report {
+    let report = Report {
         id: Uuid::new_v4(),
         at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -247,7 +277,8 @@ fn measure_with(
         runs_dropped: false,
         summary: Summary::of(&results),
         tasks: results,
-    })
+    };
+    Ok((report, denied))
 }
 
 #[cfg(test)]
@@ -311,7 +342,19 @@ mod tests {
     }
 
     fn run(store: &MemoryStore, ids: &[Uuid], stop: &AtomicBool, replay: &mut Replay) -> Report {
-        measure_with(store, ids, ("m".into(), false), &|_| {}, stop, replay).unwrap()
+        let snapshot = store.prompt_inputs().unwrap();
+        measure_with(
+            store,
+            ids,
+            snapshot,
+            ("m".into(), false),
+            &|_| {},
+            stop,
+            &|| true,
+            replay,
+        )
+        .unwrap()
+        .0
     }
 
     #[test]
@@ -341,6 +384,84 @@ mod tests {
         assert_eq!(*log.borrow(), [true, false, true, false, true, false]);
         assert_eq!(r.summary.counted, 1);
         assert_eq!(r.tasks[0].on_rate, Some(1.0));
+    }
+
+    #[test]
+    fn runs_use_the_consented_snapshot_even_if_memory_changed_before_they_start() {
+        let (_d, s) = store();
+        let id = record(&s, 1, "kept", replayable());
+        let snapshot = s.prompt_inputs().unwrap();
+        let consented = snapshot.0;
+        let lesson = Lesson {
+            id: Uuid::new_v4(),
+            kind: crate::memory::model::LessonKind::Fact,
+            command: None,
+            text: "Added while the dialog was open".into(),
+            scope: crate::memory::model::Scope::default(),
+            evidence: vec![],
+            weight: 0,
+            status: crate::memory::model::LessonStatus::Active,
+            source: crate::memory::model::LessonSource::Hand,
+            created: 1,
+            updated: 1,
+        };
+        s.save_lesson(
+            s.version().unwrap(),
+            &lesson,
+            crate::memory::store::Actor::Developer,
+        )
+        .unwrap();
+        assert_ne!(s.version().unwrap(), consented);
+        let seen = RefCell::new(vec![]);
+        let (r, _) = measure_with(
+            &s,
+            &[id],
+            snapshot,
+            ("m".into(), false),
+            &|_| {},
+            &AtomicBool::new(false),
+            &|| true,
+            &mut |_, _, m, _| {
+                if let Some(m) = m {
+                    seen.borrow_mut().push((m.version, m.lessons.len()));
+                }
+                Ok(ok())
+            },
+        )
+        .unwrap();
+        assert_eq!(*seen.borrow(), [(consented, 0); 3]);
+        assert_eq!(r.memory_version, consented);
+    }
+
+    #[test]
+    fn a_revoked_source_folder_stops_the_measurement_before_the_next_clone() {
+        let (_d, s) = store();
+        let a = record(&s, 1, "kept", replayable());
+        let b = record(&s, 2, "kept", replayable());
+        let checks = RefCell::new(0);
+        let calls = RefCell::new(0);
+        let (r, denied) = measure_with(
+            &s,
+            &[a, b],
+            s.prompt_inputs().unwrap(),
+            ("m".into(), false),
+            &|_| {},
+            &AtomicBool::new(false),
+            &|| {
+                *checks.borrow_mut() += 1;
+                *checks.borrow() <= 2
+            },
+            &mut |_, _, _, _| {
+                *calls.borrow_mut() += 1;
+                Ok(ok())
+            },
+        )
+        .unwrap();
+        assert!(denied && r.stopped);
+        assert_eq!(*calls.borrow(), 2);
+        assert_eq!((r.tasks[0].on.len(), r.tasks[0].off.len()), (1, 1));
+        assert_eq!(r.tasks[0].inconclusive.as_deref(), Some("stopped"));
+        assert_eq!(r.tasks.len(), 1);
     }
 
     #[test]
@@ -422,9 +543,11 @@ mod tests {
             let err = measure_with(
                 &s,
                 &ids,
+                s.prompt_inputs().unwrap(),
                 ("m".into(), false),
                 &|_| {},
                 &AtomicBool::new(false),
+                &|| true,
                 &mut |_, _, _, _| panic!("no run"),
             );
             assert_eq!(err.unwrap_err(), MemoryError::InvalidInput);

@@ -164,13 +164,16 @@ struct Workspace {
     /// Authorizes the same owner, workspace and directory (`key`) again, for writes after
     /// a native dialog.
     reauthorize: Reauthorize,
-    /// The approved folder's path, for the replays' disposable copies.
-    root: PathBuf,
+    /// The window label and workspace id this was authorized for.
+    owner: (String, String),
+    /// The approved folder's path, resolved again at every call: a replay copies from it.
+    fresh_root: RootCheck,
     /// Whether a recorded command would run sandboxed in this folder.
     sandbox: SandboxCheck,
 }
 
 type SandboxCheck = Box<dyn Fn(&[String]) -> bool>;
+type RootCheck = Box<dyn Fn() -> Result<PathBuf>>;
 type Reauthorize = Box<dyn Fn(&str) -> Result<Dir>>;
 
 /// `fresh_dir` against the window's live registry.
@@ -181,6 +184,26 @@ fn live(resources: Arc<Resources>, label: String, id: String) -> Reauthorize {
             .registry()
             .map_err(|_| MemoryError::WorkspaceDenied)?;
         fresh_dir(&registry, &label, &id, key)
+    })
+}
+
+/// The approved folder's path, only while it is still the directory `key` names.
+fn live_root(resources: Arc<Resources>, label: String, id: String, key: String) -> RootCheck {
+    Box::new(move || {
+        let registry = resources
+            .workspace
+            .registry()
+            .map_err(|_| MemoryError::WorkspaceDenied)?;
+        let root = registry
+            .language_root(&label, &id)
+            .map_err(|_| MemoryError::WorkspaceDenied)?
+            .to_owned();
+        let (now, _) = crate::drafts::approved(&registry, &label, &id)
+            .map_err(|_| MemoryError::WorkspaceDenied)?;
+        if now != key {
+            return Err(MemoryError::WorkspaceDenied);
+        }
+        Ok(root)
     })
 }
 
@@ -247,7 +270,9 @@ fn authorize(
         dir,
         display,
         reauthorize,
-        root: root.to_owned(),
+        owner: (label.to_owned(), id.to_owned()),
+        // Denied until a live check is set.
+        fresh_root: Box::new(|| Err(MemoryError::WorkspaceDenied)),
         // Unsandboxed until a check is set: the consent then says so.
         sandbox: Box::new(|_| false),
     })
@@ -414,6 +439,12 @@ async fn command<T: Send + 'static>(
                 workspace_id.clone(),
             );
             let mut workspace = authorize(&registry, window.label(), &workspace_id, &local, fresh)?;
+            workspace.fresh_root = live_root(
+                resources.clone(),
+                window.label().into(),
+                workspace_id.clone(),
+                workspace.key.clone(),
+            );
             workspace.sandbox = sandbox_check(
                 resources.clone(),
                 window.label().into(),
@@ -985,31 +1016,38 @@ fn sandbox_check(resources: Arc<Resources>, label: String, id: String) -> Sandbo
     })
 }
 
-/// The one measurement that may run: its stop flag. Cleared by `SlotGuard`.
+/// The one measurement that may run: its owner and stop flag. Cleared by `SlotGuard`.
 #[derive(Default, Clone)]
-pub(crate) struct MeasureSlot(Arc<Mutex<Option<Arc<AtomicBool>>>>);
+pub(crate) struct MeasureSlot(Arc<Mutex<Running>>);
+
+/// The owner (window label, workspace id) and stop flag of the run, if one is running.
+type Running = Option<((String, String), Arc<AtomicBool>)>;
 
 pub(crate) struct SlotGuard(MeasureSlot);
 
 impl MeasureSlot {
-    fn held(&self) -> std::sync::MutexGuard<'_, Option<Arc<AtomicBool>>> {
+    fn held(&self) -> std::sync::MutexGuard<'_, Running> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn claim(&self) -> Result<(Arc<AtomicBool>, SlotGuard)> {
+    fn claim(&self, owner: &(String, String)) -> Result<(Arc<AtomicBool>, SlotGuard)> {
         let mut held = self.held();
         if held.is_some() {
             return Err(MemoryError::Busy);
         }
         let stop = Arc::new(AtomicBool::new(false));
-        *held = Some(stop.clone());
+        *held = Some((owner.clone(), stop.clone()));
         Ok((stop, SlotGuard(self.clone())))
     }
 
-    fn stop(&self) {
-        if let Some(stop) = &*self.held() {
-            stop.store(true, Relaxed);
+    /// Stops the run `owner` started; another caller's run is not theirs to stop.
+    fn stop(&self, owner: &(String, String)) -> Result<()> {
+        match &*self.held() {
+            Some((by, stop)) if by == owner => stop.store(true, Relaxed),
+            Some(_) => return Err(MemoryError::InvalidInput),
+            None => {}
         }
+        Ok(())
     }
 }
 
@@ -1068,39 +1106,44 @@ impl Workspace {
         let mut commands: Vec<Vec<String>> = Vec::new();
         for id in &tasks {
             let recorded = store.inspect_evidence(*id)?.verification["commands"].clone();
-            for argv in serde_json::from_value::<Vec<Vec<String>>>(recorded).unwrap_or_default() {
+            // A task whose commands cannot be read is not shown as "None": it is refused.
+            let argvs = serde_json::from_value::<Vec<Vec<String>>>(recorded)
+                .ok()
+                .filter(|argvs| !argvs.is_empty() && argvs.iter().all(|a| !a.is_empty()))
+                .ok_or(MemoryError::InvalidInput)?;
+            for argv in argvs {
                 if !commands.contains(&argv) {
                     commands.push(argv);
                 }
             }
         }
         let unsandboxed = commands.iter().any(|argv| !(self.sandbox)(argv));
-        let (stop, _guard) = slot.claim()?;
-        // Everything a run may send is listed: the snapshot's brief and lessons, minus nothing.
-        let snapshot = if cloud.is_some() {
-            Some(store.prompt_inputs()?)
-        } else {
-            None
-        };
+        let (stop, _guard) = slot.claim(&self.owner)?;
+        // Everything a run may use is this snapshot, listed in full for a cloud model and
+        // handed to the replays as it is.
+        let snapshot = store.prompt_inputs()?;
         let text = measure_text(&MeasureConsent {
             tasks: tasks.len(),
             runs: tasks.len() * measure::REPEATS * 2,
             model: cloud.as_ref().map_or(label.as_str(), |c| c.model),
             cloud: cloud.as_ref(),
-            memory: snapshot
-                .as_ref()
-                .map(|(_, brief, lessons)| (brief, lessons.as_slice())),
+            memory: cloud.as_ref().map(|_| (&snapshot.1, snapshot.2.as_slice())),
             commands: &commands,
             unsandboxed,
         });
         if !approver.measure(&text) {
             return Err(MemoryError::ApprovalDeclined);
         }
+        // A stop sent while the dialog was open means no measurement.
+        if stop.load(Relaxed) {
+            return Err(MemoryError::ApprovalDeclined);
+        }
         let result = measure::measure(
             &self.local,
-            &self.root,
+            &*self.fresh_root,
             &store,
             &tasks,
+            snapshot,
             endpoint,
             cloud,
             unsandboxed,
@@ -1170,11 +1213,7 @@ pub(crate) async fn memory_measure_stop(
     workspace_id: String,
 ) -> Result<()> {
     let slot = slot.inner().clone();
-    command(window, workspace_id, move |_, _| {
-        slot.stop();
-        Ok(())
-    })
-    .await
+    command(window, workspace_id, move |ws, _| slot.stop(&ws.owner)).await
 }
 
 #[tauri::command]
@@ -1248,6 +1287,9 @@ mod tests {
         fn measure(&self, text: &str) -> bool {
             self.asked.set(self.asked.get() + 1);
             *self.shown.borrow_mut() = text.to_owned();
+            if let Some(hook) = &self.during_dialog {
+                hook();
+            }
             self.answer
         }
         fn pick_markdown(&self) -> Option<PathBuf> {
@@ -1267,7 +1309,11 @@ mod tests {
             dir: Dir::open_ambient_dir(local, cap_std::ambient_authority()).unwrap(),
             display: local.display().to_string(),
             reauthorize: ambient(local),
-            root: local.to_owned(),
+            owner: ("main".into(), "w".into()),
+            fresh_root: {
+                let root = local.to_owned();
+                Box::new(move || Ok(root.clone()))
+            },
             sandbox: Box::new(|_| true),
         }
     }
@@ -1457,7 +1503,7 @@ mod tests {
         );
         // Nothing was asked and nothing is left running.
         assert_eq!(approver.asked.get(), 0);
-        assert!(slot.claim().is_ok());
+        assert!(slot.claim(&ws.owner).is_ok());
     }
 
     #[test]
@@ -1490,24 +1536,79 @@ mod tests {
         let ws = folder(dir.path(), "A", "turing");
         let id = kept_task(&ws, true);
         let (approver, slot) = (Approver::new(true), MeasureSlot::default());
-        let (stop, guard) = slot.claim().unwrap();
+        let (stop, guard) = slot.claim(&ws.owner).unwrap();
         assert_eq!(
             start(&ws, &approver, &slot, vec![id]).unwrap_err(),
             MemoryError::Busy
         );
         assert_eq!(approver.asked.get(), 0);
-        slot.stop();
+        // Only the run's owner may stop it.
+        let other = ("other".to_owned(), "w".to_owned());
+        assert_eq!(slot.stop(&other).unwrap_err(), MemoryError::InvalidInput);
+        assert!(!stop.load(Relaxed));
+        slot.stop(&ws.owner).unwrap();
         assert!(stop.load(Relaxed));
         drop(guard);
-        assert!(slot.claim().is_ok());
+        // Nothing running: a stop is a no-op.
+        slot.stop(&other).unwrap();
+        assert!(slot.claim(&ws.owner).is_ok());
         // A panic releases the slot too.
         let slot = MeasureSlot::default();
         let held = slot.clone();
+        let owner = ws.owner.clone();
         let _ = std::panic::catch_unwind(move || {
-            let _held = held.claim().unwrap();
+            let _held = held.claim(&owner).unwrap();
             panic!("run failed");
         });
-        assert!(slot.claim().is_ok());
+        assert!(slot.claim(&ws.owner).is_ok());
+    }
+
+    /// Replaces the recorded commands of `id` in its stored evidence.
+    fn recorded_commands(ws: &Workspace, commands: serde_json::Value) -> Uuid {
+        let id = kept_task(ws, true);
+        let store = ws.bound_store().unwrap();
+        let mut e = store.inspect_evidence(id).unwrap();
+        e.verification["commands"] = commands;
+        e.id = Uuid::new_v4();
+        store.record_task(&e).unwrap();
+        e.id
+    }
+
+    #[test]
+    fn unreadable_recorded_commands_are_refused_not_shown_as_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = folder(dir.path(), "A", "turing");
+        let (approver, slot) = (Approver::new(true), MeasureSlot::default());
+        for commands in [
+            serde_json::json!("cargo test"),
+            serde_json::json!([]),
+            serde_json::json!([[]]),
+            serde_json::Value::Null,
+        ] {
+            let id = recorded_commands(&ws, commands);
+            assert_eq!(
+                start(&ws, &approver, &slot, vec![id]).unwrap_err(),
+                MemoryError::InvalidInput
+            );
+        }
+        assert_eq!(approver.asked.get(), 0);
+    }
+
+    #[test]
+    fn a_stop_sent_while_the_dialog_is_open_runs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = folder(dir.path(), "A", "turing");
+        let id = kept_task(&ws, true);
+        let slot = MeasureSlot::default();
+        let mut approver = Approver::new(true);
+        let (hooked, owner) = (slot.clone(), ws.owner.clone());
+        approver.during_dialog = Some(Box::new(move || hooked.stop(&owner).unwrap()));
+        assert_eq!(
+            start(&ws, &approver, &slot, vec![id]).unwrap_err(),
+            MemoryError::ApprovalDeclined
+        );
+        assert!(ws.bound_store().unwrap().reports().unwrap().is_empty());
+        assert!(slot.claim(&ws.owner).is_ok());
     }
 
     #[test]
@@ -1524,7 +1625,7 @@ mod tests {
         let shown = approver.shown.borrow();
         assert!(shown.contains("6 runs") && shown.contains("\"cargo\", \"test\""));
         assert!(shown.contains("run unsandboxed"));
-        assert!(slot.claim().is_ok());
+        assert!(slot.claim(&ws.owner).is_ok());
         assert!(!dir.path().join("measure-copies").exists());
     }
 
