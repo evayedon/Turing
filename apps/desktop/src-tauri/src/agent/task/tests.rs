@@ -2655,4 +2655,9 @@ fn agent_task_record_carries_a_replayable_start() {
     let evidence = store.inspect_evidence(fixture.task).unwrap();
     assert_eq!(evidence.verification["start"]["status"], "replayable");
     assert_eq!(evidence.verification["start"]["patch"], "");
+    assert_eq!(
+        evidence.verification["start"]["head"],
+        evidence.verification["startHead"]
+    );
+    assert!(evidence.verification["startHead"].is_string());
 }

@@ -2,10 +2,11 @@
 //! the tracked changes on top of it, and the starting content of untracked files the task
 //! touched. Anything that cannot be kept faithfully and safely is named, never guessed.
 use super::ReviewView;
-use crate::git::{replay_head, run_git};
+use crate::agent::checkpoint::ChangeKind;
+use crate::git::{git_command, replay_head};
 use crate::memory::model::has_credential;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, io::Read, path::Path, process::Stdio};
 
 // shortcut: 32 KiB start inside the task record; move to a sidecar file if too many real tasks are TooLarge.
 const MAX_START_BYTES: usize = 32 * 1024;
@@ -46,11 +47,48 @@ pub(crate) enum NotReplayable {
 /// The starting point, read once before the agent changes anything.
 #[derive(Debug, Clone)]
 pub(super) struct Capture {
-    head: String,
+    pub(super) head: String,
     patch: String,
     untracked: BTreeSet<String>,
     /// Set when the starting point could not be read or is too wide to keep.
     problem: Option<NotReplayable>,
+}
+
+/// Output of a git command read up to a cap, so a huge diff is never buffered whole.
+enum Capped {
+    Text(String),
+    Over,
+    Failed,
+}
+
+fn capped_git(root: &Path, args: &[&str], cap: usize) -> Capped {
+    let mut full = vec!["-c", "core.hooksPath="];
+    full.extend_from_slice(args);
+    let Ok(mut child) = git_command(root, &full)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Capped::Failed;
+    };
+    let mut bytes = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .map(|out| out.take(cap as u64 + 1).read_to_end(&mut bytes));
+    let over = bytes.len() > cap;
+    if over {
+        let _ = child.kill();
+    }
+    let status = child.wait();
+    match (read, over, status) {
+        (_, true, _) => Capped::Over,
+        (Some(Ok(_)), _, Ok(status)) if status.success() => {
+            String::from_utf8(bytes).map_or(Capped::Failed, Capped::Text)
+        }
+        _ => Capped::Failed,
+    }
 }
 
 pub(super) fn capture(root: &Path) -> Option<Capture> {
@@ -61,29 +99,33 @@ pub(super) fn capture(root: &Path) -> Option<Capture> {
         untracked: BTreeSet::new(),
         problem: None,
     };
-    let git = |args: &[&str]| {
-        let mut full = vec!["-c", "core.hooksPath="];
-        full.extend_from_slice(args);
-        run_git(root, &full)
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-    };
-    let (Some(patch), Some(others)) = (
-        git(&["diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD"]),
-        git(&["ls-files", "--others", "--exclude-standard", "-z"]),
-    ) else {
-        capture.problem = Some(NotReplayable::Unreadable);
-        return Some(capture);
-    };
-    capture.patch = patch;
-    capture.untracked = others
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .map(str::to_owned)
-        .collect();
-    if capture.untracked.len() > MAX_UNTRACKED {
-        capture.problem = Some(NotReplayable::TooLarge);
+    let patch = capped_git(
+        root,
+        &["diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD"],
+        MAX_START_BYTES,
+    );
+    // Four thousand paths of at most 1 KiB each bound the listing.
+    let others = capped_git(
+        root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        MAX_UNTRACKED * 1024,
+    );
+    match (patch, others) {
+        (Capped::Text(patch), Capped::Text(others)) => {
+            capture.patch = patch;
+            capture.untracked = others
+                .split('\0')
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if capture.untracked.len() > MAX_UNTRACKED {
+                capture.problem = Some(NotReplayable::TooLarge);
+            }
+        }
+        (Capped::Failed, _) | (_, Capped::Failed) => {
+            capture.problem = Some(NotReplayable::Unreadable)
+        }
+        _ => capture.problem = Some(NotReplayable::TooLarge),
     }
     Some(capture)
 }
@@ -97,17 +139,22 @@ pub(super) fn replay_start(capture: Option<&Capture>, review: Option<&ReviewView
         return not(reason);
     }
     // A file the agent created needs no capture; only an untracked file it changed does.
-    let untracked: Vec<UntrackedFile> = review
+    let mut untracked = Vec::new();
+    for f in review
         .into_iter()
         .flat_map(|view| &view.files)
-        .filter(|f| capture.untracked.contains(&f.relative_path))
-        .filter_map(|f| {
-            Some(UntrackedFile {
-                path: f.relative_path.clone(),
-                content: f.before.clone()?,
-            })
-        })
-        .collect();
+        .filter(|f| capture.untracked.contains(&f.relative_path) && f.change != ChangeKind::Created)
+    {
+        // No `before` means the starting content was not text or was withheld: the copy
+        // would lack a file the agent changed.
+        let Some(content) = f.before.clone() else {
+            return not(NotReplayable::Unreadable);
+        };
+        untracked.push(UntrackedFile {
+            path: f.relative_path.clone(),
+            content,
+        });
+    }
     let bytes = capture.patch.len() + untracked.iter().map(|f| f.content.len()).sum::<usize>();
     if bytes > MAX_START_BYTES {
         return not(NotReplayable::TooLarge);
@@ -125,8 +172,8 @@ pub(super) fn replay_start(capture: Option<&Capture>, review: Option<&ReviewView
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::checkpoint::ChangeKind;
     use crate::agent::{ChangedFile, ReviewReason, Verification};
+    use crate::git::run_git;
     use std::fs;
     use tempfile::TempDir;
 
@@ -273,6 +320,41 @@ mod tests {
         assert_eq!(
             not_replayable(start_of(&dir, None)),
             NotReplayable::Sensitive
+        );
+    }
+
+    #[test]
+    fn touched_untracked_file_without_a_starting_text_is_not_replayable() {
+        let dir = repo();
+        fs::write(dir.path().join("notes.txt"), "a").unwrap();
+        let review = view(&[("notes.txt", ChangeKind::Modified, None)]);
+        assert_eq!(
+            not_replayable(start_of(&dir, Some(&review))),
+            NotReplayable::Unreadable
+        );
+    }
+
+    #[test]
+    fn credential_in_a_touched_untracked_file_is_not_replayable() {
+        let dir = repo();
+        let secret = "API_KEY=sk-live-0123456789abcdef0123";
+        fs::write(dir.path().join("env.txt"), secret).unwrap();
+        let review = view(&[("env.txt", ChangeKind::Modified, Some(secret))]);
+        assert_eq!(
+            not_replayable(start_of(&dir, Some(&review))),
+            NotReplayable::Sensitive
+        );
+    }
+
+    #[test]
+    fn too_many_untracked_files_is_not_replayable() {
+        let dir = repo();
+        for i in 0..=MAX_UNTRACKED {
+            fs::write(dir.path().join(format!("f{i}")), "").unwrap();
+        }
+        assert_eq!(
+            not_replayable(start_of(&dir, None)),
+            NotReplayable::TooLarge
         );
     }
 

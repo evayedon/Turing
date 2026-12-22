@@ -331,8 +331,8 @@ pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
                 .to_owned(),
         )
     });
-    let start_head = start_root.as_deref().and_then(crate::git::replay_head);
     let start = start_root.as_deref().and_then(start::capture);
+    let start_head = start.as_ref().map(|s| s.head.clone());
     let mut task = Task {
         plan_summary: String::new(),
         rejected: Default::default(),

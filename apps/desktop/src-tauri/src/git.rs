@@ -211,7 +211,19 @@ pub(crate) fn project_name(root: &Path) -> Option<String> {
 }
 
 pub(crate) fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
-    Command::new("git")
+    git_command(root, args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => GitError::NoGit,
+            _ => GitError::IoError,
+        })
+}
+
+/// The safe argv-only `git` invocation every Turing git call shares.
+pub(crate) fn git_command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
         .arg("-C")
         .arg(root)
         // Never colourise, never quote non-ASCII paths, never take optional locks
@@ -227,13 +239,8 @@ pub(crate) fn run_git(root: &Path, args: &[&str]) -> Result<Output> {
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => GitError::NoGit,
-            _ => GitError::IoError,
-        })
+        .env("LC_ALL", "C");
+    command
 }
 
 fn run_ok(root: &Path, args: &[&str]) -> Result<Output> {
