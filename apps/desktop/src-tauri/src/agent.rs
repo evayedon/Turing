@@ -268,7 +268,7 @@ pub(crate) enum ReviewReason {
     Failed { code: AgentError },
 }
 
-#[derive(Serialize, Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 #[serde(
     tag = "status",
     rename_all = "camelCase",

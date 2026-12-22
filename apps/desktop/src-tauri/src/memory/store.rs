@@ -4,6 +4,7 @@
 //! `lessons/<id>.json`, `proposals/<id>.json`, `log.jsonl` and `version`.
 
 pub(crate) mod learning;
+mod measurements;
 use super::model::{
     is_citation, validate_brief, validate_brief_shape, validate_lesson, validate_lesson_shape,
     Brief, BriefSection, Lesson, LessonSource,
@@ -136,6 +137,12 @@ impl MemoryStore {
     /// Opens an existing memory; see `make`.
     pub(crate) fn open(app_local_data: &Path, memory_id: Uuid) -> Result<Self> {
         Self::open_capped(app_local_data, memory_id, LOG_CAP_BYTES)
+    }
+
+    /// Makes the root a test needs, which `open` refuses to do.
+    #[cfg(test)]
+    pub(crate) fn open_new(app_local_data: &Path, memory_id: Uuid) -> Result<Self> {
+        Self::open_with_log_cap(app_local_data, memory_id, LOG_CAP_BYTES)
     }
 
     #[cfg(test)]

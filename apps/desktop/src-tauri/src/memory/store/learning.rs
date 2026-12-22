@@ -201,6 +201,25 @@ impl MemoryStore {
         Ok((dir, name, e))
     }
 
+    /// Every readable task record, newest first. A record that does not parse is skipped.
+    pub(crate) fn task_evidence(&self) -> Result<Vec<Evidence>> {
+        let _lock = self.lock()?;
+        self.reconcile()?;
+        let dir = self.root.join("tasks");
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return Ok(vec![]);
+        }
+        let mut out: Vec<Evidence> = self
+            .task_records(&dir)?
+            .into_iter()
+            .filter_map(|(_, p)| Uuid::parse_str(p.file_stem()?.to_str()?).ok())
+            .filter_map(|id| self.evidence(id, false).ok())
+            .map(|(_, _, e)| e)
+            .collect();
+        out.sort_by_key(|e| std::cmp::Reverse(e.at));
+        Ok(out)
+    }
+
     pub(crate) fn inspect_evidence(&self, id: Uuid) -> Result<Evidence> {
         let _lock = self.lock()?;
         self.reconcile()?;
