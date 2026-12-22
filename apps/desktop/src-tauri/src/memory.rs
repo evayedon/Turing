@@ -6,6 +6,7 @@ mod export;
 pub mod identity;
 mod import;
 mod learn;
+mod measure;
 pub mod model;
 mod section;
 pub mod store;

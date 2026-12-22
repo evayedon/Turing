@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 mod mcp_tools;
 mod measurement;
-mod start;
+pub(crate) mod start;
 mod workspace_tools;
 
 #[cfg(test)]
