@@ -5,13 +5,13 @@
 #![allow(dead_code)]
 use crate::agent::task::start::{Start, UntrackedFile};
 use crate::drafts::private_dir;
-use crate::git::{git_command, run_git};
+use crate::git::git_command;
 use cap_std::{ambient_authority, fs::Dir};
 use std::{
     fs,
     io::Write,
     path::{Component, Path},
-    process::Stdio,
+    process::{Command, Stdio},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,12 +34,23 @@ impl ReplayCopy {
     }
 }
 
-const GIT_SAFE: [&str; 4] = ["-c", "core.hooksPath=", "-c", "protocol.file.allow=always"];
+/// Runs git in the copy with no global or system config (filters, submodule recursion, hooks).
+fn hardened(root: &Path, args: &[&str]) -> Command {
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut command = git_command(root, args);
+    command
+        .env("GIT_CONFIG_GLOBAL", null)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    command
+}
 
-fn git_ok(root: &Path, args: &[&str]) -> Result<(), CopyError> {
-    let full: Vec<&str> = GIT_SAFE.iter().chain(args).copied().collect();
-    match run_git(root, &full) {
-        Ok(output) if output.status.success() => Ok(()),
+fn succeeded(command: &mut Command) -> Result<(), CopyError> {
+    match command.status() {
+        Ok(status) if status.success() => Ok(()),
         _ => Err(CopyError::Git),
     }
 }
@@ -68,19 +79,41 @@ pub(crate) fn recreate(
         .tempdir_in(&parent)
         .map_err(|_| CopyError::Io)?;
     let copy = dir.path();
-    let (source, target) = (source_root.to_string_lossy(), copy.to_string_lossy());
-    git_ok(
-        source_root,
-        &[
-            "clone",
-            "--shared",
-            "--no-checkout",
-            "--quiet",
-            &source,
-            &target,
-        ],
+    // Run from `replays/` so the developer's repo config is not read; paths stay OsStr.
+    // Only the clone needs the file protocol.
+    succeeded(
+        hardened(
+            &parent,
+            &[
+                "-c",
+                "core.hooksPath=",
+                "-c",
+                "protocol.file.allow=always",
+                "clone",
+                "--shared",
+                "--no-checkout",
+                "--quiet",
+                "--template=",
+                "--",
+            ],
+        )
+        .arg(source_root)
+        .arg(copy),
     )?;
-    git_ok(copy, &["checkout", "--detach", "--quiet", head, "--"])?;
+    succeeded(&mut hardened(
+        copy,
+        &[
+            "-c",
+            "core.hooksPath=",
+            "-c",
+            "submodule.recurse=false",
+            "checkout",
+            "--detach",
+            "--quiet",
+            head,
+            "--",
+        ],
+    ))?;
     if !patch.is_empty() {
         apply(copy, patch)?;
     }
@@ -92,11 +125,13 @@ pub(crate) fn recreate(
 }
 
 fn apply(copy: &Path, patch: &str) -> Result<(), CopyError> {
-    let mut child = git_command(
+    let mut child = hardened(
         copy,
         &[
             "-c",
             "core.hooksPath=",
+            "-c",
+            "submodule.recurse=false",
             "apply",
             "--binary",
             "--whitespace=nowarn",
@@ -104,8 +139,6 @@ fn apply(copy: &Path, patch: &str) -> Result<(), CopyError> {
         ],
     )
     .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
     .spawn()
     .map_err(|_| CopyError::Git)?;
     let written = child
@@ -120,6 +153,26 @@ fn apply(copy: &Path, patch: &str) -> Result<(), CopyError> {
     }
 }
 
+/// Names that are, or on some filesystem resolve to, git metadata or a device. Applied on
+/// every platform so a recorded start behaves the same everywhere.
+fn unsafe_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.split('.').next().unwrap_or("").trim_end();
+    let device = matches!(stem, "con" | "prn" | "aux" | "nul")
+        || ((stem.starts_with("com") || stem.starts_with("lpt"))
+            && stem.len() == 4
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    let short_git = lower
+        .strip_prefix("git~")
+        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    lower == ".git"
+        || name.ends_with('.')
+        || name.ends_with(' ')
+        || name.contains(':')
+        || short_git
+        || device
+}
+
 fn write_untracked(root: &Dir, file: &UntrackedFile) -> Result<(), CopyError> {
     if file.path.is_empty() || file.path.contains('\\') {
         return Err(CopyError::UnsafePath);
@@ -128,7 +181,7 @@ fn write_untracked(root: &Dir, file: &UntrackedFile) -> Result<(), CopyError> {
     for component in Path::new(&file.path).components() {
         match component {
             Component::Normal(name) => match name.to_str() {
-                Some(name) if !name.eq_ignore_ascii_case(".git") => names.push(name),
+                Some(name) if !unsafe_name(name) => names.push(name),
                 _ => return Err(CopyError::UnsafePath),
             },
             _ => return Err(CopyError::UnsafePath),
@@ -159,14 +212,20 @@ fn write_untracked(root: &Dir, file: &UntrackedFile) -> Result<(), CopyError> {
         .map_err(|_| CopyError::Io)
 }
 
-/// Removes copies a crashed run left behind.
+/// Removes copies a crashed run left behind. A symlinked `replays` is left alone.
 pub(crate) fn sweep(app_data: &Path) {
-    let Ok(entries) = fs::read_dir(app_data.join("replays")) else {
+    let replays = app_data.join("replays");
+    if !fs::symlink_metadata(&replays).is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&replays) else {
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
+        if entry.file_name().to_string_lossy().starts_with("replay-") {
+            let path = entry.path();
+            let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
+        }
     }
 }
 
@@ -316,6 +375,50 @@ mod tests {
         fs::create_dir_all(old.join("sub")).unwrap();
         sweep(data.path());
         assert!(!old.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_ignores_a_symlinked_replays_dir() {
+        let data = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(outside.path().join("replay-keep")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), data.path().join("replays")).unwrap();
+        sweep(data.path());
+        assert!(outside.path().join("replay-keep").exists());
+    }
+
+    #[test]
+    fn sweep_only_removes_replay_entries() {
+        let data = tempfile::tempdir().unwrap();
+        fs::create_dir_all(data.path().join("replays/other")).unwrap();
+        sweep(data.path());
+        assert!(data.path().join("replays/other").exists());
+    }
+
+    #[test]
+    fn aliases_of_git_and_devices_are_unsafe_names() {
+        for bad in [
+            ".git",
+            ".GIT",
+            ".git.",
+            ".git ",
+            "GIT~1",
+            "git~2",
+            "a:b",
+            ".git::$INDEX_ALLOCATION",
+            "CON",
+            "nul.txt",
+            "Com1",
+            "lpt9.log",
+            "aux ",
+            "x.",
+        ] {
+            assert!(unsafe_name(bad), "{bad}");
+        }
+        for ok in ["a.txt", ".gitignore", "git", "com10", "console", "src"] {
+            assert!(!unsafe_name(ok), "{ok}");
+        }
     }
 
     #[test]
