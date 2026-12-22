@@ -977,7 +977,7 @@ impl Task<'_> {
         if let Some(replay) = self.ctx.replay {
             return crate::memory::followup_from(
                 replay.version,
-                replay.lessons.clone(),
+                &replay.lessons,
                 self.ctx.request,
                 files,
                 &used.lesson_ids,

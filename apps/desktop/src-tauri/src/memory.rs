@@ -113,7 +113,7 @@ fn section_from(
 /// be helped by what it taught.
 pub(crate) fn held_out(mut lessons: Vec<model::Lesson>, task: Uuid) -> Vec<model::Lesson> {
     let id = task.to_string();
-    lessons.retain(|l| !l.evidence.contains(&id));
+    lessons.retain(|l| !l.evidence.iter().any(|e| e.eq_ignore_ascii_case(&id)));
     lessons
 }
 
@@ -205,12 +205,12 @@ pub(crate) fn followup_for(
     read: &dyn Fn(&str) -> Option<String>,
 ) -> Option<MemorySection> {
     let (version, _, lessons) = store.prompt_inputs().ok()?;
-    followup_from(version, lessons, request, files, sent, spent, read)
+    followup_from(version, &lessons, request, files, sent, spent, read)
 }
 
 pub(crate) fn followup_from(
     version: u64,
-    mut lessons: Vec<model::Lesson>,
+    lessons: &[model::Lesson],
     request: &str,
     files: &[String],
     sent: &[Uuid],
@@ -218,9 +218,13 @@ pub(crate) fn followup_from(
     read: &dyn Fn(&str) -> Option<String>,
 ) -> Option<MemorySection> {
     let budget = section::MAX_SECTION_BYTES.checked_sub(spent)?;
-    lessons.retain(|l| {
-        !sent.contains(&l.id) && !(l.scope.paths.is_empty() && l.scope.symbols.is_empty())
-    });
+    let lessons: Vec<model::Lesson> = lessons
+        .iter()
+        .filter(|l| {
+            !sent.contains(&l.id) && !(l.scope.paths.is_empty() && l.scope.symbols.is_empty())
+        })
+        .cloned()
+        .collect();
     let file_text = |p: &str| read(p).filter(|t| t.len() <= MAX_FILE_TEXT_BYTES);
     let mut paths = paths_in(request);
     paths.extend(files.iter().cloned());
@@ -296,6 +300,15 @@ mod tests {
         );
         assert_eq!(kept.len(), 2);
         assert!(kept.iter().all(|l| !l.evidence.contains(&t.to_string())));
+    }
+
+    #[test]
+    fn held_out_matches_an_upper_case_citation() {
+        let t = Uuid::new_v4();
+        let upper = t.to_string().to_ascii_uppercase();
+        let mut l = lesson("a", &[], &[]);
+        l.evidence.push(upper);
+        assert!(held_out(vec![l], t).is_empty());
     }
 
     #[test]
