@@ -6,8 +6,7 @@ mod export;
 pub mod identity;
 mod import;
 mod learn;
-#[allow(dead_code)] // wired to commands in Task 6
-mod measure;
+pub(crate) mod measure;
 pub mod model;
 mod section;
 pub mod store;
@@ -34,6 +33,8 @@ pub enum MemoryError {
     ApprovalDeclined,
     NotBound,
     Io,
+    /// A measurement is already running.
+    Busy,
     /// The text may hold a key, token or password; it is never saved as memory.
     Credential,
 }
@@ -122,15 +123,11 @@ pub(crate) fn held_out(mut lessons: Vec<model::Lesson>, task: Uuid) -> Vec<model
 /// One memory snapshot for replays: the project memory minus the lessons learned from
 /// `held_out`. It never writes, and it holds no store.
 pub(crate) struct ReplayMemory {
-    #[allow(dead_code)]
-    // shortcut: only the measurement runner reads it, and it is not wired to a command until Task 6
-    pub held_out: Uuid,
     pub version: u64,
     pub brief: model::Brief,
     pub lessons: Vec<model::Lesson>,
 }
 
-#[allow(dead_code)] // `new` is only called by the measurement runner, not wired to a command until Task 6
 impl ReplayMemory {
     pub(crate) fn new(
         version: u64,
@@ -139,7 +136,6 @@ impl ReplayMemory {
         held_out_task: Uuid,
     ) -> Self {
         Self {
-            held_out: held_out_task,
             version,
             brief,
             lessons: held_out(lessons, held_out_task),
@@ -266,6 +262,7 @@ mod tests {
                 ApprovalDeclined,
                 NotBound,
                 Io,
+                Busy,
                 Credential,
             ],
         );

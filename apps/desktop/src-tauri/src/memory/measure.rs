@@ -6,7 +6,8 @@ pub(crate) mod run;
 use super::{store::learning::Evidence, store::MemoryStore, MemoryError, ReplayMemory};
 use crate::agent::{model::Endpoint, task::start::Start, CloudScope};
 use copy::{sweep, CopyError};
-use report::{sandbox_summary, Done, Report, Summary, TaskResult, REPEATS};
+pub(crate) use report::REPEATS;
+use report::{sandbox_summary, Done, Report, Summary, TaskResult};
 use run::{replay_once, RunResult, RunSpec};
 use serde::Serialize;
 use std::{
@@ -35,6 +36,15 @@ pub(crate) struct Progress {
     pub total: usize,
     pub task: Uuid,
     pub memory: bool,
+}
+
+/// What a measurement streams to the Reports panel.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub(crate) enum MeasureEvent {
+    Progress(Progress),
+    Done(report::ReportHeader),
+    Error { code: MemoryError },
 }
 
 /// Why a kept task cannot be replayed, or the start to replay from.
@@ -252,7 +262,6 @@ mod tests {
     fn ok() -> RunResult {
         RunResult {
             verification: Verification::Passed,
-            diff_sha256: None,
             files: vec![],
             input_tokens: 3,
             output_tokens: 2,
@@ -303,6 +312,21 @@ mod tests {
 
     fn run(store: &MemoryStore, ids: &[Uuid], stop: &AtomicBool, replay: &mut Replay) -> Report {
         measure_with(store, ids, ("m".into(), false), &|_| {}, stop, replay).unwrap()
+    }
+
+    #[test]
+    fn a_candidate_matches_the_shared_contract() {
+        let candidate = Candidate {
+            id: Uuid::from_u128(1),
+            at: 5,
+            request: "Fix it".into(),
+            replayable: false,
+            reason: Some("not replayable: too large".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&candidate).unwrap(),
+            *crate::contract_fixtures::at("/memory/candidate")
+        );
     }
 
     #[test]

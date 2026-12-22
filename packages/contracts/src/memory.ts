@@ -1,3 +1,5 @@
+import type { AgentVerification } from "./agent";
+
 export type MemoryError =
   | "WORKSPACE_DENIED"
   | "NOT_FOUND"
@@ -8,6 +10,8 @@ export type MemoryError =
   | "APPROVAL_DECLINED"
   | "NOT_BOUND"
   | "IO"
+  /** A measurement is already running. */
+  | "BUSY"
   /** The text may hold a key, token or password; it is never saved as memory. */
   | "CREDENTIAL";
 
@@ -149,4 +153,101 @@ export interface MemoryExportPreview {
   text: string;
   memoryId: string;
   version: number;
+}
+
+/** A kept Agent task the Reports panel can offer to replay. */
+export interface MeasureCandidate {
+  id: string;
+  at: number;
+  request: string;
+  replayable: boolean;
+  /** Why it cannot be replayed. */
+  reason: string | null;
+}
+
+export interface MeasureProgress {
+  done: number;
+  total: number;
+  task: string;
+  /** This run has memory on. */
+  memory: boolean;
+}
+
+/** What the history list shows, without the per-task detail. */
+export interface ReportHeader {
+  id: string;
+  at: number;
+  model: string;
+  counted: number;
+  onMean: number | null;
+  offMean: number | null;
+  meetsMinimum: boolean;
+  stopped: boolean;
+}
+
+/** Streamed while a measurement runs; the last event is `done` or `error`. */
+export type MeasureEvent =
+  | ({ kind: "progress" } & MeasureProgress)
+  | ({ kind: "done" } & ReportHeader)
+  | { kind: "error"; code: MemoryError };
+
+export type MeasureMatch = "exact" | "filesAndVerification" | "no";
+
+export interface MeasureRun {
+  matched: MeasureMatch;
+  verification: AgentVerification;
+  tokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  /** Whether the verification ran in the sandbox; null if it never ran. */
+  sandboxed: boolean | null;
+}
+
+export interface MeasureTask {
+  id: string;
+  request: string;
+  /** Why the task says nothing; null when it counts. */
+  inconclusive: string | null;
+  on: MeasureRun[];
+  off: MeasureRun[];
+  onRate: number | null;
+  offRate: number | null;
+  correctionsAvoided: number;
+}
+
+export interface MeasureTokens {
+  input: number;
+  output: number;
+}
+
+export interface MeasureSummary {
+  counted: number;
+  onMean: number | null;
+  offMean: number | null;
+  /** Lowest and highest success rate over the repeats. */
+  onSpread: [number, number] | null;
+  offSpread: [number, number] | null;
+  onTokens: MeasureTokens;
+  offTokens: MeasureTokens;
+  correctionsAvoided: number;
+  /** Always null: Turing has no price table. */
+  cost: number | null;
+  costNote: string;
+  meetsMinimum: boolean;
+}
+
+export interface MeasureReport {
+  id: string;
+  at: number;
+  model: string;
+  cloud: boolean;
+  memoryVersion: number;
+  network: string;
+  /** How many of the verifying runs were sandboxed. */
+  sandboxed: "all" | "some" | "none";
+  stopped: boolean;
+  /** Per-run detail was dropped to fit the size cap. */
+  runsDropped: boolean;
+  tasks: MeasureTask[];
+  summary: MeasureSummary;
 }

@@ -48,8 +48,8 @@ pub(crate) enum Match {
 #[derive(Debug)]
 pub(crate) struct RunResult {
     pub verification: Verification,
-    pub diff_sha256: Option<String>,
     /// Changed paths, sorted.
+    #[cfg_attr(not(test), allow(dead_code))] // only the matching tests read it
     pub files: Vec<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -268,7 +268,6 @@ fn replay_with(
     };
     Ok(RunResult {
         verification,
-        diff_sha256,
         files,
         input_tokens,
         output_tokens,

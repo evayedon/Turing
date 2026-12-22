@@ -1,13 +1,17 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   Brief,
   LearningEvidence,
   Lesson,
+  MeasureCandidate,
+  MeasureEvent,
+  MeasureReport,
   MemoryExpected,
   MemoryExportPreview,
   MemoryLogEntry,
   MemoryView,
   ProposedChange,
+  ReportHeader,
 } from "@turing/contracts";
 
 /** The viewed memory and version, as every versioned write sends them. */
@@ -17,6 +21,34 @@ const versioned = (expected: MemoryExpected) => ({
 });
 
 export const memory = {
+  measureCandidates: (workspaceId: string) =>
+    invoke<MeasureCandidate[]>("memory_measure_candidates", { workspaceId }),
+  /** Shows one native consent for the whole measurement, then resolves when it ends. */
+  measureStart: (
+    workspaceId: string,
+    tasks: string[],
+    modelId: string,
+    localServer: string,
+    localModel: string | null,
+    onEvent: (event: MeasureEvent) => void,
+  ) => {
+    const events = new Channel<MeasureEvent>();
+    events.onmessage = onEvent;
+    return invoke<ReportHeader>("memory_measure_start", {
+      workspaceId,
+      tasks,
+      modelId,
+      localServer,
+      localModel,
+      events,
+    });
+  },
+  measureStop: (workspaceId: string) =>
+    invoke<void>("memory_measure_stop", { workspaceId }),
+  reports: (workspaceId: string) =>
+    invoke<ReportHeader[]>("memory_reports", { workspaceId }),
+  report: (workspaceId: string, id: string) =>
+    invoke<MeasureReport>("memory_report", { workspaceId, id }),
   evidence: (workspaceId: string, id: string) =>
     invoke<LearningEvidence>("memory_evidence", { workspaceId, id }),
   learning: (workspaceId: string, expected: MemoryExpected, on: boolean) =>

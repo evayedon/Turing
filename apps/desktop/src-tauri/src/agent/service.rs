@@ -388,6 +388,32 @@ fn active(window: &WebviewWindow, id: Uuid) -> Result<(Arc<Resources>, Arc<Sessi
     Ok((resources, session))
 }
 
+/// The local server and model fields a request may carry.
+pub(crate) fn local_fields_valid(server: &str, model: Option<&str>) -> bool {
+    server.len() <= 2048 && model.is_none_or(|m| m.len() <= 512 && !m.chars().any(char::is_control))
+}
+
+/// The endpoint, and the cloud scope when it is a cloud model, for a model id.
+pub(crate) fn select_model(
+    model_id: &str,
+    local_server: &str,
+    local_model: Option<String>,
+) -> Result<(Endpoint, Option<CloudScope>), AgentError> {
+    match model_id {
+        crate::ask::cloud::ID => Ok((
+            Endpoint::cloud()?,
+            Some(CloudScope {
+                model: crate::ask::cloud::MODEL,
+                provider: "OpenRouter",
+                max_calls: Limits::MAX.model_calls,
+                max_tokens: Limits::MAX.total_tokens,
+            }),
+        )),
+        "llama.cpp" => Ok((Endpoint::local(local_server, local_model)?, None)),
+        _ => Err(AgentError::InvalidRequest),
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn agent_start(
     window: WebviewWindow,
@@ -400,11 +426,7 @@ pub(crate) async fn agent_start(
     let task = request.task.trim();
     if task.is_empty()
         || task.chars().count() > 4000
-        || request.local_server.len() > 2048
-        || request
-            .local_model
-            .as_ref()
-            .is_some_and(|model| model.len() > 512 || model.chars().any(char::is_control))
+        || !local_fields_valid(&request.local_server, request.local_model.as_deref())
     {
         return Err(AgentError::InvalidRequest);
     }
@@ -416,22 +438,11 @@ pub(crate) async fn agent_start(
         let job = resources
             .agent
             .begin(owner, request.workspace_id.clone(), task_id)?;
-        let (endpoint, cloud) = match request.model_id.as_str() {
-            crate::ask::cloud::ID => (
-                Endpoint::cloud()?,
-                Some(CloudScope {
-                    model: crate::ask::cloud::MODEL,
-                    provider: "OpenRouter",
-                    max_calls: Limits::MAX.model_calls,
-                    max_tokens: Limits::MAX.total_tokens,
-                }),
-            ),
-            "llama.cpp" => (
-                Endpoint::local(&request.local_server, request.local_model)?,
-                None,
-            ),
-            _ => return Err(AgentError::InvalidRequest),
-        };
+        let (endpoint, cloud) = select_model(
+            &request.model_id,
+            &request.local_server,
+            request.local_model,
+        )?;
         let (mut verifier, working_directory) = {
             let registry = resources
                 .workspace

@@ -267,7 +267,6 @@ mod tests {
     fn result(v: Verification, matched: Match, error: Option<AgentError>) -> RunResult {
         RunResult {
             verification: v,
-            diff_sha256: None,
             files: vec![],
             input_tokens: 6,
             output_tokens: 4,
@@ -298,6 +297,67 @@ mod tests {
     pub(crate) fn task(on: usize, off: usize) -> TaskResult {
         let p = |n: usize| [n > 0, n > 1, n > 2];
         task_of(p(on), p(off))
+    }
+
+    #[test]
+    fn a_report_matches_the_shared_contract() {
+        let view = |matched, verification, sandboxed| RunView {
+            matched,
+            verification,
+            tokens: 10,
+            input_tokens: 6,
+            output_tokens: 4,
+            sandboxed,
+        };
+        let tokens = TokenTotals {
+            input: 6,
+            output: 4,
+        };
+        let report = Report {
+            id: Uuid::from_u128(3),
+            at: 7,
+            model: "m".into(),
+            cloud: false,
+            memory_version: 4,
+            network: "environment-level only".into(),
+            sandboxed: "some".into(),
+            stopped: false,
+            runs_dropped: false,
+            tasks: vec![TaskResult {
+                id: Uuid::from_u128(4),
+                request: "Fix it".into(),
+                inconclusive: None,
+                on: vec![view(Match::Exact, Verification::Passed, Some(true))],
+                off: vec![view(
+                    Match::No,
+                    Verification::Failed {
+                        exit_code: Some(1),
+                        timed_out: false,
+                    },
+                    None,
+                )],
+                on_rate: Some(1.0),
+                off_rate: Some(0.0),
+                corrections_avoided: 1,
+            }],
+            summary: Summary {
+                counted: 1,
+                on_mean: Some(1.0),
+                off_mean: None,
+                on_spread: Some([0.5, 1.0]),
+                off_spread: None,
+                on_tokens: tokens,
+                off_tokens: tokens,
+                corrections_avoided: 1,
+                cost: None,
+                cost_note: COST_NOTE.into(),
+                meets_minimum: false,
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&report).unwrap(),
+            *crate::contract_fixtures::at("/memory/report")
+        );
     }
 
     #[test]

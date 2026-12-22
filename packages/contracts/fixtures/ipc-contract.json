@@ -61,6 +61,7 @@
         "APPROVAL_DECLINED",
         "NOT_BOUND",
         "IO",
+        "BUSY",
         "CREDENTIAL"
       ],
       "clientOnly": []
@@ -988,7 +989,93 @@
       "status": "recorded",
       "diffSha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "fileCount": 2
-    }
+    },
+    "candidate": {
+      "id": "00000000-0000-0000-0000-000000000001",
+      "at": 5,
+      "request": "Fix it",
+      "replayable": false,
+      "reason": "not replayable: too large"
+    },
+    "report": {
+      "id": "00000000-0000-0000-0000-000000000003",
+      "at": 7,
+      "model": "m",
+      "cloud": false,
+      "memoryVersion": 4,
+      "network": "environment-level only",
+      "sandboxed": "some",
+      "stopped": false,
+      "runsDropped": false,
+      "tasks": [
+        {
+          "id": "00000000-0000-0000-0000-000000000004",
+          "request": "Fix it",
+          "inconclusive": null,
+          "on": [
+            {
+              "matched": "exact",
+              "verification": { "status": "passed" },
+              "tokens": 10,
+              "inputTokens": 6,
+              "outputTokens": 4,
+              "sandboxed": true
+            }
+          ],
+          "off": [
+            {
+              "matched": "no",
+              "verification": {
+                "status": "failed",
+                "exitCode": 1,
+                "timedOut": false
+              },
+              "tokens": 10,
+              "inputTokens": 6,
+              "outputTokens": 4,
+              "sandboxed": null
+            }
+          ],
+          "onRate": 1.0,
+          "offRate": 0.0,
+          "correctionsAvoided": 1
+        }
+      ],
+      "summary": {
+        "counted": 1,
+        "onMean": 1.0,
+        "offMean": null,
+        "onSpread": [0.5, 1.0],
+        "offSpread": null,
+        "onTokens": { "input": 6, "output": 4 },
+        "offTokens": { "input": 6, "output": 4 },
+        "correctionsAvoided": 1,
+        "cost": null,
+        "costNote": "Turing has no price table; cost = tokens × the provider's price",
+        "meetsMinimum": false
+      }
+    },
+    "measureEvents": [
+      {
+        "kind": "progress",
+        "done": 1,
+        "total": 6,
+        "task": "00000000-0000-0000-0000-000000000002",
+        "memory": true
+      },
+      {
+        "kind": "done",
+        "id": "00000000-0000-0000-0000-000000000001",
+        "at": 2,
+        "model": "m",
+        "counted": 3,
+        "onMean": 0.5,
+        "offMean": null,
+        "meetsMinimum": false,
+        "stopped": true
+      },
+      { "kind": "error", "code": "BUSY" }
+    ]
   },
   "mcp": {
     "errors": [

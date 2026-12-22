@@ -5,6 +5,7 @@ use super::draft;
 use super::export;
 use super::identity::{self, ProjectIdentity, Resolution};
 use super::import;
+use super::measure::{self, report::ReportHeader, Candidate, MeasureEvent};
 use super::model::{normalize_scope_path, validate_brief, Brief, BriefSection, Lesson};
 use super::store::{guard, Actor, LogEntry, MemoryStore, Proposal, ProposedChange};
 use super::MemoryError;
@@ -14,9 +15,12 @@ use crate::workspace::Registry;
 use cap_std::fs::Dir;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering::Relaxed},
+    Arc, Mutex, PoisonError,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{Manager, WebviewWindow};
+use tauri::{ipc::Channel, Manager, State, WebviewWindow};
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, MemoryError>;
@@ -25,6 +29,8 @@ pub(crate) trait MemoryApprover {
     fn attach(&self, name: &str, lessons: usize, last_used: u64) -> bool;
     fn clear(&self, name: &str, lessons: usize) -> bool;
     fn export(&self, target: &str, replaces: bool) -> bool;
+    /// The one consent for a whole measurement.
+    fn measure(&self, text: &str) -> bool;
     /// A Markdown file chosen natively, anywhere on disk.
     fn pick_markdown(&self) -> Option<PathBuf>;
 }
@@ -63,6 +69,11 @@ impl MemoryApprover for NativeMemoryApprover<'_> {
             ),
             "Write memory",
         )
+    }
+
+    fn measure(&self, text: &str) -> bool {
+        use crate::agent::{MEASURE_ACTION, MEASURE_TITLE};
+        self.0.confirm(MEASURE_TITLE, text, MEASURE_ACTION)
     }
 
     fn pick_markdown(&self) -> Option<PathBuf> {
@@ -153,8 +164,13 @@ struct Workspace {
     /// Authorizes the same owner, workspace and directory (`key`) again, for writes after
     /// a native dialog.
     reauthorize: Reauthorize,
+    /// The approved folder's path, for the replays' disposable copies.
+    root: PathBuf,
+    /// Whether a recorded command would run sandboxed in this folder.
+    sandbox: SandboxCheck,
 }
 
+type SandboxCheck = Box<dyn Fn(&[String]) -> bool>;
 type Reauthorize = Box<dyn Fn(&str) -> Result<Dir>>;
 
 /// `fresh_dir` against the window's live registry.
@@ -231,6 +247,9 @@ fn authorize(
         dir,
         display,
         reauthorize,
+        root: root.to_owned(),
+        // Unsandboxed until a check is set: the consent then says so.
+        sandbox: Box::new(|_| false),
     })
 }
 
@@ -394,7 +413,13 @@ async fn command<T: Send + 'static>(
                 window.label().into(),
                 workspace_id.clone(),
             );
-            authorize(&registry, window.label(), &workspace_id, &local, fresh)?
+            let mut workspace = authorize(&registry, window.label(), &workspace_id, &local, fresh)?;
+            workspace.sandbox = sandbox_check(
+                resources.clone(),
+                window.label().into(),
+                workspace_id.clone(),
+            );
+            workspace
         };
         operation(
             &workspace,
@@ -947,6 +972,231 @@ pub(crate) async fn memory_clear(
     command(window, workspace_id, |ws, approver| ws.clear(approver)).await
 }
 
+/// Whether a recorded command would run sandboxed in the approved folder, as the plan
+/// dialog would say it.
+fn sandbox_check(resources: Arc<Resources>, label: String, id: String) -> SandboxCheck {
+    use crate::agent::task::{ArgvVerifier, Verifier};
+    Box::new(move |argv| {
+        let Ok(registry) = resources.workspace.registry() else {
+            return false;
+        };
+        ArgvVerifier::new(Uuid::new_v4(), &registry, &label, &id)
+            .is_ok_and(|v| v.preview(Some(argv), false).sandboxed)
+    })
+}
+
+/// The one measurement that may run: its stop flag. Cleared by `SlotGuard`.
+#[derive(Default, Clone)]
+pub(crate) struct MeasureSlot(Arc<Mutex<Option<Arc<AtomicBool>>>>);
+
+pub(crate) struct SlotGuard(MeasureSlot);
+
+impl MeasureSlot {
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<Arc<AtomicBool>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn claim(&self) -> Result<(Arc<AtomicBool>, SlotGuard)> {
+        let mut held = self.held();
+        if held.is_some() {
+            return Err(MemoryError::Busy);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        *held = Some(stop.clone());
+        Ok((stop, SlotGuard(self.clone())))
+    }
+
+    fn stop(&self) {
+        if let Some(stop) = &*self.held() {
+            stop.store(true, Relaxed);
+        }
+    }
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        *self.0.held() = None;
+    }
+}
+
+const MAX_MEASURED_TASKS: usize = 50;
+
+struct MeasureArgs {
+    tasks: Vec<Uuid>,
+    model_id: String,
+    local_server: String,
+    local_model: Option<String>,
+}
+
+impl Workspace {
+    /// Checks the request, asks once, then replays; `events` gets progress and the end.
+    fn measure(
+        &self,
+        approver: &dyn MemoryApprover,
+        slot: &MeasureSlot,
+        args: MeasureArgs,
+        events: &dyn Fn(MeasureEvent),
+    ) -> Result<ReportHeader> {
+        use crate::agent::{measure_text, service, MeasureConsent};
+        let MeasureArgs {
+            tasks,
+            model_id,
+            local_server,
+            local_model,
+        } = args;
+        let unique = tasks.iter().collect::<std::collections::HashSet<_>>().len();
+        if tasks.is_empty()
+            || tasks.len() > MAX_MEASURED_TASKS
+            || unique != tasks.len()
+            || !service::local_fields_valid(&local_server, local_model.as_deref())
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        let store = self.bound_store()?;
+        let candidates = measure::candidates(&store)?;
+        if !tasks
+            .iter()
+            .all(|id| candidates.iter().any(|c| c.id == *id && c.replayable))
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        let label = local_model
+            .clone()
+            .unwrap_or_else(|| "local llama.cpp server".into());
+        let (endpoint, cloud) = service::select_model(&model_id, &local_server, local_model)
+            .map_err(|_| MemoryError::InvalidInput)?;
+        let mut commands: Vec<Vec<String>> = Vec::new();
+        for id in &tasks {
+            let recorded = store.inspect_evidence(*id)?.verification["commands"].clone();
+            for argv in serde_json::from_value::<Vec<Vec<String>>>(recorded).unwrap_or_default() {
+                if !commands.contains(&argv) {
+                    commands.push(argv);
+                }
+            }
+        }
+        let unsandboxed = commands.iter().any(|argv| !(self.sandbox)(argv));
+        let (stop, _guard) = slot.claim()?;
+        // Everything a run may send is listed: the snapshot's brief and lessons, minus nothing.
+        let snapshot = if cloud.is_some() {
+            Some(store.prompt_inputs()?)
+        } else {
+            None
+        };
+        let text = measure_text(&MeasureConsent {
+            tasks: tasks.len(),
+            runs: tasks.len() * measure::REPEATS * 2,
+            model: cloud.as_ref().map_or(label.as_str(), |c| c.model),
+            cloud: cloud.as_ref(),
+            memory: snapshot
+                .as_ref()
+                .map(|(_, brief, lessons)| (brief, lessons.as_slice())),
+            commands: &commands,
+            unsandboxed,
+        });
+        if !approver.measure(&text) {
+            return Err(MemoryError::ApprovalDeclined);
+        }
+        let result = measure::measure(
+            &self.local,
+            &self.root,
+            &store,
+            &tasks,
+            endpoint,
+            cloud,
+            unsandboxed,
+            &|p| events(MeasureEvent::Progress(p)),
+            &stop,
+        );
+        match result {
+            Ok(report) => {
+                let header = report.header();
+                events(MeasureEvent::Done(header.clone()));
+                Ok(header)
+            }
+            Err(code) => {
+                events(MeasureEvent::Error { code });
+                Err(code)
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn memory_measure_candidates(
+    window: WebviewWindow,
+    workspace_id: String,
+) -> Result<Vec<Candidate>> {
+    command(window, workspace_id, |ws, _| {
+        measure::candidates(&ws.bound_store()?)
+    })
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn memory_measure_start(
+    window: WebviewWindow,
+    slot: State<'_, MeasureSlot>,
+    workspace_id: String,
+    tasks: Vec<Uuid>,
+    model_id: String,
+    local_server: String,
+    local_model: Option<String>,
+    events: Channel<MeasureEvent>,
+) -> Result<ReportHeader> {
+    let slot = slot.inner().clone();
+    command(window, workspace_id, move |ws, approver| {
+        ws.measure(
+            approver,
+            &slot,
+            MeasureArgs {
+                tasks,
+                model_id,
+                local_server,
+                local_model,
+            },
+            &|event| {
+                let _ = events.send(event);
+            },
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_measure_stop(
+    window: WebviewWindow,
+    slot: State<'_, MeasureSlot>,
+    workspace_id: String,
+) -> Result<()> {
+    let slot = slot.inner().clone();
+    command(window, workspace_id, move |_, _| {
+        slot.stop();
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_reports(
+    window: WebviewWindow,
+    workspace_id: String,
+) -> Result<Vec<ReportHeader>> {
+    command(window, workspace_id, |ws, _| ws.bound_store()?.reports()).await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_report(
+    window: WebviewWindow,
+    workspace_id: String,
+    id: Uuid,
+) -> Result<measure::report::Report> {
+    command(window, workspace_id, move |ws, _| {
+        ws.bound_store()?.report(id)
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -958,6 +1208,8 @@ mod tests {
         answer: bool,
         asked: Cell<usize>,
         picked: Option<PathBuf>,
+        /// The text of the last measurement consent.
+        shown: std::cell::RefCell<String>,
         /// Runs while the export or clear dialog is open.
         during_dialog: Option<Box<dyn Fn()>>,
     }
@@ -968,6 +1220,7 @@ mod tests {
                 answer,
                 asked: Cell::new(0),
                 picked: None,
+                shown: Default::default(),
                 during_dialog: None,
             }
         }
@@ -992,6 +1245,11 @@ mod tests {
             }
             self.answer
         }
+        fn measure(&self, text: &str) -> bool {
+            self.asked.set(self.asked.get() + 1);
+            *self.shown.borrow_mut() = text.to_owned();
+            self.answer
+        }
         fn pick_markdown(&self) -> Option<PathBuf> {
             self.picked.clone()
         }
@@ -1009,6 +1267,8 @@ mod tests {
             dir: Dir::open_ambient_dir(local, cap_std::ambient_authority()).unwrap(),
             display: local.display().to_string(),
             reauthorize: ambient(local),
+            root: local.to_owned(),
+            sandbox: Box::new(|_| true),
         }
     }
 
@@ -1057,7 +1317,7 @@ mod tests {
             include_str!("../../permissions/memory.toml"),
             "allow-memory",
             "memory::commands::",
-            21,
+            26,
         );
     }
 
@@ -1101,6 +1361,206 @@ mod tests {
             serde_json::to_value(&offer).unwrap(),
             *crate::contract_fixtures::at("/memory/offerView")
         );
+    }
+
+    fn kept_task(ws: &Workspace, replayable: bool) -> Uuid {
+        let start = if replayable {
+            serde_json::json!({"status":"replayable","head":"h","patch":"","untracked":[]})
+        } else {
+            serde_json::json!({"status":"notReplayable","reason":"tooLarge"})
+        };
+        let e = crate::memory::store::learning::Evidence {
+            id: Uuid::new_v4(),
+            model: "m".into(),
+            cloud: false,
+            outcome: "kept".into(),
+            request: "Do it".into(),
+            plan: String::new(),
+            files: vec![],
+            verification: serde_json::json!({
+                "comparison": {"status":"recorded"},
+                "start": start,
+                "commands": [["cargo", "test"]],
+            }),
+            lesson_ids: vec![],
+            brief_version: 0,
+            correction: None,
+            at: 1,
+            vote: None,
+            drafted: false,
+        };
+        let store = ws.bound_store().or_else(|_| ws.store_for(None)).unwrap();
+        store.record_task(&e).unwrap();
+        e.id
+    }
+
+    fn start(
+        ws: &Workspace,
+        approver: &Approver,
+        slot: &MeasureSlot,
+        tasks: Vec<Uuid>,
+    ) -> Result<ReportHeader> {
+        ws.measure(
+            approver,
+            slot,
+            MeasureArgs {
+                tasks,
+                model_id: "llama.cpp".into(),
+                local_server: "http://127.0.0.1:8080".into(),
+                local_model: None,
+            },
+            &|_| {},
+        )
+    }
+
+    #[test]
+    fn measure_start_rejects_unknown_or_duplicate_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = folder(dir.path(), "A", "turing");
+        let good = kept_task(&ws, true);
+        let big = kept_task(&ws, false);
+        let (approver, slot) = (Approver::new(true), MeasureSlot::default());
+        let cases = [
+            vec![],
+            vec![good, good],
+            vec![Uuid::new_v4()],
+            vec![good, big],
+            vec![good; 51],
+            (0..51).map(|_| Uuid::new_v4()).collect(),
+        ];
+        for tasks in cases {
+            assert_eq!(
+                start(&ws, &approver, &slot, tasks).unwrap_err(),
+                MemoryError::InvalidInput
+            );
+        }
+        let mut bad = MeasureArgs {
+            tasks: vec![good],
+            model_id: "nope".into(),
+            local_server: String::new(),
+            local_model: None,
+        };
+        assert_eq!(
+            ws.measure(&approver, &slot, MeasureArgs { ..bad }, &|_| {})
+                .unwrap_err(),
+            MemoryError::InvalidInput
+        );
+        bad = MeasureArgs {
+            tasks: vec![good],
+            model_id: "llama.cpp".into(),
+            local_server: "x".repeat(3000),
+            local_model: Some("a\nb".into()),
+        };
+        assert_eq!(
+            ws.measure(&approver, &slot, bad, &|_| {}).unwrap_err(),
+            MemoryError::InvalidInput
+        );
+        // Nothing was asked and nothing is left running.
+        assert_eq!(approver.asked.get(), 0);
+        assert!(slot.claim().is_ok());
+    }
+
+    #[test]
+    fn measure_start_denied_for_unapproved_workspace() {
+        let service = WorkspaceService::for_window("main");
+        let folder_dir = tempfile::tempdir().unwrap();
+        let local = tempfile::tempdir().unwrap();
+        let id = service
+            .registry()
+            .unwrap()
+            .register("main", folder_dir.path())
+            .unwrap()
+            .id;
+        let registry = service.registry().unwrap();
+        let denied = || -> Reauthorize { Box::new(|_| Err(MemoryError::WorkspaceDenied)) };
+        // The commands run only on a workspace `authorize` returned; no consent or
+        // copy exists for one it refuses.
+        for (label, id) in [("main", "nope"), ("other", id.as_str())] {
+            assert!(matches!(
+                authorize(&registry, label, id, local.path(), denied()),
+                Err(MemoryError::WorkspaceDenied)
+            ));
+        }
+        assert!(!local.path().join("memory").exists());
+    }
+
+    #[test]
+    fn second_measurement_is_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = folder(dir.path(), "A", "turing");
+        let id = kept_task(&ws, true);
+        let (approver, slot) = (Approver::new(true), MeasureSlot::default());
+        let (stop, guard) = slot.claim().unwrap();
+        assert_eq!(
+            start(&ws, &approver, &slot, vec![id]).unwrap_err(),
+            MemoryError::Busy
+        );
+        assert_eq!(approver.asked.get(), 0);
+        slot.stop();
+        assert!(stop.load(Relaxed));
+        drop(guard);
+        assert!(slot.claim().is_ok());
+        // A panic releases the slot too.
+        let slot = MeasureSlot::default();
+        let held = slot.clone();
+        let _ = std::panic::catch_unwind(move || {
+            let _held = held.claim().unwrap();
+            panic!("run failed");
+        });
+        assert!(slot.claim().is_ok());
+    }
+
+    #[test]
+    fn declining_the_consent_runs_nothing_and_frees_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = folder(dir.path(), "A", "turing");
+        ws.sandbox = Box::new(|_| false);
+        let id = kept_task(&ws, true);
+        let (approver, slot) = (Approver::new(false), MeasureSlot::default());
+        assert_eq!(
+            start(&ws, &approver, &slot, vec![id]).unwrap_err(),
+            MemoryError::ApprovalDeclined
+        );
+        let shown = approver.shown.borrow();
+        assert!(shown.contains("6 runs") && shown.contains("\"cargo\", \"test\""));
+        assert!(shown.contains("run unsandboxed"));
+        assert!(slot.claim().is_ok());
+        assert!(!dir.path().join("measure-copies").exists());
+    }
+
+    #[test]
+    fn measure_events_match_the_shared_contract() {
+        let header = ReportHeader {
+            id: Uuid::from_u128(1),
+            at: 2,
+            model: "m".into(),
+            counted: 3,
+            on_mean: Some(0.5),
+            off_mean: None,
+            meets_minimum: false,
+            stopped: true,
+        };
+        let progress = measure::Progress {
+            done: 1,
+            total: 6,
+            task: Uuid::from_u128(2),
+            memory: true,
+        };
+        for (i, event) in [
+            MeasureEvent::Progress(progress),
+            MeasureEvent::Done(header),
+            MeasureEvent::Error {
+                code: MemoryError::Busy,
+            },
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                serde_json::to_value(event).unwrap(),
+                crate::contract_fixtures::at("/memory/measureEvents")[i]
+            );
+        }
     }
 
     #[test]

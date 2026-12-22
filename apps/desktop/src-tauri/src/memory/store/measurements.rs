@@ -1,5 +1,4 @@
 //! Measurement reports, kept locally under the project memory. They are never uploaded.
-#![allow(dead_code)] // the report commands (Task 6) are the first readers
 use super::*;
 use crate::memory::measure::report::{Report, ReportHeader};
 

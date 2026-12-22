@@ -7,7 +7,10 @@ use super::{
 use crate::{
     ask::cloud::dialog_text,
     mcp::{approval::McpApprover, store::ServerDefinition, tools::ToolRule},
-    memory::MemorySection,
+    memory::{
+        model::{Brief, Lesson, LessonStatus},
+        MemorySection,
+    },
 };
 use tauri::WebviewWindow;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -178,6 +181,70 @@ fn cloud_text(scope: &CloudScope) -> String {
         "Provider: {}\nModel: {}\nMaximum model calls: {}\nMaximum tokens: {}\n\nThis task may send non-secret workspace code to the provider.",
         field(scope.provider), field(scope.model), scope.max_calls, scope.max_tokens,
     )
+}
+
+/// What one consent covers: every run of the measurement.
+pub(crate) struct MeasureConsent<'a> {
+    pub tasks: usize,
+    pub runs: usize,
+    pub model: &'a str,
+    /// `Some` for a cloud model; `memory` is then what may be sent.
+    pub cloud: Option<&'a CloudScope>,
+    pub memory: Option<(&'a Brief, &'a [Lesson])>,
+    /// Distinct recorded verification commands of every task.
+    pub commands: &'a [Vec<String>],
+    pub unsandboxed: bool,
+}
+
+pub(crate) const MEASURE_TITLE: &str = "Measure memory on past tasks?";
+pub(crate) const MEASURE_ACTION: &str = "Start measurement";
+
+pub(crate) fn measure_text(c: &MeasureConsent) -> String {
+    let max_tokens = c.runs as u64 * Limits::MAX.total_tokens;
+    let mut text = format!(
+        "This replays {} past Agent tasks in disposable copies of this folder: {} runs in all, with and without memory. They run unattended; this is the only question.\n\nModel: {}\nTokens: at most {} per run, {} in all",
+        c.tasks, c.runs, field(c.model), Limits::MAX.total_tokens, max_tokens,
+    );
+    if let Some(scope) = c.cloud {
+        text.push_str("\n\n");
+        text.push_str(&cloud_text(scope));
+        if let Some((brief, lessons)) = c.memory {
+            let lessons: Vec<_> = lessons
+                .iter()
+                .filter(|l| l.status == LessonStatus::Active)
+                .collect();
+            // Listed in full, as for an Agent task; the lessons held out per task are a subset.
+            let mut listed = String::new();
+            for (section, body) in &brief.sections {
+                listed.push_str(&format!("\n## {section:?}\n{body}"));
+            }
+            for l in &lessons {
+                listed.push_str(&format!("\n- {}", l.text));
+            }
+            text.push_str(&format!(
+                "\n\nProject memory that may be sent (brief and {} lessons): {}",
+                lessons.len(),
+                dialog_text(&listed)
+            ));
+        }
+    }
+    let commands = c
+        .commands
+        .iter()
+        .map(|argv| field(&format!("{argv:?}")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    text.push_str(&format!(
+        "\n\nRecorded verification commands\n{}\n\nReplays refuse every command the agent asks to run. Only the recorded verification commands run.",
+        if commands.is_empty() { "None".to_owned() } else { commands },
+    ));
+    text.push_str(if c.unsandboxed {
+        "\n\nNo sandbox is available for these commands. If you accept, they run unsandboxed and execute code the model wrote in the copy, such as edited tests or build scripts."
+    } else {
+        "\n\nThese commands run in the sandbox."
+    });
+    text.push_str("\n\nNetwork blocking is environment-level only.");
+    text
 }
 
 /// Most servers or tools one dialog lists; the Agent panel shows the rest.
@@ -366,6 +433,84 @@ mod tests {
             "\"package.json\"\n@@ -1,1 +1,1 @@\n-a\n+b\u{202e}\r",
         );
         assert!(text.ends_with("\n\n\"package.json\"\n@@ -1,1 +1,1 @@\n-a\n+b\\u{202e}\\r"));
+    }
+
+    fn consent<'a>(cloud: Option<&'a CloudScope>, unsandboxed: bool) -> MeasureConsent<'a> {
+        MeasureConsent {
+            tasks: 4,
+            runs: 24,
+            model: "qwen",
+            cloud,
+            memory: None,
+            commands: &[],
+            unsandboxed,
+        }
+    }
+
+    #[test]
+    fn measure_text_names_runs_model_commands_and_network_limit() {
+        let commands = [vec!["cargo".to_owned(), "test".to_owned()]];
+        let text = measure_text(&MeasureConsent {
+            commands: &commands,
+            ..consent(None, false)
+        });
+        for expected in [
+            "24 runs",
+            "Model: qwen",
+            "at most 400000 per run, 9600000 in all",
+            "[\"cargo\", \"test\"]",
+            "Replays refuse every command the agent asks to run. Only the recorded verification commands run.",
+            "Network blocking is environment-level only.",
+            "run in the sandbox",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert!(!text.contains("unsandboxed"));
+    }
+
+    #[test]
+    fn measure_text_says_unsandboxed_when_no_sandbox() {
+        let text = measure_text(&consent(None, true));
+        assert!(text.contains("run unsandboxed and execute code the model wrote in the copy"));
+    }
+
+    #[test]
+    fn measure_text_lists_the_cloud_provider_and_every_memory_line() {
+        let scope = CloudScope {
+            model: "m",
+            provider: "OpenRouter",
+            max_calls: 30,
+            max_tokens: 400_000,
+        };
+        let mut brief = Brief::default();
+        brief
+            .sections
+            .insert(crate::memory::model::BriefSection::Purpose, "An IDE".into());
+        let lesson = |text: &str, status| crate::memory::model::Lesson {
+            id: uuid::Uuid::new_v4(),
+            kind: crate::memory::model::LessonKind::Rule,
+            command: None,
+            text: text.into(),
+            scope: Default::default(),
+            evidence: vec![],
+            weight: 0,
+            status,
+            source: crate::memory::model::LessonSource::Hand,
+            created: 1,
+            updated: 1,
+        };
+        let lessons = [
+            lesson("Use pnpm", LessonStatus::Active),
+            lesson("Never served", LessonStatus::Archived),
+        ];
+        let text = measure_text(&MeasureConsent {
+            memory: Some((&brief, &lessons)),
+            ..consent(Some(&scope), false)
+        });
+        for expected in ["Provider: OpenRouter", "An IDE", "- Use pnpm", "1 lessons"] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        assert!(!text.contains("Never served"));
     }
 
     #[test]

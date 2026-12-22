@@ -48,7 +48,9 @@ impl From<crate::ask::Error> for AgentError {
 }
 
 mod approval;
-pub(crate) use approval::confirm_git_warning;
+pub(crate) use approval::{
+    confirm_git_warning, measure_text, MeasureConsent, MEASURE_ACTION, MEASURE_TITLE,
+};
 pub(crate) mod service;
 pub(crate) mod task;
 

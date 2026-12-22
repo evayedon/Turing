@@ -6,6 +6,13 @@ import type {
   AgentRefusalCode,
   BranchInfo,
   ComparisonTarget,
+  MeasureCandidate,
+  MeasureEvent,
+  MeasureReport,
+  MeasureRun,
+  MeasureSummary,
+  MeasureTask,
+  ReportHeader,
   RecoveryDraft,
   RecoveryError,
   RecoveryReply,
@@ -171,6 +178,7 @@ const errors = {
     "APPROVAL_DECLINED",
     "NOT_BOUND",
     "IO",
+    "BUSY",
     "CREDENTIAL",
   ]),
   git: every<GitError>()([
@@ -766,6 +774,102 @@ describe("IPC contract fixtures", () => {
     >()(["status", "fileCount", "diffSha256"]);
     expect(sorted(Object.keys(fixture.memory.comparison))).toEqual(
       sorted(fields),
+    );
+  });
+
+  it("measurement payloads satisfy the TypeScript contract", () => {
+    const candidate = shape<MeasureCandidate>()({
+      id: "required",
+      at: "required",
+      request: "required",
+      replayable: "required",
+      reason: "nullable",
+    });
+    const header = shape<ReportHeader>()({
+      id: "required",
+      at: "required",
+      model: "required",
+      counted: "required",
+      onMean: "nullable",
+      offMean: "nullable",
+      meetsMinimum: "required",
+      stopped: "required",
+    });
+    const run = shape<MeasureRun>()({
+      matched: { values: ["exact", "filesAndVerification", "no"] },
+      verification: "required",
+      tokens: "required",
+      inputTokens: "required",
+      outputTokens: "required",
+      sandboxed: "nullable",
+    });
+    const task = shape<MeasureTask>()({
+      id: "required",
+      request: "required",
+      inconclusive: "nullable",
+      on: { array: run },
+      off: { array: run },
+      onRate: "nullable",
+      offRate: "nullable",
+      correctionsAvoided: "required",
+    });
+    const summary = shape<MeasureSummary>()({
+      counted: "required",
+      onMean: "nullable",
+      offMean: "nullable",
+      onSpread: "nullable",
+      offSpread: "nullable",
+      onTokens: { object: { input: "required", output: "required" } },
+      offTokens: { object: { input: "required", output: "required" } },
+      correctionsAvoided: "required",
+      cost: "nullable",
+      costNote: "required",
+      meetsMinimum: "required",
+    });
+    const report = shape<MeasureReport>()({
+      id: "required",
+      at: "required",
+      model: "required",
+      cloud: "required",
+      memoryVersion: "required",
+      network: "required",
+      sandboxed: { values: ["all", "some", "none"] },
+      stopped: "required",
+      runsDropped: "required",
+      tasks: { array: task },
+      summary: { object: summary },
+    });
+    const events = {
+      progress: shape<Extract<MeasureEvent, { kind: "progress" }>>()({
+        kind: { values: ["progress"] },
+        done: "required",
+        total: "required",
+        task: "required",
+        memory: "required",
+      }),
+      done: shape<Extract<MeasureEvent, { kind: "done" }>>()({
+        kind: { values: ["done"] },
+        ...header,
+      }),
+      error: shape<Extract<MeasureEvent, { kind: "error" }>>()({
+        kind: { values: ["error"] },
+        code: { values: errors.memory },
+      }),
+    } satisfies Record<MeasureEvent["kind"], Spec>;
+    const { memory } = fixture;
+    expect([
+      ...mismatches(memory.candidate, candidate, "candidate"),
+      ...mismatches(memory.report, report, "report"),
+      ...memory.measureEvents.flatMap((event, i) =>
+        mismatches(
+          event,
+          events[event.kind as MeasureEvent["kind"]],
+          `event[${i}]`,
+        ),
+      ),
+    ]).toEqual([]);
+    expect(memory.measureEvents.map(({ kind }) => kind)).toEqual(
+      Object.keys(events),
     );
   });
 

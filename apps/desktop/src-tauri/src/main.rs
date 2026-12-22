@@ -30,6 +30,7 @@ fn main() {
         .manage(windows::Windows::default())
         .manage(drafts::DraftJournal::default())
         .manage(agent::service::WorkspaceLeases::default())
+        .manage(memory::commands::MeasureSlot::default())
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
                 webview
@@ -94,6 +95,11 @@ fn main() {
             memory::commands::memory_export_preview,
             memory::commands::memory_export,
             memory::commands::memory_draft_brief,
+            memory::commands::memory_measure_candidates,
+            memory::commands::memory_measure_start,
+            memory::commands::memory_measure_stop,
+            memory::commands::memory_reports,
+            memory::commands::memory_report,
             extensions::extensions_list,
             extensions::extensions_pick,
             extensions::extensions_install,
