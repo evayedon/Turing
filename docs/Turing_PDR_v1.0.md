@@ -29,6 +29,7 @@ Its key differentiators are a fully integrated AI workflow, project-wide code un
 - Optimize token usage without sacrificing correctness, context, or complete execution.
 - Improve through authorized local experience and optional opt-in contributions.
 - Support a useful open-source Community edition and optional commercial services.
+- Compete directly with the leading AI coding tools (OpenAI Codex with GPT-6.3 Astra, Cursor, and Claude Code with Claude Opus and Fable): match them on what developers rely on, and beat them on trust, privacy, and proven results (Section 16).
 
 ## 3. Target Users
 
@@ -256,3 +257,59 @@ Turing's stable release should demonstrate that users can:
 **PDR v1.0 is the consolidated product baseline.** It establishes approved product goals and high-level requirements while documenting implementation choices that remain subject to evaluation.
 
 **Next engineering artifacts:** Software Requirements Specification (SRS), System Architecture Document (SAD), Architecture Decision Records (ADRs), interface and schema specifications, and the Turing Core implementation plan.
+
+## 16. Competitive Target
+
+**Goal:** At v1.0, a developer choosing between Turing and OpenAI Codex (GPT-6.3 Astra), Cursor, or Claude Code (Claude Opus 5.5 and Fable 5.2) should find nothing essential missing in Turing, and should have clear reasons to prefer it.
+
+Competitor capabilities change monthly. This section reflects public information as of December 21, 2026 and must be reviewed at each milestone.
+
+### 16.1 Where the bar is today
+
+| Tool                              | What sets the bar                                                                                                                                                                                      |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Codex (GPT-6.3 Astra)             | Persistent mode: works toward one goal for hours, resting without spending tokens between checks; strong web and UI generation; audio and video input; AI code review                                  |
+| Cursor                            | Tab next-edit prediction across files; inline edits; parallel agents in Git worktrees and subagents; cloud agents that teammates steer from Slack, Teams, and GitHub; voice; live app build and deploy |
+| Claude Code (Opus 5.5, Fable 5.2) | Top coding models; `/goal` runs until a completion condition holds; subagents and agent teams; sessions that message each other; multi-agent PR review; security review; hooks, skills, and MCP        |
+
+All three run frontier models. Turing cannot out-model them, so it must use the same models and compete on the environment around them.
+
+### 16.2 Required for parity
+
+Each item is a requirement for v1.0 unless marked later.
+
+**COMP-001 Frontier models:** First-class Anthropic (Claude Opus and Fable) and OpenAI (GPT-6.3 Astra) providers with the user's own keys, alongside OpenRouter and local models. Today Turing offers local llama-server and Qwen3-Coder through OpenRouter only.  
+**COMP-002 Autocomplete:** Multi-line completion and next-edit prediction across files, at a latency that keeps up with typing (AI-001).  
+**COMP-003 Edit mode:** Inline instruction-driven edits on a selection or file, shown as a reviewable diff (AI-001).  
+**COMP-004 Long-running goals:** The Agent works toward a stated goal across many steps until verification passes or the budget or a decision point stops it, without repeated prompting.  
+**COMP-005 Parallel agents:** Several Agent tasks at once, each isolated in its own Git worktree, with a view to compare and keep results.  
+**COMP-006 Subagents:** An Agent task can delegate scoped sub-tasks with their own context, under the same permissions and approvals.  
+**COMP-007 AI review:** Review the working diff or a branch for bugs and security issues before commit.  
+**COMP-008 Debugging:** A Debug Adapter Protocol integration with breakpoints, stepping, and variables, usable by the developer and readable by the Agent (IDE-003).  
+**COMP-009 Codebase understanding:** Semantic retrieval and a code graph over the whole project (CTX-002, CTX-003), so answers and plans cover files the developer did not open.  
+**COMP-010 Images:** Screenshots and design images as input to Ask and Agent. Audio and video input is later.  
+**COMP-011 App preview:** The Agent can run the app and look at the result to check UI work.  
+**COMP-012 Headless mode:** Run Agent tasks from a command line and in CI with the same policies as the IDE.  
+**COMP-013 Team and cloud agents (later, Teams edition):** Remote agents that teammates can start and steer from GitHub or chat tools.
+
+### 16.3 Where Turing must be better
+
+**COMP-101 Local-first and open:** Essential work, including the Agent, runs offline on local models in the free Community edition. No competitor offers this as a core path.  
+**COMP-102 Enforced safety:** Permissions, approvals, sandboxing, and workspace limits are enforced by the native core, not by model instructions. Every action is reviewable and every change can be rolled back.  
+**COMP-103 Proven memory:** Turing Evolution shows measured results with memory on and off (v0.5 Part 4). It keeps only what outcomes support, and the developer can inspect and reverse every lesson. Competitors offer memory without evidence.  
+**COMP-104 Model freedom:** Any supported model, local or cloud, can be used for any mode, with no lock-in to one vendor.  
+**COMP-105 Honest cost:** Measured token use and cost per task, with budgets that stop and ask rather than silently cutting work (OPT-005, OPT-006).  
+**COMP-106 Complete IDE:** A full editor, terminal, Git, run, test, and debugging environment in a native app with lower memory use than Electron-based editors (Section 9).
+
+### 16.4 How the claim is measured
+
+- **Head-to-head tasks:** A fixed set of real multi-file tasks, run in Turing and in each competitor with the same model where possible. Compare success rate, review time, token use, and cost.
+- **Public benchmarks:** Report Turing's Agent on standard coding-agent benchmarks with the model used, stated each time.
+- **Editor responsiveness:** The Section 9 targets, plus completion latency.
+- **Safety:** No action outside approved scope in adversarial tests, including prompt injection from repository content and tool output.
+
+"Competitive" is claimed only for areas where these measurements support it.
+
+### 16.5 Proposed order
+
+Proposed, pending approval: COMP-001 first, because every other comparison depends on model quality. Then COMP-003, COMP-002, COMP-004, and COMP-007, which developers notice daily. Then COMP-005, COMP-006, COMP-008, and COMP-009. COMP-010 to COMP-012 follow, with COMP-013 in the Teams edition.
