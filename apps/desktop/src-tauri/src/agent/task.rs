@@ -32,7 +32,7 @@ use std::{
 use uuid::Uuid;
 
 mod mcp_tools;
-mod measurement;
+pub(crate) mod measurement;
 pub(crate) mod start;
 mod workspace_tools;
 

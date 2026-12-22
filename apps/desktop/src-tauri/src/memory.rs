@@ -120,15 +120,15 @@ pub(crate) fn held_out(mut lessons: Vec<model::Lesson>, task: Uuid) -> Vec<model
 
 /// One memory snapshot for replays: the project memory minus the lessons learned from
 /// `held_out`. It never writes, and it holds no store.
-#[allow(dead_code)] // shortcut: first caller is the measurement runner, a later task
 pub(crate) struct ReplayMemory {
+    #[allow(dead_code)] // shortcut: first read is the measurement runner (Task 5)
     pub held_out: Uuid,
     pub version: u64,
     pub brief: model::Brief,
     pub lessons: Vec<model::Lesson>,
 }
 
-#[allow(dead_code)]
+#[allow(dead_code)] // `new` is first called by the measurement runner (Task 5)
 impl ReplayMemory {
     pub(crate) fn new(
         version: u64,

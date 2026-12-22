@@ -1,8 +1,6 @@
 //! Recreates a recorded start in a disposable copy under app data. The developer's working
 //! tree is only read (`clone --shared` reads its object store and writes into the copy), and
 //! every untracked path fails closed before anything is written.
-// Task 4 (the replay run) is the first non-test caller.
-#![allow(dead_code)]
 use crate::agent::task::start::{Start, UntrackedFile};
 use crate::drafts::private_dir;
 use crate::git::git_command;

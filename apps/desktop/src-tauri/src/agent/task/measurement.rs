@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-pub(super) enum Target {
+pub(crate) enum Target {
     NotKept,
     NoChanges,
     IncompleteDiff,
@@ -25,7 +25,7 @@ pub(super) enum Target {
     },
 }
 
-pub(super) fn target(
+pub(crate) fn target(
     outcome: &str,
     review: Option<&ReviewView>,
     request: &str,
