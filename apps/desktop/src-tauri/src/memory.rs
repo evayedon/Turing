@@ -76,6 +76,19 @@ pub(crate) fn section_for(
     read: &dyn Fn(&str) -> Option<String>,
 ) -> Option<MemorySection> {
     let (version, brief, lessons) = store.prompt_inputs().ok()?;
+    let mut section = section_from(version, &brief, &lessons, request, files, read);
+    section.binding = Some(store.root.clone());
+    Some(section)
+}
+
+fn section_from(
+    version: u64,
+    brief: &model::Brief,
+    lessons: &[model::Lesson],
+    request: &str,
+    files: &[String],
+    read: &dyn Fn(&str) -> Option<String>,
+) -> MemorySection {
     let mut paths = paths_in(request);
     for f in files {
         if !paths.contains(f) {
@@ -83,19 +96,60 @@ pub(crate) fn section_for(
         }
     }
     let file_text = |p: &str| read(p).filter(|t| t.len() <= MAX_FILE_TEXT_BYTES);
-    let mut section = build(
+    build(
         &SectionInput {
-            brief: &brief,
-            lessons: &lessons,
+            brief,
+            lessons,
             request,
             paths: &paths,
             symbols: &[],
             file_text: &file_text,
         },
         version,
-    );
-    section.binding = Some(store.root.clone());
-    Some(section)
+    )
+}
+
+/// Drops every lesson that cites `task` as evidence, so a replay of that task cannot
+/// be helped by what it taught.
+pub(crate) fn held_out(mut lessons: Vec<model::Lesson>, task: Uuid) -> Vec<model::Lesson> {
+    let id = task.to_string();
+    lessons.retain(|l| !l.evidence.contains(&id));
+    lessons
+}
+
+/// One memory snapshot for replays: the project memory minus the lessons learned from
+/// `held_out`. It never writes, and it holds no store.
+#[allow(dead_code)] // shortcut: first caller is the measurement runner, a later task
+pub(crate) struct ReplayMemory {
+    pub held_out: Uuid,
+    pub version: u64,
+    pub brief: model::Brief,
+    pub lessons: Vec<model::Lesson>,
+}
+
+#[allow(dead_code)]
+impl ReplayMemory {
+    pub(crate) fn new(
+        version: u64,
+        brief: model::Brief,
+        lessons: Vec<model::Lesson>,
+        held_out_task: Uuid,
+    ) -> Self {
+        Self {
+            held_out: held_out_task,
+            version,
+            brief,
+            lessons: held_out(lessons, held_out_task),
+        }
+    }
+
+    pub(crate) fn section(
+        &self,
+        request: &str,
+        read: &dyn Fn(&str) -> Option<String>,
+    ) -> MemorySection {
+        section_from(self.version, &self.brief, &self.lessons, request, &[], read)
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -150,8 +204,20 @@ pub(crate) fn followup_for(
     spent: usize,
     read: &dyn Fn(&str) -> Option<String>,
 ) -> Option<MemorySection> {
+    let (version, _, lessons) = store.prompt_inputs().ok()?;
+    followup_from(version, lessons, request, files, sent, spent, read)
+}
+
+pub(crate) fn followup_from(
+    version: u64,
+    mut lessons: Vec<model::Lesson>,
+    request: &str,
+    files: &[String],
+    sent: &[Uuid],
+    spent: usize,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> Option<MemorySection> {
     let budget = section::MAX_SECTION_BYTES.checked_sub(spent)?;
-    let (version, _, mut lessons) = store.prompt_inputs().ok()?;
     lessons.retain(|l| {
         !sent.contains(&l.id) && !(l.scope.paths.is_empty() && l.scope.symbols.is_empty())
     });
@@ -196,5 +262,54 @@ mod tests {
                 Credential,
             ],
         );
+    }
+
+    fn lesson(text: &str, evidence: &[Uuid], paths: &[&str]) -> model::Lesson {
+        model::Lesson {
+            command: None,
+            id: Uuid::new_v4(),
+            kind: model::LessonKind::Rule,
+            text: text.into(),
+            scope: model::Scope {
+                paths: paths.iter().map(|p| p.to_string()).collect(),
+                symbols: vec![],
+            },
+            evidence: evidence.iter().map(|e| e.to_string()).collect(),
+            weight: 0,
+            status: model::LessonStatus::Active,
+            source: model::LessonSource::Hand,
+            created: 1,
+            updated: 1,
+        }
+    }
+
+    #[test]
+    fn held_out_drops_lessons_citing_the_task() {
+        let (t, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let kept = held_out(
+            vec![
+                lesson("a", &[t], &[]),
+                lesson("b", &[other], &[]),
+                lesson("c", &[], &[]),
+            ],
+            t,
+        );
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|l| !l.evidence.contains(&t.to_string())));
+    }
+
+    #[test]
+    fn replay_section_excludes_held_out_lessons() {
+        let (t, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let (l, keep) = (
+            lesson("Learned from T.", &[t], &["src/a.rs"]),
+            lesson("Learned elsewhere.", &[other], &["src/a.rs"]),
+        );
+        let replay =
+            ReplayMemory::new(1, model::Brief::default(), vec![l.clone(), keep.clone()], t);
+        let section = replay.section("Fix src/a.rs", &|_| None);
+        assert!(!section.lesson_ids.contains(&l.id) && !section.text.contains(&l.text));
+        assert!(section.lesson_ids.contains(&keep.id));
+        assert!(section.binding.is_none());
     }
 }

@@ -246,6 +246,8 @@ pub(crate) struct TaskContext<'a> {
     pub mcp: &'a dyn McpHost,
     /// The project memory for this task, built by the caller; `None` sends the v0.4 messages.
     pub memory: Option<MemorySection>,
+    /// A replay of a past task: memory is a held-out snapshot and nothing is recorded.
+    pub replay: Option<&'a crate::memory::ReplayMemory>,
 }
 
 struct Task<'a> {
@@ -404,6 +406,9 @@ enum ToolResult {
 impl Task<'_> {
     fn record(&self, outcome: &str, review: Option<&ReviewView>, edits: &[String]) {
         use crate::memory::store::learning::{excerpt, Evidence};
+        if self.ctx.replay.is_some() {
+            return;
+        }
         let (Some(root), Some(used)) = (&self.memory_root, &self.memory_used) else {
             return;
         };
@@ -933,6 +938,9 @@ impl Task<'_> {
     }
 
     fn lesson_checks(&self, files: &[String]) -> Option<Vec<crate::memory::LessonCheck>> {
+        if self.ctx.replay.is_some() {
+            return None;
+        }
         let root = self.memory_root.as_ref()?;
         let key = {
             let r = self.registry().ok()?;
@@ -961,15 +969,26 @@ impl Task<'_> {
             return None;
         }
         let used = self.memory_used.as_ref()?;
-        let store = crate::memory::for_workspace(self.ctx.app_data, key)?;
-        if self.memory_root.as_ref() != Some(&store.root) {
-            return None;
-        }
         let read = |path: &str| {
             let registry = self.registry().ok()?;
             let file = registry.read(self.ctx.owner, self.ctx.workspace_id, path);
             file.ok().map(|f| f.content)
         };
+        if let Some(replay) = self.ctx.replay {
+            return crate::memory::followup_from(
+                replay.version,
+                replay.lessons.clone(),
+                self.ctx.request,
+                files,
+                &used.lesson_ids,
+                self.memory_bytes,
+                &read,
+            );
+        }
+        let store = crate::memory::for_workspace(self.ctx.app_data, key)?;
+        if self.memory_root.as_ref() != Some(&store.root) {
+            return None;
+        }
         crate::memory::followup_for(
             &store,
             self.ctx.request,

@@ -241,6 +241,7 @@ struct Fixture {
     id: String,
     task: Uuid,
     memory: Mutex<Option<MemorySection>>,
+    replay: Mutex<Option<crate::memory::ReplayMemory>>,
 }
 
 impl Fixture {
@@ -265,6 +266,7 @@ impl Fixture {
             id,
             task: Uuid::new_v4(),
             memory: Mutex::new(None),
+            replay: Mutex::new(None),
         }
     }
 
@@ -320,6 +322,26 @@ impl Fixture {
         ids
     }
 
+    /// Arms a replay of `held_out` from the bound store; `cite` lessons are marked as
+    /// learned from it. Returns the store for inspection.
+    fn arm_replay(&self, held_out: Uuid, cite: &[Uuid]) -> crate::memory::store::MemoryStore {
+        let key = {
+            let registry = self.service.registry().unwrap();
+            crate::drafts::approved(&registry, OWNER, &self.id)
+                .unwrap()
+                .0
+        };
+        let store = crate::memory::for_workspace(self.app_data.path(), &key).unwrap();
+        let (version, brief, mut lessons) = store.prompt_inputs().unwrap();
+        for l in lessons.iter_mut().filter(|l| cite.contains(&l.id)) {
+            l.evidence.push(held_out.to_string());
+        }
+        let replay = crate::memory::ReplayMemory::new(version, brief, lessons, held_out);
+        *self.memory.lock().unwrap() = Some(replay.section("Do the task", &|_| None));
+        *self.replay.lock().unwrap() = Some(replay);
+        store
+    }
+
     fn run(
         &self,
         script: Vec<Value>,
@@ -362,6 +384,7 @@ impl Fixture {
         verifier: &mut FakeVerifier,
         mcp: &dyn McpHost,
     ) -> Result<(), AgentError> {
+        let replay = self.replay.lock().unwrap().take();
         tauri::async_runtime::block_on(run_task(TaskContext {
             task_id: self.task,
             owner: OWNER,
@@ -376,6 +399,7 @@ impl Fixture {
             verifier,
             mcp,
             memory: self.memory.lock().unwrap().take(),
+            replay: replay.as_ref(),
         }))
     }
 
@@ -2660,4 +2684,53 @@ fn agent_task_record_carries_a_replayable_start() {
         evidence.verification["startHead"]
     );
     assert!(evidence.verification["startHead"].is_string());
+}
+
+#[test]
+fn replay_task_records_no_evidence() {
+    let fixture = Fixture::new(&[("a.txt", "a\n")]);
+    let ids = fixture.bind_memory(&[("Prefer small functions.", &[])]);
+    let store = fixture.arm_replay(fixture.task, &[]);
+    // The live section keeps its binding, so only `replay` stops the record.
+    fixture.memory.lock().unwrap().as_mut().unwrap().binding = Some(store.root.clone());
+    let before = store.prompt_inputs().unwrap().2;
+    let (result, _) = fixture.run(
+        vec![
+            plan(None),
+            one("edit_file", json!({"path":"a.txt","old":"a","new":"b"})),
+            finish(),
+        ],
+        &Stub::default(),
+        &mut FakeVerifier::new(true, &[]),
+    );
+    assert_eq!(result, Ok(()));
+    let tasks = store.root.join("tasks");
+    assert!(!tasks.exists() || fs::read_dir(tasks).unwrap().next().is_none());
+    let after = store.prompt_inputs().unwrap().2;
+    assert_eq!(before.len(), after.len());
+    assert_eq!(after.iter().map(|l| l.weight).collect::<Vec<_>>(), vec![0]);
+    assert_eq!(after[0].id, ids[0]);
+}
+
+#[test]
+fn replay_followup_excludes_held_out_lessons() {
+    let fixture = Fixture::new(&[("src/a.rs", "fn a() {}\n")]);
+    let ids = fixture.bind_memory(&[
+        ("Learned from the task.", &["src/a.rs"]),
+        ("Other rule for a.", &["src/a.rs"]),
+    ]);
+    fixture.arm_replay(fixture.task, &[ids[0]]);
+    let plan_a = one(
+        "submit_plan",
+        json!({"summary":"s","steps":["s"],"files":["src/a.rs"]}),
+    );
+    let (result, requests) = fixture.run(
+        vec![plan_a, one("list_files", json!({})), finish()],
+        &Stub::default(),
+        &mut FakeVerifier::new(true, &[]),
+    );
+    assert_eq!(result, Ok(()));
+    let all = requests.last().unwrap();
+    assert!(all.contains("Other rule for a."));
+    assert!(!all.contains("Learned from the task."));
 }

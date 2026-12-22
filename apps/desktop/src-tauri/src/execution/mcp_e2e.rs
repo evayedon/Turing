@@ -261,6 +261,7 @@ impl<'a> Run<'a> {
             verifier: &mut verifier,
             mcp: &mcp,
             memory: None,
+            replay: None,
         }));
         (result, script.requests())
     }

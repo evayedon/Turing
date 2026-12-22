@@ -490,6 +490,7 @@ pub(crate) async fn agent_start(
             verifier: &mut verifier,
             mcp: mcp.as_ref(),
             memory,
+            replay: None,
         }))
     })
     .await

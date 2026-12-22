@@ -162,6 +162,7 @@ impl Fixture {
             verifier: &mut verifier,
             mcp: &crate::agent::mcp::NoMcp,
             memory: None,
+            replay: None,
         }))
     }
 
