@@ -1584,8 +1584,75 @@ no `comparison` and display without a baseline claim. The workspace scan is
 bounded and compares size and modification time for files outside the
 checkpoint, so it cannot prove the rest of the workspace is unchanged. The
 baseline neither captures a starting tree nor shows that verification passed
-or that a replay succeeded. Replay itself, replayable start capture,
-held-out memory and the measurement report are not built yet.
+or that a replay succeeded. Replay, replayable start capture, held-out memory
+and the measurement report are described next.
+
+**Measurement (v0.5 Part 4).** From the Memory panel's Measure tab, the
+developer picks kept, replayable tasks and Turing re-runs each request in a
+disposable copy with memory on and off. Nothing here has had a native GUI run
+or a real measurement with a real model; see `docs/testing/v0.5-acceptance.md`.
+
+- **Start capture** (`agent/task/start.rs`). Before the agent changes anything,
+  the host records `HEAD`, `git diff --binary HEAD` read with a cap, and the
+  starting content of the untracked files the task later touches. The patch
+  plus untracked content is limited to 32 KiB (`MAX_START_BYTES`) and the
+  untracked list to 4,000 entries (`MAX_UNTRACKED`). The start is `Replayable`
+  or `NotReplayable` with a reason: `NoGit`, `TooLarge`, `Sensitive` (the
+  credential scan, `has_credential`) or `Unreadable`. An edited untracked file
+  that cannot be captured makes the start not replayable.
+- **Held-out memory** (`memory.rs`, `ReplayMemory`, `held_out`). A lesson is
+  excluded when its evidence cites the replayed task, compared
+  case-insensitively. One snapshot, the one listed in the consent, serves the
+  whole measurement; the replay's first section and follow-ups are built from
+  it, never the live store. Replays never record evidence and lesson checks are
+  off.
+- **Disposable copy** (`memory/measure/copy.rs`). Copies live at
+  `app_data/replays/replay-*`, made with `clone --shared --no-checkout
+--template=` run from `replays/` so the developer's repository config is not
+  read. Git runs with `GIT_CONFIG_GLOBAL` set to the null device,
+  `GIT_CONFIG_NOSYSTEM`, `GIT_LFS_SKIP_SMUDGE`, `submodule.recurse=false` and
+  hooks off. Untracked paths are validated and rejected if they name `.git`,
+  an alias of it, contain `:`, end in a dot or space, match `git~N` or are a
+  device name. `sweep` removes only `replay-*` entries in a real `replays`
+  directory (a symlinked one is left alone) and clears copies a crash left
+  behind.
+- **Replay approver** (`memory/measure/run.rs`, `ReplayApprover::action`). It
+  allows `BuildConfigEdit`, `Rename` and `Delete`; allows `UnsandboxedTests`
+  only if the developer accepted unsandboxed runs; and denies every
+  `Command(_)` and `McpCall`, so a replay runs only the recorded verification
+  through `run_tests`. Checkpoints are always discarded. A run matches the kept
+  outcome as `Exact` (the diff fingerprint) or `FilesAndVerification` (the same
+  file set plus passing verification, only when the recorded file list is
+  complete, because a trimmed list cannot prove the file set). Both require a
+  clean, finished review.
+- **Measurement and report** (`memory/measure.rs`, `memory/measure/report.rs`,
+  `memory/store/measurements.rs`). Each task runs alternately on and off, 3
+  times each (`REPEATS`). The spread is `[min, max]` of the three per-repeat
+  success rates. A run is unusable when verification was `NotRun`, `NoCommand`
+  or timed out. A task is inconclusive only when all 6 runs are unusable, when
+  its copy failed or when it was stopped; otherwise an agent error counts as a
+  failure, so a memory-induced failure is not excluded. Inconclusive tasks do
+  not count toward the 10-task minimum (`MIN_COUNTED`, `meetsMinimum`). Tokens
+  are split into input and output for on and off. `cost` is `null` with a
+  `costNote` because Turing has no price table. `sandboxed` is `all`, `some` or
+  `none` of the runs that reached verification. Reports are kept up to the
+  newest 20 (`KEEP`) and the new one is never pruned. Duplicate task IDs count
+  once and tasks that are not kept are refused.
+- **Commands and consent** (`memory/commands.rs`, `agent/approval.rs`). The
+  five commands (`memory_measure_candidates`, `memory_measure_start`,
+  `memory_measure_stop`, `memory_reports`, `memory_report`) are listed in
+  `permissions/memory.toml`. One native consent names the model, provider, run
+  count, token totals and recorded commands. It says agent commands are
+  refused, that unsandboxed runs execute code the model wrote and that the
+  network limit is environment-level only. For cloud runs it lists the memory
+  in full. The source root is re-authorized before every clone. One measurement
+  runs at a time per app, and Stop is bound to the owner that started it.
+- **UI** (`apps/desktop/src/memory/MemoryMeasure.tsx`). The Measure tab has its
+  own model select, because the Agent panel's choice is local state. Before
+  starting it shows a note on unattended runs, the token cap, cloud versus
+  local data flow, the missing price table and the environment-level network
+  limit. Reports show per-task on and off results, means, spread, sandbox
+  status and whether the 10-task minimum is met.
 
 With Ask retention on, up to 1,000 local turn records link Ask request IDs
 to the question excerpt, model and lessons used. The host looks up ratings
