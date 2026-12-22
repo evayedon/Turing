@@ -5,6 +5,7 @@ pub(crate) mod run;
 
 use super::{store::learning::Evidence, store::MemoryStore, MemoryError, ReplayMemory};
 use crate::agent::{model::Endpoint, task::start::Start, CloudScope};
+pub(crate) use copy::clear_leftovers;
 use copy::{sweep, CopyError};
 pub(crate) use report::REPEATS;
 use report::{sandbox_summary, Done, Report, Summary, TaskResult};
@@ -62,6 +63,8 @@ fn start_of(e: &Evidence) -> std::result::Result<Start, String> {
                 crate::agent::task::start::NotReplayable::TooLarge => "too large",
                 crate::agent::task::start::NotReplayable::Sensitive => "sensitive content",
                 crate::agent::task::start::NotReplayable::Unreadable => "unreadable",
+                crate::agent::task::start::NotReplayable::Subfolder =>
+                    "opened at a repository subfolder",
             }
         )),
         Err(_) => Err("no recorded start".into()),
@@ -213,8 +216,9 @@ fn measure_with(
         let memory = ReplayMemory::new(version, brief.clone(), lessons.clone(), e.id);
         let (mut on, mut off): (Vec<Done>, Vec<Done>) = (vec![], vec![]);
         let mut failed = None;
-        for _ in 0..REPEATS {
-            for with_memory in [true, false] {
+        for repeat in 0..REPEATS {
+            // Alternate which mode goes first so order effects do not favour one side.
+            for with_memory in [repeat % 2 == 0, repeat % 2 != 0] {
                 // Before every clone, the approved folder must still be approved.
                 if !stop.load(Relaxed) {
                     denied = !authorized();
@@ -373,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn runs_interleave_on_and_off() {
+    fn runs_interleave_on_and_off_and_alternate_which_goes_first() {
         let (_d, s) = store();
         let id = record(&s, 1, "kept", replayable());
         let log = RefCell::new(vec![]);
@@ -381,7 +385,8 @@ mod tests {
             log.borrow_mut().push(m.is_some());
             Ok(ok())
         });
-        assert_eq!(*log.borrow(), [true, false, true, false, true, false]);
+        // The order alternates per repeat, so neither mode always goes first.
+        assert_eq!(*log.borrow(), [true, false, false, true, true, false]);
         assert_eq!(r.summary.counted, 1);
         assert_eq!(r.tasks[0].on_rate, Some(1.0));
     }

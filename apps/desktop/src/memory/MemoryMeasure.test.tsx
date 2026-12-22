@@ -283,6 +283,19 @@ it("stop_shows_stopping_and_disables_the_button", async () => {
   expect((button as HTMLButtonElement).disabled).toBe(true);
 });
 
+it("report_says_when_verification_never_ran", async () => {
+  ipc.reports.mockResolvedValue([header]);
+  ipc.report.mockResolvedValue({ ...report, sandboxed: "notRun" });
+  await measureTab();
+  await userEvent.click(
+    await screen.findByRole("button", { name: /llama.cpp/ }),
+  );
+  expect(
+    await screen.findByText("Verification did not run in any run."),
+  ).toBeTruthy();
+  expect(screen.queryByText(/unsandboxed/)).toBeNull();
+});
+
 it("report_meeting_the_minimum_says_so", async () => {
   ipc.reports.mockResolvedValue([header]);
   ipc.report.mockResolvedValue({

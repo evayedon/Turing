@@ -161,6 +161,12 @@ fn main() {
         .run(|app, event| {
             let resources = app.state::<windows::Windows>();
             match event {
+                // Replays a quit or crash cut short leave a copy and maybe a checkpoint.
+                RunEvent::Ready => {
+                    if let Ok(dir) = app.path().app_local_data_dir() {
+                        memory::measure::clear_leftovers(&dir);
+                    }
+                }
                 RunEvent::Exit => resources.shutdown(),
                 RunEvent::WindowEvent {
                     label,

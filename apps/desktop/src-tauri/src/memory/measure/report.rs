@@ -89,6 +89,14 @@ impl TaskResult {
             Some("stopped".to_owned())
         } else if on.iter().chain(&off).all(|d| !d.usable) {
             Some("verification did not run".to_owned())
+        } else if !on
+            .iter()
+            .chain(&off)
+            .any(|d| d.view.verification == Verification::Passed)
+        {
+            // Failing everywhere, memory or not, points at the copy (e.g. no installed
+            // dependencies), not at memory.
+            Some("verification never passed, with or without memory".to_owned())
         } else {
             None
         };
@@ -180,7 +188,8 @@ impl Summary {
     }
 }
 
-/// "all", "some" or "none" of the runs that reached verification ran it sandboxed.
+/// "all", "some" or "none" of the runs that reached verification ran it sandboxed, or
+/// "notRun" when none reached it.
 pub(crate) fn sandbox_summary(tasks: &[TaskResult]) -> &'static str {
     let seen: Vec<bool> = tasks
         .iter()
@@ -193,7 +202,9 @@ pub(crate) fn sandbox_summary(tasks: &[TaskResult]) -> &'static str {
         })
         .filter_map(|v| v.sandboxed)
         .collect();
-    if seen.is_empty() || !seen.iter().any(|s| *s) {
+    if seen.is_empty() {
+        "notRun"
+    } else if !seen.iter().any(|s| *s) {
         "none"
     } else if seen.iter().all(|s| *s) {
         "all"
@@ -211,7 +222,7 @@ pub(crate) struct Report {
     pub cloud: bool,
     pub memory_version: u64,
     pub network: String,
-    /// "all", "some" or "none" of the verifying runs were sandboxed.
+    /// "all", "some" or "none" of the verifying runs were sandboxed; "notRun" if none verified.
     pub sandboxed: String,
     /// A run was skipped because the developer stopped the measurement.
     pub stopped: bool,
@@ -444,10 +455,29 @@ mod tests {
             false,
             None,
             (0..3).map(|_| d()).collect(),
-            (0..3).map(|_| d()).collect(),
+            vec![run(true), d(), d()],
         );
         assert_eq!(t.inconclusive, None);
         assert_eq!(t.on_rate, Some(0.0));
+    }
+
+    #[test]
+    fn verification_failing_in_every_run_is_inconclusive_and_not_counted() {
+        let all_fail = task(0, 0);
+        assert_eq!(
+            all_fail.inconclusive.as_deref(),
+            Some("verification never passed, with or without memory")
+        );
+        assert_eq!((all_fail.on_rate, all_fail.off_rate), (None, None));
+        let mut tasks: Vec<_> = (0..10).map(|_| task(0, 0)).collect();
+        assert_eq!(Summary::of(&tasks).counted, 0);
+        assert!(!Summary::of(&tasks).meets_minimum);
+        // One pass on either side is enough to compare.
+        tasks = (0..10)
+            .map(|i| if i % 2 == 0 { task(1, 0) } else { task(0, 1) })
+            .collect();
+        assert!(tasks.iter().all(|t| t.inconclusive.is_none()));
+        assert!(Summary::of(&tasks).meets_minimum);
     }
 
     #[test]
@@ -473,6 +503,11 @@ mod tests {
             v.sandboxed = Some(false);
         }
         assert_eq!(sandbox_summary(&[t]), "none");
-        assert_eq!(sandbox_summary(&[]), "none");
+        assert_eq!(sandbox_summary(&[]), "notRun");
+        let dead = (0..3)
+            .map(|_| Done::new(&result(Verification::NotRun, Match::No, None)))
+            .collect::<Vec<_>>();
+        let unverified = TaskResult::new(Uuid::new_v4(), "r", false, None, dead, vec![]);
+        assert_eq!(sandbox_summary(&[unverified]), "notRun");
     }
 }

@@ -42,6 +42,9 @@ pub(crate) enum NotReplayable {
     TooLarge,
     Sensitive,
     Unreadable,
+    /// The workspace is a folder inside the repository; a clone recreates only the whole
+    /// repository.
+    Subfolder,
 }
 
 /// The starting point, read once before the agent changes anything.
@@ -99,6 +102,17 @@ pub(super) fn capture(root: &Path) -> Option<Capture> {
         untracked: BTreeSet::new(),
         problem: None,
     };
+    match capped_git(root, &["rev-parse", "--show-prefix"], 4096) {
+        Capped::Text(prefix) if prefix.trim().is_empty() => {}
+        Capped::Text(_) => {
+            capture.problem = Some(NotReplayable::Subfolder);
+            return Some(capture);
+        }
+        _ => {
+            capture.problem = Some(NotReplayable::Unreadable);
+            return Some(capture);
+        }
+    }
     let patch = capped_git(
         root,
         &["diff", "--binary", "--no-ext-diff", "--no-textconv", "HEAD"],
@@ -296,6 +310,17 @@ mod tests {
         assert_eq!(
             not_replayable(replay_start(None, None)),
             NotReplayable::NoGit
+        );
+    }
+
+    #[test]
+    fn a_repository_subfolder_is_not_replayable() {
+        let dir = repo();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        let capture = capture(&dir.path().join("sub"));
+        assert_eq!(
+            not_replayable(replay_start(capture.as_ref(), None)),
+            NotReplayable::Subfolder
         );
     }
 

@@ -243,8 +243,8 @@ export interface MeasureReport {
   cloud: boolean;
   memoryVersion: number;
   network: string;
-  /** How many of the verifying runs were sandboxed. */
-  sandboxed: "all" | "some" | "none";
+  /** How many of the verifying runs were sandboxed; "notRun" if no run reached verification. */
+  sandboxed: "all" | "some" | "none" | "notRun";
   stopped: boolean;
   /** Per-run detail was dropped to fit the size cap. */
   runsDropped: boolean;

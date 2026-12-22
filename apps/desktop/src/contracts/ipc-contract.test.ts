@@ -833,7 +833,7 @@ describe("IPC contract fixtures", () => {
       cloud: "required",
       memoryVersion: "required",
       network: "required",
-      sandboxed: { values: ["all", "some", "none"] },
+      sandboxed: { values: ["all", "some", "none", "notRun"] },
       stopped: "required",
       runsDropped: "required",
       tasks: { array: task },

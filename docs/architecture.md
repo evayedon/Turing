@@ -1598,8 +1598,12 @@ or a real measurement with a real model; see `docs/testing/v0.5-acceptance.md`.
   plus untracked content is limited to 32 KiB (`MAX_START_BYTES`) and the
   untracked list to 4,000 entries (`MAX_UNTRACKED`). The start is `Replayable`
   or `NotReplayable` with a reason: `NoGit`, `TooLarge`, `Sensitive` (the
-  credential scan, `has_credential`) or `Unreadable`. An edited untracked file
-  that cannot be captured makes the start not replayable.
+  credential scan, `has_credential`), `Unreadable` or `Subfolder` (the
+  workspace is a folder inside the repository, `git rev-parse --show-prefix`
+  is not empty, and a clone can only recreate the whole repository). An edited
+  untracked file that cannot be captured makes the start not replayable. A task
+  recorded in another clone whose head commit is missing from this one cannot
+  be checked out and comes out inconclusive.
 - **Held-out memory** (`memory.rs`, `ReplayMemory`, `held_out`). A lesson is
   excluded when its evidence cites the replayed task, compared
   case-insensitively. One snapshot, the one listed in the consent, serves the
@@ -1614,35 +1618,46 @@ or a real measurement with a real model; see `docs/testing/v0.5-acceptance.md`.
   hooks off. Untracked paths are validated and rejected if they name `.git`,
   an alias of it, contain `:`, end in a dot or space, match `git~N` or are a
   device name. `sweep` removes only `replay-*` entries in a real `replays`
-  directory (a symlinked one is left alone) and clears copies a crash left
-  behind.
+  directory (a symlinked one is left alone). It runs before every measurement
+  and, through `clear_leftovers`, at the next app start, which also discards
+  the checkpoints of replays a quit or crash cut short: only checkpoints whose
+  root is a `replays/replay-*` copy in app data, read without following a
+  symlinked task directory. The copy holds tracked files, the recorded patch
+  and the touched untracked files only; ignored or untracked dependency
+  folders (for example `node_modules` or `.venv`) are absent and no install
+  commands run.
 - **Replay approver** (`memory/measure/run.rs`, `ReplayApprover::action`). It
   allows `BuildConfigEdit`, `Rename` and `Delete`; allows `UnsandboxedTests`
   only if the developer accepted unsandboxed runs; and denies every
   `Command(_)` and `McpCall`, so a replay runs only the recorded verification
-  through `run_tests`. Checkpoints are always discarded. A run matches the kept
-  outcome as `Exact` (the diff fingerprint) or `FilesAndVerification` (the same
+  through `run_tests`. Each replay discards its checkpoint when it ends; one
+  left by a quit or crash is discarded at the next app start. A run matches the
+  kept outcome as `Exact` (its `diff_sha256` equals the recorded one) or `FilesAndVerification` (the same
   file set plus passing verification, only when the recorded file list is
   complete, because a trimmed list cannot prove the file set). Both require a
   clean, finished review.
 - **Measurement and report** (`memory/measure.rs`, `memory/measure/report.rs`,
   `memory/store/measurements.rs`). Each task runs alternately on and off, 3
-  times each (`REPEATS`). The spread is `[min, max]` of the three per-repeat
+  times each (`REPEATS`); which mode goes first alternates per repeat (on/off,
+  off/on, on/off). The spread is `[min, max]` of the three per-repeat
   success rates. A run is unusable when verification was `NotRun`, `NoCommand`
-  or timed out. A task is inconclusive only when all 6 runs are unusable, when
-  its copy failed or when it was stopped; otherwise an agent error counts as a
+  or timed out. A task is inconclusive when all 6 runs are unusable, when no
+  run passed verification with or without memory (the cause is then the
+  environment, for example a project whose tests need dependency folders the
+  copy lacks), when its copy failed or when it was stopped; otherwise an agent error counts as a
   failure, so a memory-induced failure is not excluded. Inconclusive tasks do
   not count toward the 10-task minimum (`MIN_COUNTED`, `meetsMinimum`). Tokens
   are split into input and output for on and off. `cost` is `null` with a
   `costNote` because Turing has no price table. `sandboxed` is `all`, `some` or
-  `none` of the runs that reached verification. Reports are kept up to the
+  `none` of the runs that reached verification, or `notRun` when none did. Reports are kept up to the
   newest 20 (`KEEP`) and the new one is never pruned. Duplicate task IDs count
   once and tasks that are not kept are refused.
 - **Commands and consent** (`memory/commands.rs`, `agent/approval.rs`). The
   five commands (`memory_measure_candidates`, `memory_measure_start`,
   `memory_measure_stop`, `memory_reports`, `memory_report`) are listed in
   `permissions/memory.toml`. One native consent names the model, provider, run
-  count, token totals and recorded commands. It says agent commands are
+  count, the per-run token cap and the overall token total, and the recorded
+  commands. It says agent commands are
   refused and that the network limit is environment-level only. When no
   sandbox is available (`c.unsandboxed`) it also says the commands run
   unsandboxed and execute code the model wrote; otherwise it says they run in

@@ -1626,7 +1626,8 @@ mod tests {
         assert!(shown.contains("6 runs") && shown.contains("\"cargo\", \"test\""));
         assert!(shown.contains("run unsandboxed"));
         assert!(slot.claim(&ws.owner).is_ok());
-        assert!(!dir.path().join("measure-copies").exists());
+        // No copy was made: `replays/` under app data is only created by a run.
+        assert!(!dir.path().join("replays").exists());
     }
 
     #[test]

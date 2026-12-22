@@ -22,6 +22,7 @@ const sandboxNote = {
   all: "Verification ran sandboxed in all runs.",
   some: "Verification ran sandboxed in some runs, unsandboxed in others.",
   none: "Verification ran sandboxed in no runs (unsandboxed).",
+  notRun: "Verification did not run in any run.",
 } as const;
 const kinds = (task: MeasureReport["tasks"][number]) =>
   [...new Set([...task.on, ...task.off].map((run) => run.matched))].join(

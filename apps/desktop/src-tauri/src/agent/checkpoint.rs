@@ -618,6 +618,33 @@ pub(crate) fn unfinished(app_data: &Path, workspace_identity: &str) -> Vec<Recov
     found
 }
 
+/// Each checkpoint's task id and raw display root, so its owner can clean it up. A task
+/// directory that is a symlink, or a manifest that cannot be read, is skipped.
+pub(crate) fn display_roots(app_data: &Path) -> Vec<(Uuid, String)> {
+    let real_dir = |path: &Path| {
+        fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    };
+    let root = app_data.join(DIR);
+    if !real_dir(&root) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| {
+            let task_id = Uuid::parse_str(entry.ok()?.file_name().to_str()?).ok()?;
+            let dir = task_dir(app_data, task_id);
+            if !real_dir(&dir) {
+                return None;
+            }
+            let bytes = read_limited(&dir.join(MANIFEST), MAX_MANIFEST).ok()?;
+            let manifest: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            Some((task_id, manifest.get("displayRoot")?.as_str()?.to_owned()))
+        })
+        .collect()
+}
+
 /// Keep for a checkpoint that cannot be opened (`Recovery::Corrupt`). The grant log is read from
 /// the raw manifest and revoked first; a log that exists but cannot be read keeps the checkpoint.
 pub(crate) fn discard_unreadable(app_data: &Path, task_id: Uuid) -> io::Result<()> {

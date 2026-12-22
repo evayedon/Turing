@@ -210,6 +210,25 @@ fn write_untracked(root: &Dir, file: &UntrackedFile) -> Result<(), CopyError> {
         .map_err(|_| CopyError::Io)
 }
 
+/// At app start: removes the checkpoints of replays an exit or crash cut short, then the
+/// copies. A checkpoint is a replay's only when its root is a `replays/replay-*` copy here.
+pub(crate) fn clear_leftovers(app_data: &Path) {
+    let replays = app_data.join("replays");
+    for (task_id, root) in crate::agent::checkpoint::display_roots(app_data) {
+        let root = Path::new(&root);
+        let replay = root.parent() == Some(replays.as_path())
+            && root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("replay-"));
+        if replay {
+            // Grants are revoked first; the copy is still there to revoke them on.
+            let _ = crate::agent::checkpoint::discard_unreadable(app_data, task_id);
+        }
+    }
+    sweep(app_data);
+}
+
 /// Removes copies a crashed run left behind. A symlinked `replays` is left alone.
 pub(crate) fn sweep(app_data: &Path) {
     let replays = app_data.join("replays");
@@ -373,6 +392,55 @@ mod tests {
         fs::create_dir_all(old.join("sub")).unwrap();
         sweep(data.path());
         assert!(!old.exists());
+    }
+
+    #[test]
+    fn clearing_leftovers_removes_copies_and_only_replay_checkpoints() {
+        use crate::agent::checkpoint::Checkpoint;
+        let data = tempfile::tempdir().unwrap();
+        let copy = data.path().join("replays/replay-old");
+        fs::create_dir_all(&copy).unwrap();
+        let checkpoint = |root: &Path| {
+            let id = uuid::Uuid::new_v4();
+            let root = root.to_string_lossy().into_owned();
+            Checkpoint::create(data.path(), id, "i".into(), root).unwrap();
+            data.path().join("agent-checkpoints").join(id.to_string())
+        };
+        let orphan = checkpoint(&copy);
+        let kept = [
+            checkpoint(&data.path().join("project")),
+            checkpoint(&data.path().join("replays/other")),
+            checkpoint(&data.path().join("elsewhere/replay-x")),
+        ];
+        clear_leftovers(data.path());
+        assert!(!copy.exists());
+        assert!(!orphan.exists());
+        for dir in kept {
+            assert!(dir.exists(), "{dir:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clearing_leftovers_does_not_follow_a_symlinked_checkpoint() {
+        use crate::agent::checkpoint::Checkpoint;
+        let data = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4();
+        let root = data.path().join("replays/replay-old");
+        Checkpoint::create(outside.path(), id, "i".into(), root.display().to_string()).unwrap();
+        fs::create_dir(data.path().join("agent-checkpoints")).unwrap();
+        let target = outside
+            .path()
+            .join("agent-checkpoints")
+            .join(id.to_string());
+        std::os::unix::fs::symlink(
+            &target,
+            data.path().join("agent-checkpoints").join(id.to_string()),
+        )
+        .unwrap();
+        clear_leftovers(data.path());
+        assert!(target.join("manifest.json").exists());
     }
 
     #[cfg(unix)]
