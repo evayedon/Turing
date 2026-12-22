@@ -5,7 +5,7 @@ use super::copy::{recreate, CopyError};
 use crate::agent::{
     mcp::{McpServerScope, McpToolView, NoMcp},
     model::Endpoint,
-    policy::{AskReason, CommandClass},
+    policy::AskReason,
     task::{
         measurement::{target, Target},
         run_task,
@@ -13,7 +13,7 @@ use crate::agent::{
         Approver, ArgvVerifier, Host, TaskContext,
     },
     AgentError, AgentEvent, CloudScope, Limits, PlanAdjustments, PlanView, ReviewDecision,
-    ReviewView, SandboxView, Verification,
+    ReviewReason, ReviewView, SandboxView, Verification,
 };
 use crate::memory::{store::learning::Evidence, MemorySection, ReplayMemory};
 use crate::workspace::WorkspaceService;
@@ -60,8 +60,6 @@ struct ReplayHost<'a> {
     stop: &'a AtomicBool,
     review: Mutex<Option<ReviewView>>,
     tokens: Mutex<u64>,
-    /// Test seam: runs when the plan is approved, before any edit.
-    after_plan: &'a (dyn Fn() + Send + Sync),
 }
 
 impl Host for ReplayHost<'_> {
@@ -87,7 +85,6 @@ impl Host for ReplayHost<'_> {
         HashSet::new()
     }
     fn plan_adjustments(&self) -> Result<PlanAdjustments, AgentError> {
-        (self.after_plan)();
         Ok(PlanAdjustments {
             verification: self.commands.first().cloned(),
             additional_verification: self.commands.iter().skip(1).cloned().collect(),
@@ -99,12 +96,14 @@ impl Host for ReplayHost<'_> {
     }
 }
 
-struct ReplayApprover {
+struct ReplayApprover<'a> {
+    /// Test seam: runs when the plan is approved, after the checkpoint exists.
+    after_plan: &'a (dyn Fn() + Send + Sync),
     cloud: bool,
     allow_unsandboxed: bool,
 }
 
-impl Approver for ReplayApprover {
+impl Approver for ReplayApprover<'_> {
     // Consent for the whole measurement was given once, up front.
     fn task_scope(
         &self,
@@ -124,15 +123,15 @@ impl Approver for ReplayApprover {
         _: Option<&CloudScope>,
         _: &[McpToolView],
     ) -> bool {
+        (self.after_plan)();
         true
     }
     fn action(&self, reason: AskReason, _: &str) -> bool {
         match reason {
-            AskReason::BuildConfigEdit
-            | AskReason::Rename
-            | AskReason::Delete
-            | AskReason::Command(CommandClass::Ordinary) => true,
+            AskReason::BuildConfigEdit | AskReason::Rename | AskReason::Delete => true,
             AskReason::UnsandboxedTests => self.allow_unsandboxed,
+            // `run_command` runs unsandboxed with network and the policy cannot bound it, so
+            // a replay only runs the recorded verification through `run_tests`.
             AskReason::Command(_) | AskReason::McpCall => false,
         }
     }
@@ -157,9 +156,13 @@ fn replay_with(
     stop: &AtomicBool,
     after_plan: &(dyn Fn() + Send + Sync),
 ) -> Result<RunResult, CopyError> {
-    let copy = recreate(app_data, source_root, spec.start)?;
     let commands: Vec<Vec<String>> =
         serde_json::from_value(spec.evidence.verification["commands"].clone()).unwrap_or_default();
+    // Nothing to verify against: fail before any tokens are spent.
+    if commands.is_empty() {
+        return Err(CopyError::NotReplayable);
+    }
+    let copy = recreate(app_data, source_root, spec.start)?;
     let task_id = Uuid::new_v4();
     let service = WorkspaceService::for_window(&format!("replay-{}", Uuid::new_v4()));
     let id = service
@@ -184,9 +187,9 @@ fn replay_with(
         stop,
         review: Mutex::new(None),
         tokens: Mutex::new(0),
-        after_plan,
     };
     let approver = ReplayApprover {
+        after_plan,
         cloud: spec.cloud.is_some(),
         allow_unsandboxed: spec.allow_unsandboxed,
     };
@@ -206,6 +209,14 @@ fn replay_with(
         memory,
         replay: spec.memory,
     }));
+    // Failure paths release the checkpoint but leave it on disk; only Keep discards it.
+    if app_data
+        .join("agent-checkpoints")
+        .join(task_id.to_string())
+        .exists()
+    {
+        let _ = crate::agent::checkpoint::discard_unreadable(app_data, task_id);
+    }
     let review = host.review.lock().unwrap().take();
     let tokens = *host.tokens.lock().unwrap();
     let mut files: Vec<String> = review
@@ -231,21 +242,35 @@ fn replay_with(
     // `record()` may have trimmed `files`, so a shorter list cannot prove the file set.
     let complete = comparison["fileCount"].as_u64() == Some(recorded.len() as u64)
         && recorded.len() == spec.evidence.files.len();
-    let matched =
-        if diff_sha256.is_some() && diff_sha256.as_deref() == comparison["diffSha256"].as_str() {
-            Match::Exact
-        } else if complete && verification == Verification::Passed && files == recorded {
-            Match::FilesAndVerification
-        } else {
-            Match::No
-        };
+    // Only a task that finished on its own can match; a failed, limited or cancelled one
+    // that was still kept proves nothing.
+    let clean = review.as_ref().is_some_and(|v| {
+        v.reason == ReviewReason::Finished
+            && !v.incomplete_diff
+            && v.untracked_changes.is_empty()
+            && v.git_warnings.is_empty()
+    });
+    let matched = if clean
+        && diff_sha256.is_some()
+        && diff_sha256.as_deref() == comparison["diffSha256"].as_str()
+    {
+        Match::Exact
+    } else if clean && complete && verification == Verification::Passed && files == recorded {
+        Match::FilesAndVerification
+    } else {
+        Match::No
+    };
     Ok(RunResult {
         verification,
         diff_sha256,
         files,
         tokens,
         matched,
-        error: outcome.err(),
+        error: outcome.err().or(match review.as_ref().map(|v| &v.reason) {
+            Some(ReviewReason::Failed { code }) => Some(*code),
+            Some(ReviewReason::Cancelled) => Some(AgentError::Cancelled),
+            _ => None,
+        }),
     })
 }
 
@@ -256,8 +281,9 @@ mod tests {
     use serde_json::{json, Value};
     use std::{fs, process::Command};
 
-    fn approver(unsandboxed: bool) -> ReplayApprover {
+    fn approver(unsandboxed: bool) -> ReplayApprover<'static> {
         ReplayApprover {
+            after_plan: &|| {},
             cloud: false,
             allow_unsandboxed: unsandboxed,
         }
@@ -265,13 +291,13 @@ mod tests {
 
     #[test]
     fn approver_allows_only_in_copy_actions() {
+        use crate::agent::policy::CommandClass::*;
         use AskReason::*;
-        use CommandClass::*;
         let table = [
             (BuildConfigEdit, true, true),
             (Rename, true, true),
             (Delete, true, true),
-            (Command(Ordinary), true, true),
+            (Command(Ordinary), false, false),
             (UnsandboxedTests, false, true),
             (Command(Dependency), false, false),
             (Command(Network), false, false),
@@ -490,6 +516,59 @@ mod tests {
         s.evidence.files = vec![];
         let r = replay(&s, script("three"), None, &AtomicBool::new(false), &|| {});
         assert_eq!(r.matched, Match::No);
+    }
+
+    #[test]
+    fn a_command_is_refused_and_writes_nothing_outside_the_copy() {
+        let s = setup();
+        let mut steps = script("two");
+        steps.insert(
+            1,
+            call(
+                "run_command",
+                json!({"argv":["sh","-c","echo x > ../replay-outside"]}),
+            ),
+        );
+        let r = replay(&s, steps, None, &AtomicBool::new(false), &|| {});
+        assert_eq!(r.error, None);
+        assert_eq!(r.matched, Match::Exact);
+        assert!(!s.app_data.path().join("replays/replay-outside").exists());
+        assert!(!s.app_data.path().join("replay-outside").exists());
+        assert_clean(&s);
+    }
+
+    #[test]
+    fn a_model_failure_after_the_plan_leaves_no_checkpoint() {
+        let s = setup();
+        let steps = script("two").into_iter().take(2).collect();
+        let r = replay(&s, steps, None, &AtomicBool::new(false), &|| {});
+        assert!(r.error.is_some(), "{r:?}");
+        assert_eq!(r.matched, Match::No);
+        assert_clean(&s);
+    }
+
+    #[test]
+    fn evidence_without_commands_is_refused_before_a_model_call() {
+        let mut s = setup();
+        s.evidence.verification["commands"] = json!([]);
+        let server = Script::new(vec![]);
+        let spec = RunSpec {
+            evidence: &s.evidence,
+            start: &s.start,
+            memory: None,
+            endpoint: Endpoint::local(&server.url, None).unwrap(),
+            cloud: None,
+            allow_unsandboxed: true,
+        };
+        let r = replay_with(
+            s.app_data.path(),
+            s.source.path(),
+            spec,
+            &AtomicBool::new(false),
+            &|| {},
+        );
+        assert_eq!(r.unwrap_err(), CopyError::NotReplayable);
+        assert!(server.requests().is_empty());
     }
 
     #[test]
