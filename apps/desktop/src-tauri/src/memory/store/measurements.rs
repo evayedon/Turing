@@ -53,8 +53,14 @@ impl MemoryStore {
                 return Err(MemoryError::TooLarge);
             }
         }
-        atomic_write(&dir, &format!("{}.json", report.id), &bytes).map_err(|_| MemoryError::Io)?;
-        for (_, path) in self.report_files(&dir)?.into_iter().skip(KEEP) {
+        let name = format!("{}.json", report.id);
+        atomic_write(&dir, &name, &bytes).map_err(|_| MemoryError::Io)?;
+        // The report just written always stays; the newest others fill the rest.
+        let others = self
+            .report_files(&dir)?
+            .into_iter()
+            .filter(|(_, p)| p.file_name().is_none_or(|n| n != name.as_str()));
+        for (_, path) in others.skip(KEEP - 1) {
             let _ = fs::remove_file(path);
         }
         Ok(())
@@ -79,7 +85,7 @@ impl MemoryStore {
                 out.push((header, path));
             }
         }
-        out.sort_by_key(|f| std::cmp::Reverse(f.0.at));
+        out.sort_by_key(|f| std::cmp::Reverse((f.0.at, f.0.id)));
         Ok(out)
     }
 
@@ -119,8 +125,9 @@ mod tests {
             cloud: false,
             memory_version: 1,
             network: "environment-level only".into(),
-            sandboxed: true,
+            sandboxed: "all".into(),
             stopped: false,
+            runs_dropped: false,
             summary: Summary::of(&tasks),
             tasks,
         }
@@ -154,6 +161,9 @@ mod tests {
             matched: Match::No,
             verification: Verification::Passed,
             tokens: 1,
+            input_tokens: 1,
+            output_tokens: 0,
+            sandboxed: None,
         };
         let task = TaskResult {
             id: Uuid::new_v4(),
@@ -161,15 +171,38 @@ mod tests {
             inconclusive: None,
             on: vec![run.clone(); 3],
             off: vec![run; 3],
-            on_rate: 0.0,
-            off_rate: 0.0,
+            on_rate: Some(0.0),
+            off_rate: Some(0.0),
             corrections_avoided: 0,
         };
         let r = report(1, vec![task; 700]);
         s.save_report(&r).unwrap();
         let back = s.report(r.id).unwrap();
         assert!(back.tasks.iter().all(|t| t.on.is_empty()));
+        assert!(back.runs_dropped);
         assert_eq!(back.summary, r.summary);
+    }
+
+    #[test]
+    fn the_report_just_saved_survives_pruning_when_times_tie() {
+        let (_d, s) = store();
+        let all: Vec<_> = (0..21).map(|_| report(5, vec![])).collect();
+        for r in &all {
+            s.save_report(r).unwrap();
+            assert!(s.report(r.id).is_ok());
+        }
+        assert_eq!(s.reports().unwrap().len(), 20);
+        assert!(s.report(all[20].id).is_ok());
+    }
+
+    #[test]
+    fn a_stopped_report_round_trips() {
+        let (_d, s) = store();
+        let mut r = report(1, vec![]);
+        r.stopped = true;
+        s.save_report(&r).unwrap();
+        assert_eq!(s.report(r.id).unwrap(), r);
+        assert!(s.reports().unwrap()[0].stopped);
     }
 
     #[test]

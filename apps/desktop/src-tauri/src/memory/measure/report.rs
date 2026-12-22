@@ -8,6 +8,7 @@ use uuid::Uuid;
 pub(crate) const REPEATS: usize = 3;
 /// Fewer conclusive tasks than this say too little to compare memory on and off.
 const MIN_COUNTED: usize = 10;
+const COST_NOTE: &str = "Turing has no price table; cost = tokens × the provider's price";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -15,6 +16,10 @@ pub(crate) struct RunView {
     pub matched: Match,
     pub verification: Verification,
     pub tokens: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// Whether the verification ran in the sandbox; `None` if it never ran.
+    pub sandboxed: Option<bool>,
 }
 
 /// A finished run plus whether its verification gave a usable answer.
@@ -25,17 +30,21 @@ pub(crate) struct Done {
 
 impl Done {
     pub(crate) fn new(r: &RunResult) -> Self {
-        // The recorded verification never started or timed out: the run says nothing.
+        // A verification that never started or timed out says nothing about the change. An
+        // agent error otherwise counts as a failure: memory may have caused it.
         let usable = match &r.verification {
             Verification::Passed => true,
-            Verification::Failed { timed_out, .. } => !timed_out && r.error.is_none(),
-            _ => false,
+            Verification::Failed { timed_out, .. } => !timed_out,
+            Verification::NotRun | Verification::NoCommand => false,
         };
         Self {
             view: RunView {
                 matched: r.matched,
                 verification: r.verification.clone(),
-                tokens: r.tokens,
+                tokens: r.input_tokens + r.output_tokens,
+                input_tokens: r.input_tokens,
+                output_tokens: r.output_tokens,
+                sandboxed: r.sandboxed,
             },
             usable,
         }
@@ -58,8 +67,8 @@ pub(crate) struct TaskResult {
     pub inconclusive: Option<String>,
     pub on: Vec<RunView>,
     pub off: Vec<RunView>,
-    pub on_rate: f64,
-    pub off_rate: f64,
+    pub on_rate: Option<f64>,
+    pub off_rate: Option<f64>,
     pub corrections_avoided: u32,
 }
 
@@ -85,63 +94,111 @@ impl TaskResult {
         };
         let on: Vec<_> = on.into_iter().map(|d| d.view).collect();
         let off: Vec<_> = off.into_iter().map(|d| d.view).collect();
+        let counted = inconclusive.is_none();
         Self {
             id,
             request: request.to_owned(),
-            inconclusive,
-            on_rate: rate(&on),
-            off_rate: rate(&off),
+            on_rate: counted.then(|| rate(&on)),
+            off_rate: counted.then(|| rate(&off)),
             corrections_avoided: if corrected {
                 on.iter().filter(|v| v.matched != Match::No).count() as u32
             } else {
                 0
             },
+            inconclusive,
             on,
             off,
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TokenTotals {
+    pub input: u64,
+    pub output: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Summary {
     pub counted: usize,
-    pub on_mean: f64,
-    pub off_mean: f64,
-    pub on_spread: [f64; 2],
-    pub off_spread: [f64; 2],
-    pub tokens: u64,
+    pub on_mean: Option<f64>,
+    pub off_mean: Option<f64>,
+    /// Min and max over the repeats of the success rate across counted tasks.
+    pub on_spread: Option<[f64; 2]>,
+    pub off_spread: Option<[f64; 2]>,
+    pub on_tokens: TokenTotals,
+    pub off_tokens: TokenTotals,
+    pub corrections_avoided: u32,
+    pub cost: Option<f64>,
+    pub cost_note: String,
     pub meets_minimum: bool,
 }
 
 impl Summary {
     pub(crate) fn of(tasks: &[TaskResult]) -> Self {
         let kept: Vec<_> = tasks.iter().filter(|t| t.inconclusive.is_none()).collect();
-        let stats = |f: fn(&TaskResult) -> f64| {
-            let all: Vec<f64> = kept.iter().map(|t| f(t)).collect();
-            if all.is_empty() {
-                return (0.0, [0.0; 2]);
+        // Rate of successes among counted tasks, for each repeat.
+        let per_repeat = |runs: fn(&TaskResult) -> &Vec<RunView>| -> Option<(f64, [f64; 2])> {
+            if kept.is_empty() {
+                return None;
             }
-            let mean = all.iter().sum::<f64>() / all.len() as f64;
-            let min = all.iter().copied().fold(f64::MAX, f64::min);
-            let max = all.iter().copied().fold(f64::MIN, f64::max);
-            (mean, [min, max])
+            let rates: Vec<f64> = (0..REPEATS)
+                .map(|i| {
+                    kept.iter().filter(|t| success(&runs(t)[i])).count() as f64 / kept.len() as f64
+                })
+                .collect();
+            let min = rates.iter().copied().fold(f64::MAX, f64::min);
+            let max = rates.iter().copied().fold(f64::MIN, f64::max);
+            Some((rates.iter().sum::<f64>() / REPEATS as f64, [min, max]))
         };
-        let (on_mean, on_spread) = stats(|t| t.on_rate);
-        let (off_mean, off_spread) = stats(|t| t.off_rate);
+        let on = per_repeat(|t| &t.on);
+        let off = per_repeat(|t| &t.off);
+        let totals = |runs: fn(&TaskResult) -> &Vec<RunView>| {
+            tasks
+                .iter()
+                .flat_map(|t| runs(t).iter())
+                .fold(TokenTotals::default(), |a, v| TokenTotals {
+                    input: a.input + v.input_tokens,
+                    output: a.output + v.output_tokens,
+                })
+        };
         Self {
             counted: kept.len(),
-            on_mean,
-            off_mean,
-            on_spread,
-            off_spread,
-            tokens: tasks
-                .iter()
-                .flat_map(|t| t.on.iter().chain(&t.off))
-                .map(|v| v.tokens)
-                .sum(),
+            on_mean: on.map(|x| x.0),
+            off_mean: off.map(|x| x.0),
+            on_spread: on.map(|x| x.1),
+            off_spread: off.map(|x| x.1),
+            on_tokens: totals(|t| &t.on),
+            off_tokens: totals(|t| &t.off),
+            corrections_avoided: kept.iter().map(|t| t.corrections_avoided).sum(),
+            cost: None,
+            cost_note: COST_NOTE.into(),
             meets_minimum: kept.len() >= MIN_COUNTED,
         }
+    }
+}
+
+/// "all", "some" or "none" of the runs that reached verification ran it sandboxed.
+pub(crate) fn sandbox_summary(tasks: &[TaskResult]) -> &'static str {
+    let seen: Vec<bool> = tasks
+        .iter()
+        .flat_map(|t| t.on.iter().chain(&t.off))
+        .filter(|v| {
+            matches!(
+                v.verification,
+                Verification::Passed | Verification::Failed { .. }
+            )
+        })
+        .filter_map(|v| v.sandboxed)
+        .collect();
+    if seen.is_empty() || !seen.iter().any(|s| *s) {
+        "none"
+    } else if seen.iter().all(|s| *s) {
+        "all"
+    } else {
+        "some"
     }
 }
 
@@ -154,8 +211,12 @@ pub(crate) struct Report {
     pub cloud: bool,
     pub memory_version: u64,
     pub network: String,
-    pub sandboxed: bool,
+    /// "all", "some" or "none" of the verifying runs were sandboxed.
+    pub sandboxed: String,
+    /// A run was skipped because the developer stopped the measurement.
     pub stopped: bool,
+    /// Per-run detail was dropped to fit the size cap.
+    pub runs_dropped: bool,
     pub tasks: Vec<TaskResult>,
     pub summary: Summary,
 }
@@ -168,8 +229,8 @@ pub(crate) struct ReportHeader {
     pub at: u64,
     pub model: String,
     pub counted: usize,
-    pub on_mean: f64,
-    pub off_mean: f64,
+    pub on_mean: Option<f64>,
+    pub off_mean: Option<f64>,
     pub meets_minimum: bool,
     pub stopped: bool,
 }
@@ -194,79 +255,139 @@ impl Report {
             t.on.clear();
             t.off.clear();
         }
+        self.runs_dropped = true;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::AgentError;
 
-    pub(crate) fn run(ok: bool) -> Done {
-        Done::new(&RunResult {
-            verification: if ok {
-                Verification::Passed
-            } else {
-                Verification::Failed {
-                    exit_code: Some(1),
-                    timed_out: false,
-                }
-            },
+    fn result(v: Verification, matched: Match, error: Option<AgentError>) -> RunResult {
+        RunResult {
+            verification: v,
             diff_sha256: None,
             files: vec![],
-            tokens: 10,
-            matched: if ok { Match::Exact } else { Match::No },
-            error: None,
+            input_tokens: 6,
+            output_tokens: 4,
+            sandboxed: Some(true),
+            matched,
+            error,
+        }
+    }
+
+    pub(crate) fn run(ok: bool) -> Done {
+        Done::new(&if ok {
+            result(Verification::Passed, Match::Exact, None)
+        } else {
+            let failed = Verification::Failed {
+                exit_code: Some(1),
+                timed_out: false,
+            };
+            result(failed, Match::No, None)
         })
     }
 
-    pub(crate) fn task(on: usize, off: usize) -> TaskResult {
-        let runs = |n: usize| (0..REPEATS).map(|i| run(i < n)).collect::<Vec<_>>();
+    /// A task whose repeat `i` on-run succeeds when `on[i]`.
+    fn task_of(on: [bool; 3], off: [bool; 3]) -> TaskResult {
+        let runs = |p: [bool; 3]| p.iter().map(|ok| run(*ok)).collect::<Vec<_>>();
         TaskResult::new(Uuid::new_v4(), "r", false, None, runs(on), runs(off))
     }
 
+    pub(crate) fn task(on: usize, off: usize) -> TaskResult {
+        let p = |n: usize| [n > 0, n > 1, n > 2];
+        task_of(p(on), p(off))
+    }
+
     #[test]
-    fn summary_means_and_spread() {
-        let s = Summary::of(&[task(3, 1), task(1, 1)]);
+    fn summary_means_and_spread_are_over_repeats() {
+        let s = Summary::of(&[
+            task_of([true; 3], [true, false, false]),
+            task_of([true, false, false], [true, false, false]),
+        ]);
         assert_eq!(s.counted, 2);
-        assert!((s.on_mean - 2.0 / 3.0).abs() < 1e-9);
-        assert!((s.off_mean - 1.0 / 3.0).abs() < 1e-9);
-        assert_eq!(s.on_spread, [1.0 / 3.0, 1.0]);
-        assert_eq!(s.tokens, 120);
+        assert_eq!(s.on_spread, Some([0.5, 1.0]));
+        assert!((s.on_mean.unwrap() - 2.0 / 3.0).abs() < 1e-9);
+        assert!((s.off_mean.unwrap() - 1.0 / 3.0).abs() < 1e-9);
+        assert_eq!(s.off_spread, Some([0.0, 1.0]));
+        assert_eq!(
+            s.on_tokens,
+            TokenTotals {
+                input: 36,
+                output: 24
+            }
+        );
+        assert_eq!(s.cost, None);
+        assert!(s.cost_note.contains("no price table"));
+    }
+
+    #[test]
+    fn nothing_counted_has_no_means() {
+        let s = Summary::of(&[]);
+        assert_eq!((s.on_mean, s.off_mean, s.on_spread), (None, None, None));
     }
 
     #[test]
     fn inconclusive_task_is_not_counted() {
-        let dead = Done::new(&RunResult {
-            verification: Verification::NotRun,
-            diff_sha256: None,
-            files: vec![],
-            tokens: 0,
-            matched: Match::No,
-            error: None,
-        });
-        let unusable = |n| {
-            (0..n).map(|_| Done {
-                view: dead.view.clone(),
-                usable: false,
-            })
-        };
+        let dead = || (0..3).map(|_| Done::new(&result(Verification::NotRun, Match::No, None)));
         let bad = TaskResult::new(
             Uuid::new_v4(),
             "r",
             false,
             None,
-            unusable(3).collect(),
-            unusable(3).collect(),
+            dead().collect(),
+            dead().collect(),
         );
         assert!(bad.inconclusive.is_some());
+        assert_eq!(bad.on_rate, None);
         let mut tasks: Vec<_> = (0..9).map(|_| task(3, 0)).collect();
         tasks.push(bad);
         let s = Summary::of(&tasks);
         assert_eq!(s.counted, 9);
         assert!(!s.meets_minimum);
-        assert_eq!(s.on_mean, 1.0);
+        assert_eq!(s.on_mean, Some(1.0));
         tasks.push(task(3, 0));
         assert!(Summary::of(&tasks).meets_minimum);
+    }
+
+    #[test]
+    fn which_verifications_are_usable() {
+        let failed = |timed_out| Verification::Failed {
+            exit_code: Some(1),
+            timed_out,
+        };
+        let usable = |v, e| Done::new(&result(v, Match::No, e)).usable;
+        assert!(!usable(Verification::NotRun, None));
+        assert!(!usable(Verification::NoCommand, None));
+        assert!(!usable(failed(true), None));
+        assert!(!usable(failed(true), Some(AgentError::Cancelled)));
+        assert!(usable(failed(false), Some(AgentError::Cancelled)));
+        assert!(usable(Verification::Passed, None));
+    }
+
+    #[test]
+    fn an_agent_error_with_a_real_failure_is_a_counted_failure() {
+        let d = || {
+            Done::new(&result(
+                Verification::Failed {
+                    exit_code: Some(1),
+                    timed_out: false,
+                },
+                Match::No,
+                Some(AgentError::Cancelled),
+            ))
+        };
+        let t = TaskResult::new(
+            Uuid::new_v4(),
+            "r",
+            false,
+            None,
+            (0..3).map(|_| d()).collect(),
+            (0..3).map(|_| d()).collect(),
+        );
+        assert_eq!(t.inconclusive, None);
+        assert_eq!(t.on_rate, Some(0.0));
     }
 
     #[test]
@@ -280,5 +401,18 @@ mod tests {
         let on = vec![run(true), run(false), run(true)];
         let t = TaskResult::new(Uuid::new_v4(), "r", true, None, on, vec![]);
         assert_eq!(t.corrections_avoided, 2);
+    }
+
+    #[test]
+    fn sandbox_summary_is_all_some_or_none() {
+        let mut t = task(3, 3);
+        assert_eq!(sandbox_summary(std::slice::from_ref(&t)), "all");
+        t.on[0].sandboxed = Some(false);
+        assert_eq!(sandbox_summary(std::slice::from_ref(&t)), "some");
+        for v in t.on.iter_mut().chain(&mut t.off) {
+            v.sandboxed = Some(false);
+        }
+        assert_eq!(sandbox_summary(&[t]), "none");
+        assert_eq!(sandbox_summary(&[]), "none");
     }
 }

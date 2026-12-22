@@ -6,7 +6,7 @@ pub(crate) mod run;
 use super::{store::learning::Evidence, store::MemoryStore, MemoryError, ReplayMemory};
 use crate::agent::{model::Endpoint, task::start::Start, CloudScope};
 use copy::{sweep, CopyError};
-use report::{Done, Report, Summary, TaskResult, REPEATS};
+use report::{sandbox_summary, Done, Report, Summary, TaskResult, REPEATS};
 use run::{replay_once, RunResult, RunSpec};
 use serde::Serialize;
 use std::{
@@ -108,14 +108,7 @@ pub(crate) fn measure(
                 stop,
             )
         };
-    let report = measure_with(
-        store,
-        tasks,
-        (model, is_cloud, !allow_unsandboxed),
-        progress,
-        stop,
-        &mut replay,
-    )?;
+    let report = measure_with(store, tasks, (model, is_cloud), progress, stop, &mut replay)?;
     store.save_report(&report)?;
     Ok(report)
 }
@@ -132,21 +125,39 @@ type Replay<'a> = dyn FnMut(
 fn measure_with(
     store: &MemoryStore,
     tasks: &[Uuid],
-    (model, cloud, sandboxed): (String, bool, bool),
+    (model, cloud): (String, bool),
     progress: &dyn Fn(Progress),
     stop: &AtomicBool,
     replay: &mut Replay,
 ) -> Result<Report> {
-    let records = tasks
+    let mut unique = Vec::new();
+    for id in tasks {
+        if !unique.contains(id) {
+            unique.push(*id);
+        }
+    }
+    let records = unique
         .iter()
         .map(|id| store.inspect_evidence(*id))
         .collect::<Result<Vec<_>>>()?;
+    // Only a kept task with a recorded comparison has something to measure against.
+    if records.iter().any(|e| {
+        !matches!(e.outcome.as_str(), "kept" | "keptAfterEdits")
+            || e.verification["comparison"]["status"] != "recorded"
+    }) {
+        return Err(MemoryError::InvalidInput);
+    }
     // One snapshot for the whole measurement, so what is learned meanwhile cannot leak in.
     let (version, brief, lessons) = store.prompt_inputs()?;
     let total = records.len() * REPEATS * 2;
     let mut done = 0;
     let mut results = Vec::new();
+    let mut skipped = false;
     'tasks: for e in &records {
+        if stop.load(Relaxed) {
+            skipped = true;
+            break;
+        }
         let corrected = e.outcome == "keptAfterEdits" || e.correction.is_some();
         let start = match start_of(e) {
             Ok(start) => start,
@@ -169,6 +180,7 @@ fn measure_with(
         for _ in 0..REPEATS {
             for with_memory in [true, false] {
                 if stop.load(Relaxed) {
+                    skipped = true;
                     results.push(TaskResult::new(e.id, &e.request, corrected, None, on, off));
                     break 'tasks;
                 }
@@ -181,13 +193,17 @@ fn measure_with(
                 match replay(e, &start, with_memory.then_some(&memory), stop) {
                     Ok(r)
                         if stop.load(Relaxed)
-                            && r.error == Some(crate::agent::AgentError::Cancelled) => {}
+                            && r.error == Some(crate::agent::AgentError::Cancelled) =>
+                    {
+                        // Cut short by the stop, so it is not a result.
+                        skipped = true;
+                    }
                     Ok(r) => {
                         let d = Done::new(&r);
                         if with_memory { &mut on } else { &mut off }.push(d);
                     }
-                    Err(_) => {
-                        failed = Some("could not recreate the start");
+                    Err(e) => {
+                        failed = Some(format!("could not recreate the start: {e:?}"));
                         break;
                     }
                 }
@@ -199,7 +215,12 @@ fn measure_with(
             }
         }
         results.push(TaskResult::new(
-            e.id, &e.request, corrected, failed, on, off,
+            e.id,
+            &e.request,
+            corrected,
+            failed.as_deref(),
+            on,
+            off,
         ));
     }
     Ok(Report {
@@ -211,8 +232,9 @@ fn measure_with(
         cloud,
         memory_version: version,
         network: "environment-level only".into(),
-        sandboxed,
-        stopped: stop.load(Relaxed),
+        sandboxed: sandbox_summary(&results).into(),
+        stopped: skipped,
+        runs_dropped: false,
         summary: Summary::of(&results),
         tasks: results,
     })
@@ -232,7 +254,9 @@ mod tests {
             verification: Verification::Passed,
             diff_sha256: None,
             files: vec![],
-            tokens: 5,
+            input_tokens: 3,
+            output_tokens: 2,
+            sandboxed: Some(true),
             matched: Match::Exact,
             error: None,
         }
@@ -278,7 +302,7 @@ mod tests {
     }
 
     fn run(store: &MemoryStore, ids: &[Uuid], stop: &AtomicBool, replay: &mut Replay) -> Report {
-        measure_with(store, ids, ("m".into(), false, true), &|_| {}, stop, replay).unwrap()
+        measure_with(store, ids, ("m".into(), false), &|_| {}, stop, replay).unwrap()
     }
 
     #[test]
@@ -292,7 +316,7 @@ mod tests {
         });
         assert_eq!(*log.borrow(), [true, false, true, false, true, false]);
         assert_eq!(r.summary.counted, 1);
-        assert_eq!(r.tasks[0].on_rate, 1.0);
+        assert_eq!(r.tasks[0].on_rate, Some(1.0));
     }
 
     #[test]
@@ -356,6 +380,51 @@ mod tests {
     }
 
     #[test]
+    fn a_duplicate_id_counts_once_and_a_rolled_back_task_is_refused() {
+        let (_d, s) = store();
+        let id = record(&s, 1, "kept", replayable());
+        let calls = RefCell::new(0);
+        let r = run(&s, &[id; 10], &AtomicBool::new(false), &mut |_, _, _, _| {
+            *calls.borrow_mut() += 1;
+            Ok(ok())
+        });
+        assert_eq!(
+            (r.tasks.len(), *calls.borrow(), r.summary.meets_minimum),
+            (1, 6, false)
+        );
+        let bad = record(&s, 2, "rolledBack", replayable());
+        let none = record(&s, 3, "kept", json!({"comparison":{"status":"noChanges"}}));
+        for ids in [vec![bad], vec![id, none]] {
+            let err = measure_with(
+                &s,
+                &ids,
+                ("m".into(), false),
+                &|_| {},
+                &AtomicBool::new(false),
+                &mut |_, _, _, _| panic!("no run"),
+            );
+            assert_eq!(err.unwrap_err(), MemoryError::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn stop_after_the_last_run_is_not_a_stop() {
+        let (_d, s) = store();
+        let id = record(&s, 1, "kept", replayable());
+        let n = RefCell::new(0);
+        let r = run(&s, &[id], &AtomicBool::new(false), &mut |_, _, _, stop| {
+            *n.borrow_mut() += 1;
+            if *n.borrow() == 6 {
+                stop.store(true, Relaxed);
+            }
+            Ok(ok())
+        });
+        assert!(!r.stopped);
+        assert_eq!(r.summary.counted, 1);
+        assert_eq!(r.sandboxed, "all");
+    }
+
+    #[test]
     fn a_failed_copy_makes_the_task_inconclusive() {
         let (_d, s) = store();
         let id = record(&s, 1, "kept", replayable());
@@ -370,7 +439,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_saves_partial_report() {
+    fn a_stop_keeps_finished_runs_and_marks_the_task_stopped() {
         let (_d, s) = store();
         let a = record(&s, 1, "kept", replayable());
         let b = record(&s, 2, "kept", replayable());

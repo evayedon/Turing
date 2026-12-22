@@ -51,7 +51,10 @@ pub(crate) struct RunResult {
     pub diff_sha256: Option<String>,
     /// Changed paths, sorted.
     pub files: Vec<String>,
-    pub tokens: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// Whether the verification ran in the sandbox; `None` if it never ran.
+    pub sandboxed: Option<bool>,
     pub matched: Match,
     pub error: Option<AgentError>,
 }
@@ -60,7 +63,8 @@ struct ReplayHost<'a> {
     commands: Vec<Vec<String>>,
     stop: &'a AtomicBool,
     review: Mutex<Option<ReviewView>>,
-    tokens: Mutex<u64>,
+    /// Input and output tokens.
+    tokens: Mutex<(u64, u64)>,
 }
 
 impl Host for ReplayHost<'_> {
@@ -72,8 +76,9 @@ impl Host for ReplayHost<'_> {
                 output_tokens,
                 ..
             } => {
-                *self.tokens.lock().unwrap() +=
-                    input_tokens.unwrap_or(0) + output_tokens.unwrap_or(0)
+                let mut t = self.tokens.lock().unwrap();
+                t.0 += input_tokens.unwrap_or(0);
+                t.1 += output_tokens.unwrap_or(0);
             }
             _ => {}
         }
@@ -187,7 +192,7 @@ fn replay_with(
         commands: commands.clone(),
         stop,
         review: Mutex::new(None),
-        tokens: Mutex::new(0),
+        tokens: Mutex::new((0, 0)),
     };
     let approver = ReplayApprover {
         after_plan,
@@ -219,7 +224,7 @@ fn replay_with(
         let _ = crate::agent::checkpoint::discard_unreadable(app_data, task_id);
     }
     let review = host.review.lock().unwrap().take();
-    let tokens = *host.tokens.lock().unwrap();
+    let (input_tokens, output_tokens) = *host.tokens.lock().unwrap();
     let mut files: Vec<String> = review
         .iter()
         .flat_map(|view| view.files.iter().map(|f| f.relative_path.clone()))
@@ -265,7 +270,9 @@ fn replay_with(
         verification,
         diff_sha256,
         files,
-        tokens,
+        input_tokens,
+        output_tokens,
+        sandboxed: review.as_ref().and_then(|v| v.sandboxed),
         matched,
         error: outcome.err().or(match review.as_ref().map(|v| &v.reason) {
             Some(ReviewReason::Failed { code }) => Some(*code),
@@ -489,7 +496,7 @@ mod tests {
         assert_eq!(r.verification, Verification::Passed);
         assert_eq!(r.matched, Match::Exact);
         assert_eq!(r.files, ["a.txt"]);
-        assert!(r.tokens > 0);
+        assert!(r.input_tokens + r.output_tokens > 0);
         assert_clean(&s);
     }
 
