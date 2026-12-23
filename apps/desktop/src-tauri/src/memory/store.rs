@@ -5,6 +5,7 @@
 
 pub(crate) mod learning;
 mod measurements;
+pub(crate) mod sharing;
 use super::model::{
     is_citation, validate_brief, validate_brief_shape, validate_lesson, validate_lesson_shape,
     Brief, BriefSection, Lesson, LessonSource,
@@ -111,6 +112,7 @@ pub(crate) struct Snapshot {
     pub(crate) lessons: Vec<Lesson>,
     pub(crate) proposals: Vec<Proposal>,
     pub(crate) learning: bool,
+    pub(crate) sharing: sharing::Sharing,
     /// Newest first.
     pub(crate) history: Vec<LogEntry>,
     /// New task outcomes cannot be recorded: every kept record is cited.
@@ -252,6 +254,7 @@ impl MemoryStore {
             lessons: self.lessons()?,
             proposals: self.proposals()?,
             learning: self.learning()?,
+            sharing: self.sharing()?,
             history: self.history()?,
             task_history_full: self.task_history_full_locked()?,
         })

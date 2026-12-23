@@ -36,6 +36,8 @@ const view: MemoryView = {
   offer: null,
   boundFolders: 1,
   historyFrom: null,
+  sharing: false,
+  privateTerms: [],
 };
 
 beforeEach(() => {

@@ -79,6 +79,10 @@ export interface MemoryOffer {
 }
 
 export interface MemoryView {
+  /** Whether this memory may be shared with a team; off by default. */
+  sharing: boolean;
+  /** Terms that must never be shared. */
+  privateTerms: string[];
   learning?: boolean;
   /** Present and true when new Agent outcomes cannot be recorded: every kept record is cited. */
   taskHistoryFull?: boolean;

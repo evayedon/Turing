@@ -30,6 +30,8 @@ const base: MemoryView = {
   offer: null,
   boundFolders: 1,
   historyFrom: null,
+  sharing: false,
+  privateTerms: [],
 };
 const saved = { modelId: "auto", conventions: "Use tabs" };
 const save = vi.fn<(next: typeof saved) => boolean>(() => true);

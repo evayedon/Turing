@@ -972,7 +972,9 @@
       ],
       "offer": null,
       "boundFolders": 1,
-      "historyFrom": 0
+      "historyFrom": 0,
+      "sharing": false,
+      "privateTerms": []
     },
     "offerView": {
       "status": "offer",
@@ -983,7 +985,9 @@
       "proposals": [],
       "offer": { "name": "turing", "lessons": 2, "lastUsed": 5 },
       "boundFolders": 0,
-      "historyFrom": null
+      "historyFrom": null,
+      "sharing": false,
+      "privateTerms": []
     },
     "comparison": {
       "status": "recorded",

@@ -40,6 +40,8 @@ const view: MemoryView = {
   offer: null,
   boundFolders: 1,
   historyFrom: null,
+  sharing: false,
+  privateTerms: [],
 };
 const candidates: MeasureCandidate[] = Array.from({ length: 12 }, (_, i) => ({
   id: `t${i}`,

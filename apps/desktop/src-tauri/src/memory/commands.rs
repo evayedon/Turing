@@ -132,6 +132,8 @@ pub(crate) struct MemoryView {
     /// New Agent outcomes are being dropped: the task history is full of cited records.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     task_history_full: bool,
+    sharing: bool,
+    private_terms: Vec<String>,
 }
 
 impl MemoryView {
@@ -148,6 +150,8 @@ impl MemoryView {
             history_from: None,
             learning: true,
             task_history_full: false,
+            sharing: false,
+            private_terms: Vec::new(),
         }
     }
 }
@@ -295,6 +299,8 @@ impl Workspace {
                 offer: None,
                 bound_folders,
                 learning: snap.learning,
+                sharing: snap.sharing.on,
+                private_terms: snap.sharing.private_terms,
                 task_history_full: snap.task_history_full,
                 history_from: snap.history.last().map(|e| e.version - 1),
             });
@@ -486,6 +492,41 @@ pub(crate) async fn memory_learning(
 ) -> Result<MemoryView> {
     command(window, workspace_id, move |ws, _| {
         ws.write(expected_memory, |s| s.set_learning(on))
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_sharing(
+    window: WebviewWindow,
+    workspace_id: String,
+    expected_memory: Option<Uuid>,
+    on: bool,
+) -> Result<MemoryView> {
+    command(window, workspace_id, move |ws, _| {
+        ws.write(expected_memory, |s| {
+            let cur = s.sharing()?;
+            s.set_sharing(&super::store::sharing::Sharing { on, ..cur })
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_private_terms(
+    window: WebviewWindow,
+    workspace_id: String,
+    expected_memory: Option<Uuid>,
+    terms: Vec<String>,
+) -> Result<MemoryView> {
+    command(window, workspace_id, move |ws, _| {
+        ws.write(expected_memory, |s| {
+            let cur = s.sharing()?;
+            s.set_sharing(&super::store::sharing::Sharing {
+                private_terms: terms,
+                ..cur
+            })
+        })
     })
     .await
 }
@@ -1363,7 +1404,7 @@ mod tests {
             include_str!("../../permissions/memory.toml"),
             "allow-memory",
             "memory::commands::",
-            26,
+            28,
         );
     }
 
@@ -2024,6 +2065,25 @@ mod tests {
             store.dismiss_proposal(Uuid::new_v4()),
             Err(MemoryError::Conflict)
         );
+    }
+
+    #[test]
+    fn sharing_needs_the_bound_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = folder(dir.path(), "A", "turing");
+        save(&ws, &lesson("Use pnpm", "src")).unwrap();
+        let view = ws.view().unwrap();
+        assert!(!view.sharing);
+        let on = super::super::store::sharing::Sharing {
+            on: true,
+            private_terms: vec![],
+        };
+        assert!(matches!(
+            ws.write(Some(Uuid::new_v4()), |s| s.set_sharing(&on)),
+            Err(MemoryError::Conflict)
+        ));
+        let view = ws.write(view.memory_id, |s| s.set_sharing(&on)).unwrap();
+        assert!(view.sharing);
     }
 
     #[test]

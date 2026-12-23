@@ -76,6 +76,8 @@ fn main() {
             mcp::commands::mcp_import_approve,
             memory::commands::memory_state,
             memory::commands::memory_learning,
+            memory::commands::memory_sharing,
+            memory::commands::memory_private_terms,
             memory::commands::memory_evidence,
             memory::commands::memory_feedback,
             memory::commands::memory_attach,

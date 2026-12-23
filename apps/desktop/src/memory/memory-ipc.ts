@@ -57,6 +57,22 @@ export const memory = {
       expectedMemory: expected.memoryId,
       on,
     }),
+  sharing: (workspaceId: string, expected: MemoryExpected, on: boolean) =>
+    invoke<MemoryView>("memory_sharing", {
+      workspaceId,
+      expectedMemory: expected.memoryId,
+      on,
+    }),
+  privateTerms: (
+    workspaceId: string,
+    expected: MemoryExpected,
+    terms: string[],
+  ) =>
+    invoke<MemoryView>("memory_private_terms", {
+      workspaceId,
+      expectedMemory: expected.memoryId,
+      terms,
+    }),
   feedback: (
     workspaceId: string,
     id: string,
