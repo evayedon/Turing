@@ -9,6 +9,7 @@ mod learn;
 pub(crate) mod measure;
 pub mod model;
 mod section;
+mod share;
 pub mod store;
 pub mod turns;
 

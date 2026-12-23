@@ -102,11 +102,24 @@ fn checked(s: &str, max: usize, allow_empty: bool) -> Result<(), MemoryError> {
 /// name names a secret and whose value is not a placeholder. Prose words such as
 /// "design" or "authorization" pass.
 pub(crate) fn has_credential(text: &str) -> bool {
+    !credential_tokens(text).is_empty()
+}
+
+/// The text that makes `has_credential` true: each secret-like token, or the
+/// `name=value` / `name: value` assignment (two tokens joined by a space).
+pub(crate) fn credential_tokens(text: &str) -> Vec<String> {
     let tokens: Vec<&str> = text.split_whitespace().collect();
     tokens
         .iter()
         .enumerate()
-        .any(|(i, token)| secret_value(token) || assignment(token, tokens.get(i + 1).copied()))
+        .filter_map(|(i, token)| {
+            if secret_value(token) {
+                Some((*token).to_string())
+            } else {
+                assignment(token, tokens.get(i + 1).copied())
+            }
+        })
+        .collect()
 }
 
 /// Memory's stricter form of the MCP secret-value rule: the token must also hold an
@@ -124,23 +137,27 @@ const SECRET_NAMES: [&str; 7] = [
 ];
 
 /// `name=value` or `name:value` in one token, or `name:` followed by the value.
-fn assignment(token: &str, next: Option<&str>) -> bool {
-    let Some(at) = token.find(['=', ':']) else {
-        return false;
-    };
+/// Returns the matched text.
+fn assignment(token: &str, next: Option<&str>) -> Option<String> {
+    let at = token.find(['=', ':'])?;
     let (name, value) = (&token[..at], &token[at + 1..]);
-    let value = if value.is_empty() {
-        next.unwrap_or("")
-    } else {
-        value
-    };
+    let split = value.is_empty();
+    let value = if split { next.unwrap_or("") } else { value };
     // `api_key` and `API-Key` both become `apikey`.
     let name: String = name
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .collect::<String>()
         .to_ascii_lowercase();
-    !name.is_empty() && SECRET_NAMES.iter().any(|w| name.contains(w)) && real_value(value)
+    let hit =
+        !name.is_empty() && SECRET_NAMES.iter().any(|w| name.contains(w)) && real_value(value);
+    hit.then(|| {
+        if split {
+            format!("{token} {value}")
+        } else {
+            token.to_string()
+        }
+    })
 }
 
 fn real_value(value: &str) -> bool {
@@ -460,6 +477,23 @@ mod tests {
         ] {
             assert!(has_credential(secret), "{secret:?}");
         }
+        for text in [
+            "Use FAKE-TOKEN-0123456789abcdef here",
+            "api_key: abc123 and password=hunter2",
+            "Authorization: Bearer abc",
+            "token: <your token>",
+            "plain prose",
+        ] {
+            assert_eq!(
+                has_credential(text),
+                !credential_tokens(text).is_empty(),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            credential_tokens("set token: abc123 now"),
+            ["token: abc123"]
+        );
         let mut l = lesson();
         for prose in [
             "Follow the design system.",
