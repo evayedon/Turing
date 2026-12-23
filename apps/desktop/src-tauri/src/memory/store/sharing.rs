@@ -35,13 +35,13 @@ impl MemoryStore {
     pub(crate) fn sharing(&self) -> Result<Sharing> {
         Ok(read_json(&self.root.join("sharing.json"))?.unwrap_or_default())
     }
-    pub(crate) fn set_sharing(&self, s: &Sharing) -> Result<()> {
-        let s = Sharing {
-            on: s.on,
-            private_terms: validate_private_terms(&s.private_terms)?,
-        };
+    /// Read, change and write under one lock, so concurrent edits of different fields both land.
+    pub(crate) fn update_sharing(&self, f: impl FnOnce(&mut Sharing)) -> Result<()> {
         let _lock = self.lock()?;
         self.reconcile()?;
+        let mut s = self.sharing()?;
+        f(&mut s);
+        s.private_terms = validate_private_terms(&s.private_terms)?;
         write_json(&self.root, "sharing.json", &s)
     }
 }
@@ -79,10 +79,22 @@ mod tests {
             on: true,
             private_terms: terms(&["Acme", "acme ", " ", "Zed"]),
         };
-        s.set_sharing(&set).unwrap();
+        s.update_sharing(|c| *c = set).unwrap();
         let got = s.sharing().unwrap();
         assert!(got.on);
         assert_eq!(got.private_terms, terms(&["Acme", "Zed"]));
+    }
+
+    #[test]
+    fn toggle_and_terms_updates_do_not_lose_each_other() {
+        let (_d, s) = store();
+        s.update_sharing(|c| c.on = true).unwrap();
+        s.update_sharing(|c| c.private_terms = terms(&["Acme"]))
+            .unwrap();
+        s.update_sharing(|c| c.on = false).unwrap();
+        let got = s.sharing().unwrap();
+        assert!(!got.on);
+        assert_eq!(got.private_terms, terms(&["Acme"]));
     }
 
     #[test]

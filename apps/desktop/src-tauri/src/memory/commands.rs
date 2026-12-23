@@ -504,10 +504,7 @@ pub(crate) async fn memory_sharing(
     on: bool,
 ) -> Result<MemoryView> {
     command(window, workspace_id, move |ws, _| {
-        ws.write(expected_memory, |s| {
-            let cur = s.sharing()?;
-            s.set_sharing(&super::store::sharing::Sharing { on, ..cur })
-        })
+        ws.write(expected_memory, |s| s.update_sharing(|c| c.on = on))
     })
     .await
 }
@@ -521,11 +518,7 @@ pub(crate) async fn memory_private_terms(
 ) -> Result<MemoryView> {
     command(window, workspace_id, move |ws, _| {
         ws.write(expected_memory, |s| {
-            let cur = s.sharing()?;
-            s.set_sharing(&super::store::sharing::Sharing {
-                private_terms: terms,
-                ..cur
-            })
+            s.update_sharing(|c| c.private_terms = terms)
         })
     })
     .await
@@ -2074,15 +2067,13 @@ mod tests {
         save(&ws, &lesson("Use pnpm", "src")).unwrap();
         let view = ws.view().unwrap();
         assert!(!view.sharing);
-        let on = super::super::store::sharing::Sharing {
-            on: true,
-            private_terms: vec![],
-        };
         assert!(matches!(
-            ws.write(Some(Uuid::new_v4()), |s| s.set_sharing(&on)),
+            ws.write(Some(Uuid::new_v4()), |s| s.update_sharing(|c| c.on = true)),
             Err(MemoryError::Conflict)
         ));
-        let view = ws.write(view.memory_id, |s| s.set_sharing(&on)).unwrap();
+        let view = ws
+            .write(view.memory_id, |s| s.update_sharing(|c| c.on = true))
+            .unwrap();
         assert!(view.sharing);
     }
 
