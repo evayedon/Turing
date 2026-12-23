@@ -1,6 +1,4 @@
 //! Sensitive-data filter run before memory is shared with a team.
-// Used by Task 3 share rendering.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};

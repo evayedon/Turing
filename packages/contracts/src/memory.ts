@@ -26,7 +26,8 @@ export interface Brief {
 export type LessonKind = "rule" | "fact" | "correction" | "check";
 export type LessonStatus = "active" | "demoted" | "archived";
 
-export type LessonSource = "hand" | "proposal" | { import: { file: string } };
+export type LessonSource =
+  "hand" | "proposal" | "shared" | { import: { file: string } };
 
 /** Paths are workspace-relative globs or folders using `/`. */
 export interface MemoryScope {

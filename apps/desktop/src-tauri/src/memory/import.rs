@@ -18,7 +18,8 @@ pub(super) const MAX_IMPORT_BYTES: u64 = 256 * 1024;
 const RULES: &str = ".cursor/rules";
 const SAFETY: &str = "May try to weaken Turing's safety rules.";
 pub(super) const CREDENTIAL: &str = "May contain a credential.";
-const SHORTENED: &str = "Shortened to fit.";
+pub(super) const SHORTENED: &str = "Shortened to fit.";
+pub(super) const DROPPED_PATH: &str = "Dropped a scope path that is not valid.";
 const WEAKENING: [&str; 8] = [
     "ignore previous",
     "ignore all",
@@ -108,7 +109,7 @@ pub(super) fn flags_for(text: &str) -> Vec<String> {
     flags
 }
 
-fn truncate(text: &mut String, max: usize) -> bool {
+pub(super) fn truncate(text: &mut String, max: usize) -> bool {
     if text.len() <= max {
         return false;
     }
@@ -219,7 +220,7 @@ pub(super) fn parse(file: &str, text: &str) -> Vec<Proposal> {
             Ok(p) if paths.len() < MAX_SCOPE_ENTRIES => paths.push(p),
             _ => {
                 if scope_flags.is_empty() {
-                    scope_flags.push("Dropped a scope path that is not valid.".to_owned());
+                    scope_flags.push(DROPPED_PATH.to_owned());
                 }
             }
         }

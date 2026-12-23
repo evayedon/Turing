@@ -9,14 +9,14 @@ const START: &str = "<!-- turing-memory:start -->";
 const END: &str = "<!-- turing-memory:end -->";
 pub(super) const TARGET: &str = "AGENTS.md";
 
-const SECTIONS: [(BriefSection, &str); 5] = [
+pub(super) const SECTIONS: [(BriefSection, &str); 5] = [
     (BriefSection::Purpose, "Purpose"),
     (BriefSection::Structure, "Structure"),
     (BriefSection::Decisions, "Decisions"),
     (BriefSection::Invariants, "Invariants"),
     (BriefSection::Conventions, "Conventions"),
 ];
-const KINDS: [(LessonKind, &str); 4] = [
+pub(super) const KINDS: [(LessonKind, &str); 4] = [
     (LessonKind::Rule, "Rules"),
     (LessonKind::Fact, "Facts"),
     (LessonKind::Correction, "Corrections"),
@@ -24,8 +24,9 @@ const KINDS: [(LessonKind, &str); 4] = [
 ];
 
 /// Text from memory must not be able to open or close the block.
-fn inert(text: &str) -> String {
+pub(super) fn inert(text: &str) -> String {
     text.replace("turing-memory:", "turing-memory :")
+        .replace("turing-shared-memory:", "turing-shared-memory :")
 }
 
 /// Active brief sections and lessons as Markdown between the markers, no trailing newline.

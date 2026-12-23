@@ -52,7 +52,11 @@ pub enum LessonStatus {
 pub enum LessonSource {
     Hand,
     Proposal,
-    Import { file: String },
+    /// Accepted from a teammate's shared memory file.
+    Shared,
+    Import {
+        file: String,
+    },
 }
 
 /// Paths are workspace-relative globs or folders using `/`.
