@@ -184,8 +184,10 @@ enum Item {
 }
 
 /// A teammate's shared file as import proposals; nothing is saved.
-#[cfg_attr(not(test), allow(dead_code))] // Used by the share commands (Tasks 4 and 5).
 pub(crate) fn parse_shared(text: &str) -> Result<Vec<Proposal>, MemoryError> {
+    if text.len() as u64 > MAX_IMPORT_BYTES {
+        return Err(MemoryError::TooLarge);
+    }
     let mut lines = text.lines();
     let version = lines
         .next()
@@ -423,6 +425,12 @@ mod tests {
             assert_eq!(l(i).source, LessonSource::Shared);
             assert!(l(i).evidence.is_empty() && l(i).weight == 0);
         }
+    }
+
+    #[test]
+    fn parse_shared_refuses_oversize_text() {
+        let big = format!("{HEADER}\n{}", "x".repeat(MAX_IMPORT_BYTES as usize));
+        assert!(matches!(parse_shared(&big), Err(MemoryError::TooLarge)));
     }
 
     #[test]

@@ -54,6 +54,12 @@ pub(super) fn listing(workspace: &Dir) -> Vec<(String, u64)> {
                 .filter(|(name, _)| name.ends_with(".md") || name.ends_with(".mdc"))
                 .map(|(name, size)| (format!("{RULES}/{name}"), size)),
         )
+        .chain(
+            listed(super::share::SHARED_DIR)
+                .into_iter()
+                .filter(|(name, _)| name == super::share::SHARED_NAME)
+                .map(|(name, size)| (format!("{}/{name}", super::share::SHARED_DIR), size)),
+        )
         .collect()
 }
 
@@ -422,5 +428,34 @@ mod tests {
             .unwrap();
         assert_eq!(candidates(&handle()), [".cursor/rules/a.mdc", "CLAUDE.md"]);
         assert_eq!(listing(&handle()).len(), 3);
+    }
+
+    #[test]
+    fn scan_offers_shared_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".turing")).unwrap();
+        std::fs::write(dir.path().join(".turing/shared-memory.md"), "x").unwrap();
+        std::fs::write(dir.path().join(".turing/other.md"), "x").unwrap();
+        let handle = Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap();
+        assert_eq!(candidates(&handle), [".turing/shared-memory.md"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_turing_dir_is_not_offered() {
+        let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(outside.path().join("shared-memory.md"), "x").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join(".turing")).unwrap();
+        let handle = Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap();
+        assert!(listing(&handle).is_empty());
+        // A symlinked file inside a real directory is refused too.
+        std::fs::remove_file(dir.path().join(".turing")).unwrap();
+        std::fs::create_dir(dir.path().join(".turing")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("shared-memory.md"),
+            dir.path().join(".turing/shared-memory.md"),
+        )
+        .unwrap();
+        assert!(listing(&handle).is_empty());
     }
 }

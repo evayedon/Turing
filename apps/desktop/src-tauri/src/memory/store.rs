@@ -460,6 +460,8 @@ impl MemoryStore {
             .into_iter()
             .find(|p| p.id == id)
             .ok_or(MemoryError::NotFound)?;
+        // Only the stored proposal decides provenance; an edit cannot claim it.
+        let shared = matches!(&proposal.change, ProposedChange::Lesson(l) if l.source == LessonSource::Shared);
         let version = match edited.unwrap_or(proposal.change) {
             ProposedChange::Brief { section, text } => {
                 let mut brief = self.brief()?;
@@ -474,7 +476,11 @@ impl MemoryStore {
                 )?
             }
             ProposedChange::Lesson(mut lesson) => {
-                lesson.source = LessonSource::Proposal;
+                lesson.source = if shared {
+                    LessonSource::Shared
+                } else {
+                    LessonSource::Proposal
+                };
                 self.check_lesson_cap(expected, &lesson)?;
                 self.check_citations(&lesson)?;
                 let target = Target::Lesson(lesson.id);
