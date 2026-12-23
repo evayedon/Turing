@@ -152,3 +152,29 @@ it("shows shared-file label on shared lessons", async () => {
   await userEvent.click(await screen.findByRole("tab", { name: "Lessons" }));
   expect(await screen.findByText(/Shared file/)).toBeTruthy();
 });
+
+it("drops a preview that resolves after the selection changed", async () => {
+  let resolve: (value: SharePreview) => void = () => {};
+  ipc.sharePreview.mockReturnValue(new Promise((r) => (resolve = r)));
+  await choose();
+  await userEvent.click(screen.getByRole("button", { name: "Preview…" }));
+  await userEvent.click(
+    screen.getByRole("checkbox", { name: /Lesson: Use pnpm/ }),
+  );
+  resolve({ ...preview, flags: [] });
+  await new Promise((r) => setTimeout(r, 0));
+  expect(screen.queryByLabelText("Exact file content")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Share…" })).toBeNull();
+});
+
+it("shares the selection the preview was computed from", async () => {
+  ipc.sharePreview.mockResolvedValue({ ...preview, flags: [] });
+  ipc.share.mockResolvedValue(view);
+  await choose();
+  await userEvent.click(screen.getByRole("button", { name: "Preview…" }));
+  await userEvent.click(screen.getByRole("button", { name: "Share…" }));
+  expect(ipc.share.mock.calls[0][2]).toEqual({
+    sections: ["purpose"],
+    lessons: [],
+  });
+});

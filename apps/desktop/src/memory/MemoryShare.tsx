@@ -5,7 +5,7 @@ import type {
   SharePreview,
   ShareSelection,
 } from "@turing/contracts";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { briefSections } from "./MemoryBrief";
 import type { Act } from "./MemoryPanel";
 import { memory } from "./memory-ipc";
@@ -35,7 +35,13 @@ export function MemoryShare({
   const [terms, setTerms] = useState(view.privateTerms.join("\n"));
   const [sections, setSections] = useState<Set<BriefSection>>(new Set());
   const [lessons, setLessons] = useState<Set<string>>(new Set());
-  const [preview, setPreview] = useState<SharePreview>();
+  const [shown, setShown] = useState<{
+    preview: SharePreview;
+    selection: ShareSelection;
+  }>();
+  const preview = shown?.preview;
+  // Bumped on every reset, so a late preview response for an older selection is dropped.
+  const request = useRef(0);
   const [kept, setKept] = useState<Set<string>>(new Set());
   const [note, setNote] = useState("");
 
@@ -46,7 +52,8 @@ export function MemoryShare({
     lessons: active.map((l) => l.id).filter((l) => lessons.has(l)),
   });
   const reset = () => {
-    setPreview(undefined);
+    request.current += 1;
+    setShown(undefined);
     setKept(new Set());
     setNote("");
   };
@@ -59,9 +66,14 @@ export function MemoryShare({
 
   async function showPreview() {
     reset();
+    const mine = request.current;
+    const chosen = selection();
     try {
-      setPreview(await memory.sharePreview(workspaceId, selection()));
+      const result = await memory.sharePreview(workspaceId, chosen);
+      if (request.current === mine)
+        setShown({ preview: result, selection: chosen });
     } catch (error) {
+      if (request.current !== mine) return;
       setNote(
         error === "CONFLICT" || error === "NOT_FOUND"
           ? "Memory changed; preview again."
@@ -70,13 +82,16 @@ export function MemoryShare({
     }
   }
 
-  async function share(shown: SharePreview) {
+  async function share(current: {
+    preview: SharePreview;
+    selection: ShareSelection;
+  }) {
     let failure: unknown;
     const ok = await act(
-      shown.memoryId,
+      current.preview.memoryId,
       () =>
         memory
-          .share(workspaceId, shown, selection(), [...kept])
+          .share(workspaceId, current.preview, current.selection, [...kept])
           .catch((error: unknown) => {
             failure = error;
             throw error;
@@ -233,7 +248,7 @@ export function MemoryShare({
               disabled={
                 busy || preview.flags.some((flag) => !kept.has(flag.key))
               }
-              onClick={() => void share(preview)}
+              onClick={() => void share(shown)}
             >
               Share…
             </button>
