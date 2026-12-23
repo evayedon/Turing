@@ -12,6 +12,7 @@ import { MemoryHistory } from "./MemoryHistory";
 import { MemoryLessons } from "./MemoryLessons";
 import { MemoryMeasure } from "./MemoryMeasure";
 import { MemoryProposals } from "./MemoryProposals";
+import { MemoryShare } from "./MemoryShare";
 import { memoryErrorMessage } from "./memory-errors";
 import { memoryChanged } from "./memory-events";
 import { memory } from "./memory-ipc";
@@ -418,6 +419,15 @@ function BoundMemory({
             </button>
           </div>
         </section>
+      )}
+      {view.status === "bound" && (
+        <MemoryShare
+          key={memoryId ?? "none"}
+          view={view}
+          workspaceId={workspaceId}
+          act={act}
+          busy={busy}
+        />
       )}
       {imports && (
         <section className="memory-card" aria-label="Import from">

@@ -125,6 +125,7 @@ function LessonRow({
     >
       <p className="memory-muted">
         {lesson.kind} · {lesson.status} · Weight {lesson.weight}
+        {lesson.source === "shared" && <span> · Shared file</span>}
         {lesson.status === "demoted" && lesson.weight <= -2 && (
           <span> · Hidden after repeated corrections</span>
         )}
