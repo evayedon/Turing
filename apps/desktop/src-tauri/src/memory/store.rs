@@ -1081,6 +1081,41 @@ mod tests {
     }
 
     #[test]
+    fn an_edited_lesson_cannot_claim_or_drop_shared_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let claimed = [
+            LessonSource::Shared,
+            LessonSource::Import {
+                file: "x.md".into(),
+            },
+        ];
+        for (v, source) in claimed.into_iter().enumerate() {
+            let p = proposal(ProposedChange::Lesson(lesson("plain")));
+            store.add_proposal(&p).unwrap();
+            let mut edited = lesson("edited");
+            edited.source = source;
+            store
+                .approve_proposal(v as u64, p.id, Some(ProposedChange::Lesson(edited.clone())))
+                .unwrap();
+            let saved = store.lessons().unwrap();
+            let saved = saved.iter().find(|l| l.id == edited.id).unwrap();
+            assert_eq!(saved.source, LessonSource::Proposal);
+        }
+        let mut shared = lesson("from a teammate");
+        shared.source = LessonSource::Shared;
+        let p = proposal(ProposedChange::Lesson(shared));
+        store.add_proposal(&p).unwrap();
+        let edited = lesson("edited shared");
+        store
+            .approve_proposal(2, p.id, Some(ProposedChange::Lesson(edited.clone())))
+            .unwrap();
+        let saved = store.lessons().unwrap();
+        let saved = saved.iter().find(|l| l.id == edited.id).unwrap();
+        assert_eq!(saved.source, LessonSource::Shared);
+    }
+
+    #[test]
     fn the_log_is_trimmed_past_its_cap() {
         let dir = tempfile::tempdir().unwrap();
         let store = MemoryStore::open_with_log_cap(dir.path(), Uuid::new_v4(), 4096).unwrap();

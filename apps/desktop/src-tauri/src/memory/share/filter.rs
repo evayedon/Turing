@@ -24,40 +24,10 @@ pub(crate) struct Hit {
     pub matched: String,
 }
 
-const TLDS: [&str; 33] = [
-    "com",
-    "net",
-    "org",
-    "io",
-    "dev",
-    "app",
-    "ai",
-    "co",
-    "cloud",
-    "internal",
-    "local",
-    "lan",
-    "corp",
-    "intranet",
-    "home",
-    "edu",
-    "gov",
-    "me",
-    "info",
-    "biz",
-    "xyz",
-    "tech",
-    "us",
-    "uk",
-    "de",
-    "fr",
-    "eu",
-    "ca",
-    "au",
-    "in",
-    "jp",
-    "cn",
-    "localhost",
+const TLDS: [&str; 32] = [
+    "com", "net", "org", "io", "dev", "app", "ai", "co", "cloud", "internal", "local", "lan",
+    "corp", "intranet", "home", "edu", "gov", "me", "info", "biz", "xyz", "tech", "us", "uk", "de",
+    "fr", "eu", "ca", "au", "in", "jp", "cn",
 ];
 
 const EDGE: [char; 12] = ['"', '\'', '`', '(', ')', '[', ']', '{', '}', '<', '>', ','];
@@ -67,7 +37,7 @@ const EDGE: [char; 12] = ['"', '\'', '`', '(', ')', '[', ']', '{', '}', '<', '>'
 pub(crate) fn scan(text: &str, private_terms: &[String]) -> Vec<Hit> {
     let mut hits = Vec::new();
     let mut seen = HashSet::new();
-    let mut add = |kind, matched: &str| {
+    let mut add = |kind: SensitiveKind, matched: &str| {
         if seen.insert((kind, matched.to_string())) {
             hits.push(Hit {
                 kind,
@@ -79,28 +49,10 @@ pub(crate) fn scan(text: &str, private_terms: &[String]) -> Vec<Hit> {
         add(SensitiveKind::Credential, &t);
     }
     for raw in text.split_whitespace() {
-        if let Some(ip) = ip_of(raw) {
-            add(SensitiveKind::Ip, &ip);
-            continue;
-        }
-        let token = tidy(raw);
-        if let Some((_, rest)) = token.split_once("://") {
-            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-            let host = authority.rsplit('@').next().unwrap_or("");
-            let host = if host.starts_with('[') {
-                host.trim_start_matches('[').split(']').next().unwrap_or("")
-            } else {
-                host.split(':').next().unwrap_or("")
-            };
-            if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
-                add(SensitiveKind::Host, host);
-            }
-        } else if is_path(token) {
-            add(SensitiveKind::Path, token);
-        } else if is_email(token) {
-            add(SensitiveKind::Email, token);
-        } else if is_host(token) {
-            add(SensitiveKind::Host, token);
+        scan_token(raw, &mut add);
+        // `--dir=/abs`, `HOME=/abs`, `host=10.0.0.5`: the value is checked on its own too.
+        if let Some((_, value)) = raw.rsplit_once('=') {
+            scan_token(value, &mut add);
         }
     }
     let lower = text.to_lowercase();
@@ -110,6 +62,63 @@ pub(crate) fn scan(text: &str, private_terms: &[String]) -> Vec<Hit> {
         }
     }
     hits
+}
+
+fn scan_token(raw: &str, add: &mut impl FnMut(SensitiveKind, &str)) {
+    if let Some(ip) = ip_of(raw) {
+        return add(SensitiveKind::Ip, &ip);
+    }
+    let token = tidy(raw);
+    if let Some((scheme, rest)) = token.split_once("://") {
+        if scheme.eq_ignore_ascii_case("file") {
+            if is_path(rest) {
+                add(SensitiveKind::Path, rest);
+            }
+            return;
+        }
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host = authority.rsplit('@').next().unwrap_or("");
+        let host = if host.starts_with('[') {
+            host.trim_start_matches('[').split(']').next().unwrap_or("")
+        } else {
+            host.split(':').next().unwrap_or("")
+        };
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if !ip.is_loopback() && !ip.is_unspecified() {
+                add(SensitiveKind::Ip, &ip.to_string());
+            }
+        } else if !host.is_empty() && !is_localhost(host) {
+            add(SensitiveKind::Host, host);
+        }
+        return;
+    }
+    let mail = match token.get(..7) {
+        Some(p) if p.eq_ignore_ascii_case("mailto:") => &token[7..],
+        _ => token,
+    };
+    let host = strip_port(token);
+    if is_path(token) {
+        add(SensitiveKind::Path, token);
+    } else if is_email(mail) {
+        add(SensitiveKind::Email, mail);
+    } else if is_host(host) {
+        add(SensitiveKind::Host, host);
+    }
+}
+
+/// `name:5432` becomes `name`.
+fn strip_port(t: &str) -> &str {
+    match t.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => t,
+    }
+}
+
+/// `localhost` or any name under it, such as `api.localhost`.
+fn is_localhost(host: &str) -> bool {
+    host.rsplit('.')
+        .next()
+        .is_some_and(|l| l.eq_ignore_ascii_case("localhost"))
 }
 
 /// Strip surrounding punctuation and one trailing `.` or `:`.
@@ -151,8 +160,8 @@ fn is_host(t: &str) -> bool {
     let labels: Vec<&str> = t.split('.').collect();
     labels.len() >= 2
         && labels.iter().all(|l| label_ok(l))
-        && !t.eq_ignore_ascii_case("localhost")
-        && TLDS[..TLDS.len() - 1].contains(&labels[labels.len() - 1].to_lowercase().as_str())
+        && !is_localhost(t)
+        && TLDS.contains(&labels[labels.len() - 1].to_lowercase().as_str())
 }
 
 /// The address in a token, with `[...]` or `:port` removed; not loopback or unspecified.
@@ -238,6 +247,52 @@ mod tests {
             assert_eq!(kinds(p), [(Path, p.to_string())], "{p}");
         }
         assert!(kinds("/etc").is_empty());
+    }
+
+    #[test]
+    fn common_token_shapes_are_flagged() {
+        assert_eq!(
+            kinds("db.acme.internal:5432"),
+            [(Host, "db.acme.internal".into())]
+        );
+        assert_eq!(
+            kinds("--config=/Users/ana/.aws/config"),
+            [(Path, "/Users/ana/.aws/config".into())]
+        );
+        assert_eq!(kinds("HOME=/Users/ana"), [(Path, "/Users/ana".into())]);
+        assert_eq!(kinds("host=10.0.0.5"), [(Ip, "10.0.0.5".into())]);
+        assert_eq!(
+            kinds("file:///Users/ana/x"),
+            [(Path, "/Users/ana/x".into())]
+        );
+        assert_eq!(
+            kinds("mailto:ana@corp.com"),
+            [(Email, "ana@corp.com".into())]
+        );
+    }
+
+    #[test]
+    fn localhost_and_ip_url_hosts() {
+        assert!(kinds("foo.localhost").is_empty());
+        assert!(kinds("http://api.localhost/x").is_empty());
+        assert!(kinds("http://127.0.0.1:8080/x").is_empty());
+        assert_eq!(kinds("http://10.0.0.5/x"), [(Ip, "10.0.0.5".into())]);
+        assert_eq!(
+            kinds("https://[2001:db8::1]:443/"),
+            [(Ip, "2001:db8::1".into())]
+        );
+    }
+
+    #[test]
+    fn multibyte_and_split_credentials() {
+        assert!(kinds("café.acme.internal é=ü mailto:é").is_empty());
+        assert_eq!(
+            kinds("token: abcdefghijklmnop1234"),
+            [
+                (Credential, "token: abcdefghijklmnop1234".into()),
+                (Credential, "abcdefghijklmnop1234".into()),
+            ]
+        );
     }
 
     #[test]
