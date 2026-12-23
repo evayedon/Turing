@@ -96,6 +96,8 @@ fn main() {
             memory::commands::memory_import_pick,
             memory::commands::memory_export_preview,
             memory::commands::memory_export,
+            memory::commands::memory_share_preview,
+            memory::commands::memory_share,
             memory::commands::memory_draft_brief,
             memory::commands::memory_measure_candidates,
             memory::commands::memory_measure_start,

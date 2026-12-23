@@ -12,6 +12,8 @@ import type {
   MemoryView,
   ProposedChange,
   ReportHeader,
+  SharePreview,
+  ShareSelection,
 } from "@turing/contracts";
 
 /** The viewed memory and version, as every versioned write sends them. */
@@ -175,6 +177,22 @@ export const memory = {
       workspaceId,
       expectedMemory: preview.memoryId,
       expected: preview.version,
+    }),
+  sharePreview: (workspaceId: string, selection: ShareSelection) =>
+    invoke<SharePreview>("memory_share_preview", { workspaceId, selection }),
+  /** Shares exactly the previewed memory and version, with every flag kept. */
+  share: (
+    workspaceId: string,
+    preview: SharePreview,
+    selection: ShareSelection,
+    kept: string[],
+  ) =>
+    invoke<MemoryView>("memory_share", {
+      workspaceId,
+      expectedMemory: preview.memoryId,
+      expected: preview.version,
+      selection,
+      kept,
     }),
   draftBrief: (
     workspaceId: string,

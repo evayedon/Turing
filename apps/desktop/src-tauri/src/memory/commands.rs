@@ -7,13 +7,15 @@ use super::identity::{self, ProjectIdentity, Resolution};
 use super::import;
 use super::measure::{self, report::ReportHeader, Candidate, MeasureEvent};
 use super::model::{normalize_scope_path, validate_brief, Brief, BriefSection, Lesson};
+use super::share::{self, ShareFlag, ShareSelection};
 use super::store::{guard, Actor, LogEntry, MemoryStore, Proposal, ProposedChange};
 use super::MemoryError;
 use crate::mcp::approval::NativeMcpApprover;
 use crate::windows::{workbench, Resources};
-use crate::workspace::Registry;
+use crate::workspace::{ensure_dir, read_text, write_text, Registry, WorkspaceError};
 use cap_std::fs::Dir;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering::Relaxed},
@@ -29,6 +31,14 @@ pub(crate) trait MemoryApprover {
     fn attach(&self, name: &str, lessons: usize, last_used: u64) -> bool;
     fn clear(&self, name: &str, lessons: usize) -> bool;
     fn export(&self, target: &str, replaces: bool) -> bool;
+    fn share(
+        &self,
+        target: &str,
+        sections: usize,
+        lessons: usize,
+        kept: usize,
+        replaces: bool,
+    ) -> bool;
     /// The one consent for a whole measurement.
     fn measure(&self, text: &str) -> bool;
     /// A Markdown file chosen natively, anywhere on disk.
@@ -68,6 +78,26 @@ impl MemoryApprover for NativeMemoryApprover<'_> {
                 if replaces { "Replace" } else { "Add" }
             ),
             "Write memory",
+        )
+    }
+
+    fn share(
+        &self,
+        target: &str,
+        sections: usize,
+        lessons: usize,
+        kept: usize,
+        replaces: bool,
+    ) -> bool {
+        self.0.confirm(
+            "Share memory with your team?",
+            &format!(
+                "{} {target} with {sections} brief sections and {lessons} lessons. \
+                 {kept} flagged items are kept as you chose. Anyone with this folder can read \
+                 the file. Turing does not commit it.",
+                if replaces { "Replace" } else { "Write" }
+            ),
+            "Share",
         )
     }
 
@@ -217,6 +247,29 @@ pub(crate) struct ExportPreview {
     text: String,
     memory_id: Uuid,
     version: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SharePreview {
+    text: String,
+    memory_id: Uuid,
+    version: u64,
+    flags: Vec<ShareFlag>,
+    replaces: bool,
+}
+
+/// The version of the shared file (`None` = absent); a linked `.turing` or file is refused.
+fn shared_version(workspace: &Dir) -> Result<Option<String>> {
+    match read_text(
+        workspace,
+        share::SHARED_FILE,
+        crate::workspace::MAX_TEXT_BYTES,
+    ) {
+        Ok((_, version)) => Ok(Some(version)),
+        Err(WorkspaceError::NotFound) => Ok(None),
+        Err(error) => Err(export::denied(error)),
+    }
 }
 
 /// The root handle of `label`'s active workspace `id`, only while it is still the
@@ -847,6 +900,124 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// The shared file for `selection`, its sensitive-data flags and the version of the file
+    /// it would replace. Nothing is created.
+    fn share_preview(&self, selection: &ShareSelection) -> Result<(SharePreview, Option<String>)> {
+        let Some((memory_id, _, snap)) = identity::bound_snapshot(&self.local, &self.key)? else {
+            return Err(MemoryError::NotBound);
+        };
+        if !snap.sharing.on {
+            return Err(MemoryError::InvalidInput);
+        }
+        let text = share::render(&snap.brief, &snap.lessons, selection)?;
+        let flags = share::flags(
+            &snap.brief,
+            &snap.lessons,
+            selection,
+            &snap.sharing.private_terms,
+        );
+        let current = shared_version(&self.dir)?;
+        let preview = SharePreview {
+            text,
+            memory_id,
+            version: snap.version,
+            flags,
+            replaces: current.is_some(),
+        };
+        Ok((preview, current))
+    }
+
+    /// Shares exactly the previewed memory and version once every flag is kept and the
+    /// developer confirms natively. As for `export`, the file is written only through a
+    /// freshly authorized handle, with the binding, version and flags checked again under
+    /// the memory lock held for the write.
+    fn share(
+        &self,
+        approver: &dyn MemoryApprover,
+        expected_memory: Uuid,
+        expected: u64,
+        selection: &ShareSelection,
+        kept: &[String],
+    ) -> Result<MemoryView> {
+        let (preview, current) = self.share_preview(selection)?;
+        if (preview.memory_id, preview.version) != (expected_memory, expected) {
+            return Err(MemoryError::Conflict);
+        }
+        let all_kept = |flags: &[ShareFlag]| flags.iter().all(|f| kept.contains(&f.key));
+        if !all_kept(&preview.flags) {
+            return Err(MemoryError::InvalidInput);
+        }
+        let target = crate::ask::cloud::dialog_text(&format!(
+            "{}/{}",
+            self.display.trim_end_matches(['/', '\\']),
+            share::SHARED_FILE
+        ));
+        let sections = export::SECTIONS
+            .iter()
+            .filter(|(s, _)| selection.sections.contains(s))
+            .count();
+        let lessons = selection.lessons.iter().collect::<HashSet<_>>().len();
+        if !approver.share(
+            &target,
+            sections,
+            lessons,
+            preview.flags.len(),
+            preview.replaces,
+        ) {
+            return Err(MemoryError::ApprovalDeclined);
+        }
+        let fresh = (self.reauthorize)(&self.key)?;
+        {
+            let _guard = guard(&self.local)?;
+            // Sharing and private terms are not versioned, so both are checked again here.
+            match identity::bound_snapshot_locked(&self.local, &self.key)? {
+                Some((id, _, snap))
+                    if (id, snap.version) == (expected_memory, expected)
+                        && snap.sharing.on
+                        && all_kept(&share::flags(
+                            &snap.brief,
+                            &snap.lessons,
+                            selection,
+                            &snap.sharing.private_terms,
+                        )) => {}
+                _ => return Err(MemoryError::Conflict),
+            }
+            let dir = ensure_dir(&fresh, share::SHARED_DIR).map_err(export::denied)?;
+            write_text(&dir, share::SHARED_NAME, current.as_deref(), &preview.text)
+                .map_err(export::denied)?;
+        }
+        self.view()
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn memory_share_preview(
+    window: WebviewWindow,
+    workspace_id: String,
+    selection: ShareSelection,
+) -> Result<SharePreview> {
+    command(window, workspace_id, move |ws, _| {
+        ws.share_preview(&selection).map(|(preview, _)| preview)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn memory_share(
+    window: WebviewWindow,
+    workspace_id: String,
+    expected_memory: Uuid,
+    expected: u64,
+    selection: ShareSelection,
+    kept: Vec<String>,
+) -> Result<MemoryView> {
+    command(window, workspace_id, move |ws, approver| {
+        ws.share(approver, expected_memory, expected, &selection, &kept)
+    })
+    .await
+}
+
 #[tauri::command]
 pub(crate) async fn memory_import_scan(
     window: WebviewWindow,
@@ -1318,6 +1489,14 @@ mod tests {
             }
             self.answer
         }
+        fn share(&self, target: &str, _: usize, _: usize, _: usize, _: bool) -> bool {
+            self.asked.set(self.asked.get() + 1);
+            *self.shown.borrow_mut() = target.to_owned();
+            if let Some(hook) = &self.during_dialog {
+                hook();
+            }
+            self.answer
+        }
         fn measure(&self, text: &str) -> bool {
             self.asked.set(self.asked.get() + 1);
             *self.shown.borrow_mut() = text.to_owned();
@@ -1397,7 +1576,7 @@ mod tests {
             include_str!("../../permissions/memory.toml"),
             "allow-memory",
             "memory::commands::",
-            28,
+            30,
         );
     }
 
@@ -1440,6 +1619,32 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&offer).unwrap(),
             *crate::contract_fixtures::at("/memory/offerView")
+        );
+    }
+
+    #[test]
+    fn share_previews_match_the_shared_contract() {
+        use share::filter::SensitiveKind::*;
+        let item = format!("lesson:{}", Uuid::from_u128(1));
+        let preview = SharePreview {
+            text: format!("{}\n", share::HEADER),
+            memory_id: Uuid::from_u128(9),
+            version: 4,
+            flags: vec![ShareFlag {
+                key: format!("{item}|Email|ops@example.com"),
+                item,
+                kind: Email,
+                matched: "ops@example.com".into(),
+            }],
+            replaces: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&preview).unwrap(),
+            *crate::contract_fixtures::at("/memory/sharePreview")
+        );
+        crate::contract_fixtures::assert_enum_values(
+            "SensitiveKind",
+            &[Credential, Path, Email, Host, Ip, PrivateTerm],
         );
     }
 
@@ -2013,6 +2218,227 @@ mod tests {
         ));
         assert!(!folder_dir.path().join("AGENTS.md").exists());
         assert!(!other_dir.path().join("AGENTS.md").exists());
+    }
+
+    fn share_on(ws: &Workspace) {
+        let id = ws.view().unwrap().memory_id;
+        ws.write(id, |s| s.update_sharing(|c| c.on = true)).unwrap();
+    }
+
+    fn only(l: &Lesson) -> ShareSelection {
+        ShareSelection {
+            sections: Vec::new(),
+            lessons: vec![l.id],
+        }
+    }
+
+    /// A workspace with one lesson and sharing on, its files in `files`.
+    fn sharing(local: &Path, files: &Path, text: &str) -> (Workspace, ShareSelection) {
+        let ws = with_files(local, files);
+        let l = lesson(text, "src");
+        save(&ws, &l).unwrap();
+        share_on(&ws);
+        (ws, only(&l))
+    }
+
+    fn keys(preview: &SharePreview) -> Vec<String> {
+        preview.flags.iter().map(|f| f.key.clone()).collect()
+    }
+
+    #[test]
+    fn share_needs_opt_in() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ws = with_files(local.path(), files.path());
+        let l = lesson("Use pnpm", "src");
+        save(&ws, &l).unwrap();
+        let view = ws.view().unwrap();
+        assert!(matches!(
+            ws.share_preview(&only(&l)),
+            Err(MemoryError::InvalidInput)
+        ));
+        let yes = Approver::new(true);
+        assert!(matches!(
+            ws.share(&yes, view.memory_id.unwrap(), view.version, &only(&l), &[]),
+            Err(MemoryError::InvalidInput)
+        ));
+        assert_eq!(yes.asked.get(), 0);
+        assert!(!files.path().join(".turing").exists());
+    }
+
+    #[test]
+    fn share_writes_exact_previewed_text_after_confirmation() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (ws, selection) = sharing(local.path(), files.path(), "Use pnpm");
+        let (preview, _) = ws.share_preview(&selection).unwrap();
+        assert!(!preview.replaces);
+        let (id, version) = (preview.memory_id, preview.version);
+        assert!(matches!(
+            ws.share(&Approver::new(false), id, version, &selection, &[]),
+            Err(MemoryError::ApprovalDeclined)
+        ));
+        assert!(!files.path().join(".turing").exists());
+        let yes = Approver::new(true);
+        ws.share(&yes, id, version, &selection, &[]).unwrap();
+        assert!(yes.shown.borrow().ends_with(share::SHARED_FILE));
+        let written = std::fs::read(files.path().join(share::SHARED_FILE)).unwrap();
+        assert_eq!(written, preview.text.as_bytes());
+        assert!(ws.share_preview(&selection).unwrap().0.replaces);
+    }
+
+    #[test]
+    fn share_refuses_unkept_flags() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (ws, selection) = sharing(local.path(), files.path(), "Mail ops@example.com");
+        let (preview, _) = ws.share_preview(&selection).unwrap();
+        let email = preview
+            .flags
+            .iter()
+            .find(|f| f.kind == share::filter::SensitiveKind::Email)
+            .unwrap()
+            .key
+            .clone();
+        let mut kept = keys(&preview);
+        kept.retain(|k| *k != email);
+        kept.push("unknown".into());
+        let yes = Approver::new(true);
+        let (id, version) = (preview.memory_id, preview.version);
+        assert!(matches!(
+            ws.share(&yes, id, version, &selection, &kept),
+            Err(MemoryError::InvalidInput)
+        ));
+        assert_eq!(yes.asked.get(), 0);
+        assert!(!files.path().join(".turing").exists());
+        ws.share(&yes, id, version, &selection, &keys(&preview))
+            .unwrap();
+        assert!(files.path().join(share::SHARED_FILE).is_file());
+    }
+
+    #[test]
+    fn share_after_memory_changed_is_a_conflict() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (ws, selection) = sharing(local.path(), files.path(), "Use pnpm");
+        let (preview, _) = ws.share_preview(&selection).unwrap();
+        save(&ws, &lesson("Use tabs", "src")).unwrap();
+        let yes = Approver::new(true);
+        assert!(matches!(
+            ws.share(&yes, preview.memory_id, preview.version, &selection, &[]),
+            Err(MemoryError::Conflict)
+        ));
+        assert_eq!(yes.asked.get(), 0);
+        assert!(!files.path().join(".turing").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn share_refuses_symlinked_turing_dir_and_file() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let outside = tempfile::tempdir().unwrap();
+        let (ws, selection) = sharing(local.path(), files.path(), "Use pnpm");
+        let view = ws.view().unwrap();
+        let (id, version) = (view.memory_id.unwrap(), view.version);
+        let yes = Approver::new(true);
+        let turing = files.path().join(share::SHARED_DIR);
+        std::os::unix::fs::symlink(outside.path(), &turing).unwrap();
+        assert!(ws.share_preview(&selection).is_err());
+        assert!(ws.share(&yes, id, version, &selection, &[]).is_err());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+
+        std::fs::remove_file(&turing).unwrap();
+        std::fs::create_dir(&turing).unwrap();
+        let secret = outside.path().join("secret");
+        std::fs::write(&secret, "private").unwrap();
+        std::os::unix::fs::symlink(&secret, turing.join(share::SHARED_NAME)).unwrap();
+        assert!(ws.share(&yes, id, version, &selection, &[]).is_err());
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "private");
+        assert_eq!(yes.asked.get(), 0);
+    }
+
+    #[test]
+    fn share_conflicts_when_file_appears_during_dialog() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (ws, selection) = sharing(local.path(), files.path(), "Use pnpm");
+        let (preview, _) = ws.share_preview(&selection).unwrap();
+        let mut yes = Approver::new(true);
+        let turing = files.path().join(share::SHARED_DIR);
+        yes.during_dialog = Some(Box::new(move || {
+            std::fs::create_dir(&turing).unwrap();
+            std::fs::write(turing.join(share::SHARED_NAME), "theirs").unwrap();
+        }));
+        assert!(matches!(
+            ws.share(&yes, preview.memory_id, preview.version, &selection, &[]),
+            Err(MemoryError::Conflict)
+        ));
+        assert_eq!(
+            std::fs::read_to_string(files.path().join(share::SHARED_FILE)).unwrap(),
+            "theirs"
+        );
+    }
+
+    #[test]
+    fn share_rechecks_the_sharing_switch_after_the_dialog() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (ws, selection) = sharing(local.path(), files.path(), "Use pnpm");
+        let (preview, _) = ws.share_preview(&selection).unwrap();
+        let mut yes = Approver::new(true);
+        let (app, id) = (ws.local.clone(), preview.memory_id);
+        let key = ws.key.clone();
+        yes.during_dialog = Some(Box::new(move || {
+            MemoryStore::open(&app, id)
+                .unwrap()
+                .bound_to(&key)
+                .update_sharing(|c| c.on = false)
+                .unwrap();
+        }));
+        assert!(matches!(
+            ws.share(&yes, preview.memory_id, preview.version, &selection, &[]),
+            Err(MemoryError::Conflict)
+        ));
+        assert!(!files.path().join(".turing").exists());
+    }
+
+    #[test]
+    fn share_authorizes_again_after_the_dialog() {
+        let service = std::sync::Arc::new(WorkspaceService::for_window("main"));
+        let (folder_dir, other_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let local = tempfile::tempdir().unwrap();
+        let id = service
+            .registry()
+            .unwrap()
+            .register("main", folder_dir.path())
+            .unwrap()
+            .id;
+        let fresh: Reauthorize = {
+            let (service, id) = (service.clone(), id.clone());
+            Box::new(move |key| fresh_dir(&service.registry().unwrap(), "main", &id, key))
+        };
+        let ws = authorize(
+            &service.registry().unwrap(),
+            "main",
+            &id,
+            local.path(),
+            fresh,
+        )
+        .unwrap();
+        let l = lesson("Use pnpm", "src");
+        save(&ws, &l).unwrap();
+        share_on(&ws);
+        let (preview, _) = ws.share_preview(&only(&l)).unwrap();
+        let mut yes = Approver::new(true);
+        let (service2, other) = (service.clone(), other_dir.path().to_owned());
+        // Another folder becomes the active workspace while the dialog is open.
+        yes.during_dialog = Some(Box::new(move || {
+            service2
+                .registry()
+                .unwrap()
+                .register("main", &other)
+                .unwrap();
+        }));
+        assert!(matches!(
+            ws.share(&yes, preview.memory_id, preview.version, &only(&l), &[]),
+            Err(MemoryError::WorkspaceDenied)
+        ));
+        assert!(!folder_dir.path().join(".turing").exists());
+        assert!(!other_dir.path().join(".turing").exists());
     }
 
     #[test]

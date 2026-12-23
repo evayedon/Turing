@@ -16,12 +16,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use uuid::Uuid;
 
-// Used by the share commands (Tasks 4 and 5).
-#[allow(dead_code)]
 pub(crate) const SHARED_DIR: &str = ".turing";
-#[allow(dead_code)]
 pub(crate) const SHARED_NAME: &str = "shared-memory.md";
-#[allow(dead_code)]
 pub(crate) const SHARED_FILE: &str = ".turing/shared-memory.md";
 pub(crate) const HEADER: &str = "<!-- turing-shared-memory: version 1 -->";
 const ORIGIN: &str = "Shared: .turing/shared-memory.md";
@@ -71,7 +67,6 @@ fn selected<'a>(
 }
 
 /// The shared file for the selection; nothing outside it is written.
-#[cfg_attr(not(test), allow(dead_code))] // Used by the share commands (Tasks 4 and 5).
 pub(crate) fn render(
     brief: &Brief,
     lessons: &[Lesson],
@@ -135,7 +130,6 @@ pub(crate) fn render(
 }
 
 /// Sensitive-data findings in what `render` would share, one per item and finding.
-#[cfg_attr(not(test), allow(dead_code))] // Used by the share commands (Tasks 4 and 5).
 pub(crate) fn flags(
     brief: &Brief,
     lessons: &[Lesson],

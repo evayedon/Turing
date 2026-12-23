@@ -524,6 +524,18 @@ fn open_child_dir(parent: &Dir, name: &Path) -> Result<Dir> {
     Ok(parent.open_dir_nofollow(name)?)
 }
 
+/// The direct child directory `name`, created when missing; a link or a file is refused.
+pub(crate) fn ensure_dir(root: &Dir, name: &str) -> Result<Dir> {
+    let name = Path::new(name);
+    match open_child_dir(root, name) {
+        Err(WorkspaceError::NotFound) => {
+            root.create_dir(name)?;
+            open_child_dir(root, name)
+        }
+        other => other,
+    }
+}
+
 /// Names and sizes of the regular, non-link files directly inside `relative_dir`;
 /// a missing directory is empty.
 pub(crate) fn regular_files(root: &Dir, relative_dir: &str) -> Result<Vec<(String, u64)>> {
@@ -769,6 +781,24 @@ mod tests {
             );
         }
         assert_eq!(fs::read_to_string(outside_file).unwrap(), "private");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_dir_creates_a_missing_child_and_refuses_a_link() {
+        let (root, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let dir = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+        ensure_dir(&dir, "made").unwrap();
+        assert!(root.path().join("made").is_dir());
+        ensure_dir(&dir, "made").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("linked")).unwrap();
+        assert_eq!(
+            ensure_dir(&dir, "linked").unwrap_err(),
+            WorkspaceError::OutsideWorkspace
+        );
+        fs::write(root.path().join("plain"), "x").unwrap();
+        assert!(ensure_dir(&dir, "plain").is_err());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
     #[cfg(unix)]

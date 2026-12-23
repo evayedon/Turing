@@ -197,6 +197,14 @@
       "noVerification",
       "incompleteCommand",
       "recorded"
+    ],
+    "SensitiveKind": [
+      "credential",
+      "path",
+      "email",
+      "host",
+      "ip",
+      "privateTerm"
     ]
   },
   "payloads": {
@@ -975,6 +983,20 @@
       "historyFrom": 0,
       "sharing": false,
       "privateTerms": []
+    },
+    "sharePreview": {
+      "text": "<!-- turing-shared-memory: version 1 -->\n",
+      "memoryId": "00000000-0000-0000-0000-000000000009",
+      "version": 4,
+      "flags": [
+        {
+          "key": "lesson:00000000-0000-0000-0000-000000000001|Email|ops@example.com",
+          "item": "lesson:00000000-0000-0000-0000-000000000001",
+          "kind": "email",
+          "matched": "ops@example.com"
+        }
+      ],
+      "replaces": true
     },
     "offerView": {
       "status": "offer",

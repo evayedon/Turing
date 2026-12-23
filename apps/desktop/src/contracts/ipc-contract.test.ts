@@ -12,6 +12,9 @@ import type {
   MeasureRun,
   MeasureSummary,
   MeasureTask,
+  SensitiveKind,
+  ShareFlag,
+  SharePreview,
   ReportHeader,
   RecoveryDraft,
   RecoveryError,
@@ -291,6 +294,14 @@ const enums = {
     "noVerification",
     "incompleteCommand",
     "recorded",
+  ]),
+  SensitiveKind: every<SensitiveKind>()([
+    "credential",
+    "path",
+    "email",
+    "host",
+    "ip",
+    "privateTerm",
   ]),
 };
 
@@ -871,6 +882,25 @@ describe("IPC contract fixtures", () => {
     expect(memory.measureEvents.map(({ kind }) => kind)).toEqual(
       Object.keys(events),
     );
+  });
+
+  it("a share preview satisfies the TypeScript contract", () => {
+    const flag = shape<ShareFlag>()({
+      key: "required",
+      item: "required",
+      kind: { values: enums.SensitiveKind },
+      matched: "required",
+    });
+    const preview = shape<SharePreview>()({
+      text: "required",
+      memoryId: "required",
+      version: "required",
+      flags: { array: flag },
+      replaces: "required",
+    });
+    expect(
+      mismatches(fixture.memory.sharePreview, preview, "sharePreview"),
+    ).toEqual([]);
   });
 
   it("describes every fixture payload and nothing extra", () => {

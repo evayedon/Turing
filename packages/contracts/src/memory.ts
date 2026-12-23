@@ -160,6 +160,33 @@ export interface MemoryExportPreview {
   version: number;
 }
 
+/** What a sensitive-data flag found before sharing. */
+export type SensitiveKind =
+  "credential" | "path" | "email" | "host" | "ip" | "privateTerm";
+
+/** One finding in an item to be shared; sharing needs its `key` kept. */
+export interface ShareFlag {
+  key: string;
+  item: string;
+  kind: SensitiveKind;
+  matched: string;
+}
+
+/** The brief sections and active lesson IDs to share. */
+export interface ShareSelection {
+  sections: BriefSection[];
+  lessons: string[];
+}
+
+/** The shared file text, its flags, and the memory and version it was read from. */
+export interface SharePreview {
+  text: string;
+  memoryId: string;
+  version: number;
+  flags: ShareFlag[];
+  replaces: boolean;
+}
+
 /** A kept Agent task the Reports panel can offer to replay. */
 export interface MeasureCandidate {
   id: string;
