@@ -1671,6 +1671,110 @@ or a real measurement with a real model; see `docs/testing/v0.5-acceptance.md`.
   limit. Reports show per-task on and off results, means, spread, sandbox
   status and whether the 10-task minimum is met.
 
+**Team sharing (v0.5 Part 5).** A developer can write chosen approved memory to
+`.turing/shared-memory.md` in the workspace so teammates can import it. Nothing
+is shared until the developer opts in, and the file is only ever written after
+a filter, a review of the exact text and a native confirmation.
+
+- **Opt-in and private terms** (`memory/store/sharing.rs`, `Sharing`,
+  `update_sharing`). `sharing.json` in the memory store holds `on` (default
+  off) and `privateTerms`. Terms are trimmed, case-insensitively deduplicated
+  and capped at 50 terms of 100 bytes with no control characters
+  (`validate_private_terms`). Both fields are saved under the memory lock, so
+  changing one never loses the other. `memory_sharing` and
+  `memory_private_terms` (`memory/commands.rs`) are the only writers. The
+  preview and the share both refuse while sharing is off.
+- **Filter** (`memory/share/filter.rs`, `scan`, `SensitiveKind`). It scans the
+  text that would be shared, whitespace token by whitespace token, after
+  stripping surrounding quotes and brackets and one trailing `.` or `:`.
+  Findings are deduplicated by kind and text. Credentials come first (the
+  memory credential check from `memory/model.rs`, `credential_tokens`), then
+  per-token findings in text order, then private terms (case-insensitive
+  substring). The per-token kinds are:
+  - an IP address, with a `[...]` or `:port` removed, except loopback and the
+    unspecified address (`ip_of`);
+  - a URL, reported as its host, except `localhost`;
+  - a path: `~/...`, a UNC path, a drive path such as `C:\` or `C:/`, or a
+    rooted path with at least two components (`is_path`). Every such absolute
+    path is flagged, not only those inside the workspace. A one-component
+    root path such as `/etc` is not (test `windows_and_home_paths`);
+  - an email address (`is_email`);
+  - a hostname whose last label is in a fixed list of 32 TLDs such as `com`,
+    `dev`, `internal`, `local`, `corp` and `lan` (`TLDS`, `is_host`).
+
+  Known limits: matching is per whole token, so `--dir=/abs/path` and
+  `host:port` are not recognised. A URL whose host is an IP address, even
+  `http://127.0.0.1:8080`, is reported as a hostname, because the loopback
+  exclusion applies only to bare IP tokens. The filter is a heuristic and
+  cannot find a secret written as plain prose.
+
+- **Selection and flags** (`memory/share.rs`, `render`, `flags`). The developer
+  selects brief sections and active lessons (`ShareSelection`); an unknown or
+  inactive lesson ID is invalid, as is an empty selection. `flags` scans each
+  selected section's text, each selected lesson's text and its scope paths,
+  and gives each finding a key `item|kind|matched`.
+- **File format** (`memory/share.rs`, `HEADER`, `render`). The file starts
+  with `<!-- turing-shared-memory: version 1 -->`, then `# Turing shared
+memory`, a `## Brief` part with one `### <Section>` per section and a
+  `## Lessons` part with `### <Kind>` groups of `- ` items. A lesson ends with
+  ` (all paths)` or ` (paths: a, b)`. Text is made inert by `inert` (a
+  `turing-memory:` or `turing-shared-memory:` marker gets a space before the
+  colon). Brief lines that start with `#` or `\` get a leading `\`, which
+  import removes; lesson continuation lines are indented two spaces. Only
+  text, kind and scope paths are written: evidence, weights, status and
+  commands are never shared (`render` writes none of them, and `parse_shared`
+  sets `command: None`). The file is capped at 256 KiB (`MAX_IMPORT_BYTES`);
+  a larger render is `TooLarge`.
+- **Share order** (`memory/commands.rs`, `Workspace::share_preview`,
+  `Workspace::share`). `memory_share_preview` returns the exact text, the
+  memory ID and version, the flags and whether a file would be replaced. It
+  creates nothing. `memory_share` then does these steps in order:
+  1. Sharing is on. The selection is rendered and scanned again, and
+     (memory ID, version, text) must equal what the developer reviewed,
+     including `expected_text`, or the result is `Conflict`.
+  2. Every flag key must be in `kept`, or the result is `InvalidInput`. The
+     developer clears a flag either by keeping it or by removing the flagged
+     item from the selection, which changes the text and so needs a new
+     preview.
+  3. The version of an existing `.turing/shared-memory.md` is read
+     (`shared_version`).
+  4. A native dialog (`NativeMemoryApprover::share`) is shown. Title: "Share
+     memory with your team?". Body: "Write|Replace `<folder>/.turing/shared-memory.md`
+     with N brief sections and M lessons. K flagged items are kept as you
+     chose. Anyone with this folder can read the file. Turing does not commit
+     it." Button: "Share". Declining is `ApprovalDeclined` and writes nothing.
+  5. The workspace is authorized again (`reauthorize`).
+  6. Under the memory guard, the binding and version, the sharing switch, the
+     re-rendered text and the flags (with the current private terms) are
+     checked again, so a change during the dialog is a `Conflict`.
+  7. `ensure_dir` (`workspace.rs`) opens or creates `.turing` and refuses a
+     symlink or a non-directory. `write_text` then creates the file, or
+     replaces it only if its version is the one read in step 3. A file
+     created or changed during the dialog is a `Conflict`; a symlinked
+     `.turing` is `InvalidInput`.
+- **Import** (`memory/commands.rs`, `import_file`, `import_picked`;
+  `memory/import.rs`). The import scan lists `.turing/shared-memory.md` when
+  present. `import_file` routes it, and `import_picked` routes any picked file
+  that starts with `<!-- turing-shared-memory:`, to `share::parse_shared`. A
+  bad header, version other than 1 or unknown section or kind is
+  `InvalidInput`. Each item becomes an ordinary review proposal
+  (`origin` "Shared: .turing/shared-memory.md"): nothing is saved until the
+  developer approves it. Lessons arrive with `source: shared`, no evidence and
+  weight 0; paths that do not normalise are dropped and flagged. On approval
+  the source stays `Shared` only when the stored proposal was shared
+  (`store.rs`, `approve_proposal`), so an edit cannot claim or remove it. The
+  Memory panel labels such a lesson "Shared file" (`MemoryLessons.tsx`).
+- **Never committed.** The share path contains no git call (`memory/share.rs`,
+  `memory/share/filter.rs` and `Workspace::share` use none). The developer
+  decides whether to commit `.turing/shared-memory.md`; the dialog says so.
+- **UI** (`apps/desktop/src/memory/MemoryShare.tsx`). The "Share with team"
+  switch, private-terms editor, section and lesson checkboxes and a Preview
+  button come first. The preview shows the exact file text, then one "Keep"
+  checkbox per flag. Share stays disabled until every flag is kept. Any change
+  to the selection, the switch or the terms discards the preview, and a late
+  preview response for an older selection is dropped (the `request` counter).
+  The preview and share use a snapshot of the selection that was previewed.
+
 With Ask retention on, up to 1,000 local turn records link Ask request IDs
 to the question excerpt, model and lessons used. The host looks up ratings
 in the authorized memory and rejects unknown IDs. Repeating a vote has no
