@@ -261,7 +261,7 @@ function BoundMemory({
 
   function draft() {
     const server = loadLocalServer();
-    void act(
+    return act(
       view?.memoryId ?? null,
       () =>
         memory.draftBrief(
@@ -352,7 +352,15 @@ function BoundMemory({
         >
           {(active === tab || (tab === "Measure" && measureSeen)) &&
             (tab === "Brief" ? (
-              <MemoryBrief view={view} workspaceId={workspaceId} act={act} />
+              <MemoryBrief
+                view={view}
+                workspaceId={workspaceId}
+                act={act}
+                busy={busy}
+                onDraft={() =>
+                  void draft().then((ok) => ok && setActive("Proposals"))
+                }
+              />
             ) : tab === "Lessons" ? (
               <MemoryLessons
                 view={view}
@@ -493,7 +501,7 @@ function BoundMemory({
               className="quiet-button"
               type="button"
               disabled={busy}
-              onClick={draft}
+              onClick={() => void draft()}
             >
               Draft brief with AI
             </button>

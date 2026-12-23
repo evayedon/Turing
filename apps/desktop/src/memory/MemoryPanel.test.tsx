@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 import type { Lesson, MemoryView } from "@turing/contracts";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MemoryPanel } from "./MemoryPanel";
@@ -20,6 +26,7 @@ vi.mock("./memory-ipc", () => ({
     clear: vi.fn(),
     exportPreview: vi.fn(),
     exportToAgents: vi.fn(),
+    draftBrief: vi.fn(),
     measureCandidates: vi.fn(() => Promise.resolve([])),
     reports: vi.fn(() => Promise.resolve([])),
   },
@@ -524,4 +531,89 @@ it("previews and edits the exact check arguments before saving a lesson", async 
       lesson: { ...lesson, command: ["cargo", "test", "parser"] },
     },
   );
+});
+
+it("offers an AI draft while the brief is empty and opens the proposals", async () => {
+  const user = userEvent.setup();
+  const empty = { ...view, brief: { sections: {} } };
+  ipc.state.mockResolvedValue(empty);
+  ipc.draftBrief.mockResolvedValue({
+    ...empty,
+    proposals: [
+      {
+        id: "d",
+        change: { brief: { section: "purpose", text: "An IDE" } },
+        created: 1,
+        origin: "Drafted by local",
+        flags: [],
+      },
+    ],
+  });
+  panel();
+  const brief = await screen.findByRole("tabpanel");
+  expect(within(brief).getByText("Your brief is empty")).toBeTruthy();
+  await user.click(
+    within(brief).getByRole("button", { name: "Draft brief with AI" }),
+  );
+  expect(ipc.draftBrief).toHaveBeenCalled();
+  await waitFor(() =>
+    expect(
+      screen
+        .getByRole("tab", { name: /Proposals/ })
+        .getAttribute("aria-selected"),
+    ).toBe("true"),
+  );
+});
+
+it("hides the empty-brief draft card once the brief has text", async () => {
+  panel();
+  await screen.findByRole("tabpanel");
+  expect(screen.queryByText("Your brief is empty")).toBeNull();
+});
+
+it("approves every proposal without warnings in order and leaves flagged ones", async () => {
+  const user = userEvent.setup();
+  const proposal = (id: string, flags: string[]) => ({
+    id,
+    change: { brief: { section: "purpose" as const, text: id } },
+    created: 1,
+    origin: "Drafted by local",
+    flags,
+  });
+  const pending = {
+    ...view,
+    proposals: [
+      proposal("a", []),
+      proposal("bad", ["May contain a credential."]),
+      proposal("b", []),
+    ],
+  };
+  ipc.state.mockResolvedValue(pending);
+  ipc.approveProposal
+    .mockResolvedValueOnce({ ...pending, version: 8 })
+    .mockResolvedValueOnce({ ...view, version: 9 });
+  panel();
+  await user.click(await screen.findByRole("tab", { name: /Proposals/ }));
+  expect(
+    screen.getByText("1 with warnings must be reviewed one by one."),
+  ).toBeTruthy();
+  await user.click(
+    screen.getByRole("button", { name: "Approve all 2 without warnings" }),
+  );
+  await waitFor(() => expect(ipc.approveProposal).toHaveBeenCalledTimes(2));
+  expect(ipc.approveProposal).toHaveBeenNthCalledWith(
+    1,
+    "w",
+    { memoryId: "m1", version: 7 },
+    "a",
+    null,
+  );
+  expect(ipc.approveProposal).toHaveBeenNthCalledWith(
+    2,
+    "w",
+    { memoryId: "m1", version: 8 },
+    "b",
+    null,
+  );
+  expect(await screen.findByText("Approved 2 proposals.")).toBeTruthy();
 });

@@ -27,18 +27,59 @@ export function MemoryProposals({
 }) {
   if (view.proposals.length === 0)
     return <p className="memory-muted memory-pad">No proposals to review.</p>;
+  // Flagged proposals (credential, safety, shortened, dropped path) stay for one-by-one review.
+  // shortcut: approvals are sent one at a time, so a failure part-way keeps the earlier ones;
+  // add a batch command if that needs to be all or nothing.
+  const clean = view.proposals.filter((p) => p.flags.length === 0);
+  const flagged = view.proposals.length - clean.length;
+  const approveAll = () =>
+    void act(
+      view.memoryId,
+      async (expected) => {
+        let result: MemoryView | undefined;
+        for (const proposal of clean) {
+          result = await memory.approveProposal(
+            workspaceId,
+            result
+              ? { memoryId: result.memoryId, version: result.version }
+              : expected,
+            proposal.id,
+            null,
+          );
+        }
+        if (!result) throw new Error("nothing to approve");
+        return result;
+      },
+      `Approved ${clean.length} proposals.`,
+    );
   return (
-    <ul className="memory-list" aria-label="Proposals">
-      {view.proposals.map((proposal) => (
-        <Proposal
-          key={proposal.id}
-          proposal={proposal}
-          workspaceId={workspaceId}
-          memoryId={view.memoryId}
-          act={act}
-        />
-      ))}
-    </ul>
+    <>
+      {clean.length > 1 && (
+        <div className="memory-card">
+          <p className="memory-muted">
+            {flagged > 0
+              ? `${flagged} with warnings must be reviewed one by one.`
+              : "None of these proposals has a warning."}
+          </p>
+          <div className="memory-actions">
+            <button className="quiet-button" type="button" onClick={approveAll}>
+              Approve all {clean.length} without warnings
+            </button>
+          </div>
+        </div>
+      )}
+      <ul className="memory-list" aria-label="Proposals">
+        {view.proposals.map((proposal) => (
+          <Proposal
+            key={proposal.id}
+            proposal={proposal}
+            workspaceId={workspaceId}
+            memoryId={view.memoryId}
+            act={act}
+          />
+        ))}
+      </ul>
+    </>
   );
 }
 
