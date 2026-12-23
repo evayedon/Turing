@@ -937,11 +937,15 @@ impl Workspace {
         approver: &dyn MemoryApprover,
         expected_memory: Uuid,
         expected: u64,
+        expected_text: &str,
         selection: &ShareSelection,
         kept: &[String],
     ) -> Result<MemoryView> {
         let (preview, current) = self.share_preview(selection)?;
-        if (preview.memory_id, preview.version) != (expected_memory, expected) {
+        // Only the exact text the developer reviewed is written.
+        if (preview.memory_id, preview.version, preview.text.as_str())
+            != (expected_memory, expected, expected_text)
+        {
             return Err(MemoryError::Conflict);
         }
         let all_kept = |flags: &[ShareFlag]| flags.iter().all(|f| kept.contains(&f.key));
@@ -975,6 +979,8 @@ impl Workspace {
                 Some((id, _, snap))
                     if (id, snap.version) == (expected_memory, expected)
                         && snap.sharing.on
+                        && share::render(&snap.brief, &snap.lessons, selection)?
+                            == expected_text
                         && all_kept(&share::flags(
                             &snap.brief,
                             &snap.lessons,
@@ -1009,11 +1015,19 @@ pub(crate) async fn memory_share(
     workspace_id: String,
     expected_memory: Uuid,
     expected: u64,
+    expected_text: String,
     selection: ShareSelection,
     kept: Vec<String>,
 ) -> Result<MemoryView> {
     command(window, workspace_id, move |ws, approver| {
-        ws.share(approver, expected_memory, expected, &selection, &kept)
+        ws.share(
+            approver,
+            expected_memory,
+            expected,
+            &expected_text,
+            &selection,
+            &kept,
+        )
     })
     .await
 }
@@ -2258,7 +2272,14 @@ mod tests {
         ));
         let yes = Approver::new(true);
         assert!(matches!(
-            ws.share(&yes, view.memory_id.unwrap(), view.version, &only(&l), &[]),
+            ws.share(
+                &yes,
+                view.memory_id.unwrap(),
+                view.version,
+                "",
+                &only(&l),
+                &[]
+            ),
             Err(MemoryError::InvalidInput)
         ));
         assert_eq!(yes.asked.get(), 0);
@@ -2273,12 +2294,20 @@ mod tests {
         assert!(!preview.replaces);
         let (id, version) = (preview.memory_id, preview.version);
         assert!(matches!(
-            ws.share(&Approver::new(false), id, version, &selection, &[]),
+            ws.share(
+                &Approver::new(false),
+                id,
+                version,
+                &preview.text,
+                &selection,
+                &[]
+            ),
             Err(MemoryError::ApprovalDeclined)
         ));
         assert!(!files.path().join(".turing").exists());
         let yes = Approver::new(true);
-        ws.share(&yes, id, version, &selection, &[]).unwrap();
+        ws.share(&yes, id, version, &preview.text, &selection, &[])
+            .unwrap();
         assert!(yes.shown.borrow().ends_with(share::SHARED_FILE));
         let written = std::fs::read(files.path().join(share::SHARED_FILE)).unwrap();
         assert_eq!(written, preview.text.as_bytes());
@@ -2303,13 +2332,20 @@ mod tests {
         let yes = Approver::new(true);
         let (id, version) = (preview.memory_id, preview.version);
         assert!(matches!(
-            ws.share(&yes, id, version, &selection, &kept),
+            ws.share(&yes, id, version, &preview.text, &selection, &kept),
             Err(MemoryError::InvalidInput)
         ));
         assert_eq!(yes.asked.get(), 0);
         assert!(!files.path().join(".turing").exists());
-        ws.share(&yes, id, version, &selection, &keys(&preview))
-            .unwrap();
+        ws.share(
+            &yes,
+            id,
+            version,
+            &preview.text,
+            &selection,
+            &keys(&preview),
+        )
+        .unwrap();
         assert!(files.path().join(share::SHARED_FILE).is_file());
     }
 
@@ -2321,7 +2357,37 @@ mod tests {
         save(&ws, &lesson("Use tabs", "src")).unwrap();
         let yes = Approver::new(true);
         assert!(matches!(
-            ws.share(&yes, preview.memory_id, preview.version, &selection, &[]),
+            ws.share(
+                &yes,
+                preview.memory_id,
+                preview.version,
+                &preview.text,
+                &selection,
+                &[]
+            ),
+            Err(MemoryError::Conflict)
+        ));
+        assert_eq!(yes.asked.get(), 0);
+        assert!(!files.path().join(".turing").exists());
+    }
+
+    #[test]
+    fn share_refuses_text_the_user_did_not_review() {
+        let (local, files) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (ws, a) = sharing(local.path(), files.path(), "Use pnpm");
+        let other = lesson("Deploy key lives in ops vault", "src");
+        save(&ws, &other).unwrap();
+        let (preview, _) = ws.share_preview(&a).unwrap();
+        let yes = Approver::new(true);
+        assert!(matches!(
+            ws.share(
+                &yes,
+                preview.memory_id,
+                preview.version,
+                &preview.text,
+                &only(&other),
+                &[]
+            ),
             Err(MemoryError::Conflict)
         ));
         assert_eq!(yes.asked.get(), 0);
@@ -2340,7 +2406,7 @@ mod tests {
         let turing = files.path().join(share::SHARED_DIR);
         std::os::unix::fs::symlink(outside.path(), &turing).unwrap();
         assert!(ws.share_preview(&selection).is_err());
-        assert!(ws.share(&yes, id, version, &selection, &[]).is_err());
+        assert!(ws.share(&yes, id, version, "", &selection, &[]).is_err());
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
 
         std::fs::remove_file(&turing).unwrap();
@@ -2348,7 +2414,7 @@ mod tests {
         let secret = outside.path().join("secret");
         std::fs::write(&secret, "private").unwrap();
         std::os::unix::fs::symlink(&secret, turing.join(share::SHARED_NAME)).unwrap();
-        assert!(ws.share(&yes, id, version, &selection, &[]).is_err());
+        assert!(ws.share(&yes, id, version, "", &selection, &[]).is_err());
         assert_eq!(std::fs::read_to_string(&secret).unwrap(), "private");
         assert_eq!(yes.asked.get(), 0);
     }
@@ -2365,7 +2431,14 @@ mod tests {
             std::fs::write(turing.join(share::SHARED_NAME), "theirs").unwrap();
         }));
         assert!(matches!(
-            ws.share(&yes, preview.memory_id, preview.version, &selection, &[]),
+            ws.share(
+                &yes,
+                preview.memory_id,
+                preview.version,
+                &preview.text,
+                &selection,
+                &[]
+            ),
             Err(MemoryError::Conflict)
         ));
         assert_eq!(
@@ -2390,7 +2463,14 @@ mod tests {
                 .unwrap();
         }));
         assert!(matches!(
-            ws.share(&yes, preview.memory_id, preview.version, &selection, &[]),
+            ws.share(
+                &yes,
+                preview.memory_id,
+                preview.version,
+                &preview.text,
+                &selection,
+                &[]
+            ),
             Err(MemoryError::Conflict)
         ));
         assert!(!files.path().join(".turing").exists());
@@ -2434,7 +2514,14 @@ mod tests {
                 .unwrap();
         }));
         assert!(matches!(
-            ws.share(&yes, preview.memory_id, preview.version, &only(&l), &[]),
+            ws.share(
+                &yes,
+                preview.memory_id,
+                preview.version,
+                &preview.text,
+                &only(&l),
+                &[]
+            ),
             Err(MemoryError::WorkspaceDenied)
         ));
         assert!(!folder_dir.path().join(".turing").exists());

@@ -180,7 +180,7 @@ export const memory = {
     }),
   sharePreview: (workspaceId: string, selection: ShareSelection) =>
     invoke<SharePreview>("memory_share_preview", { workspaceId, selection }),
-  /** Shares exactly the previewed memory and version, with every flag kept. */
+  /** Shares exactly the previewed text, memory and version, with every flag kept. */
   share: (
     workspaceId: string,
     preview: SharePreview,
@@ -191,6 +191,7 @@ export const memory = {
       workspaceId,
       expectedMemory: preview.memoryId,
       expected: preview.version,
+      expectedText: preview.text,
       selection,
       kept,
     }),
