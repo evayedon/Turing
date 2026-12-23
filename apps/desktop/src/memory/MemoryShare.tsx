@@ -19,6 +19,27 @@ const kindWords: Record<SensitiveKind, string> = {
   privateTerm: "Private term",
 };
 
+/** Trimmed, non-empty lines: the list Save would send. */
+const termList = (text: string) =>
+  text
+    .split("\n")
+    .map((term) => term.trim())
+    .filter(Boolean);
+
+/** A flag's `section:<name>` or `lesson:<id>` item, as the developer knows it. */
+function place(item: string, view: MemoryView): string {
+  const at = item.indexOf(":");
+  const name = item.slice(at + 1);
+  if (item.slice(0, at) === "section")
+    return briefSections.find(([s]) => s === name)?.[1] ?? name;
+  const lesson = view.lessons.find((l) => l.id === name);
+  if (!lesson) return "a lesson";
+  const text =
+    lesson.text.length > 60 ? `${lesson.text.slice(0, 60)}…` : lesson.text;
+  const kind = lesson.kind.charAt(0).toUpperCase() + lesson.kind.slice(1);
+  return `${kind} lesson "${text}"`;
+}
+
 /** Opt-in team sharing: choose items, review the exact file text and every flag, then share. */
 export function MemoryShare({
   view,
@@ -32,7 +53,11 @@ export function MemoryShare({
   busy: boolean;
 }) {
   const id = useId();
-  const [terms, setTerms] = useState(view.privateTerms.join("\n"));
+  // Undefined while the developer has not edited, so saved terms changed elsewhere show.
+  const [draft, setDraft] = useState<string>();
+  const saved = view.privateTerms.join("\n");
+  const terms = draft ?? saved;
+  const unsaved = termList(terms).join("\n") !== termList(saved).join("\n");
   const [sections, setSections] = useState<Set<BriefSection>>(new Set());
   const [lessons, setLessons] = useState<Set<string>>(new Set());
   const [shown, setShown] = useState<{
@@ -135,8 +160,17 @@ export function MemoryShare({
             id={`${id}-terms`}
             rows={3}
             value={terms}
-            onChange={(event) => setTerms(event.currentTarget.value)}
+            aria-describedby={unsaved ? `${id}-unsaved` : undefined}
+            onChange={(event) => {
+              reset();
+              setDraft(event.currentTarget.value);
+            }}
           />
+          {unsaved && (
+            <p id={`${id}-unsaved`} className="memory-muted">
+              Save private terms before previewing.
+            </p>
+          )}
           <div className="memory-actions">
             <button
               className="quiet-button"
@@ -144,19 +178,16 @@ export function MemoryShare({
               disabled={busy}
               onClick={() => {
                 reset();
+                const sent = terms;
                 void act(
                   view.memoryId,
                   (expected) =>
-                    memory.privateTerms(
-                      workspaceId,
-                      expected,
-                      terms
-                        .split("\n")
-                        .map((term) => term.trim())
-                        .filter(Boolean),
-                    ),
+                    memory.privateTerms(workspaceId, expected, termList(sent)),
                   "Private terms saved.",
-                );
+                ).then((ok) => {
+                  // Show the saved list, unless the developer kept typing.
+                  if (ok) setDraft((now) => (now === sent ? undefined : now));
+                });
               }}
             >
               Save private terms
@@ -199,7 +230,7 @@ export function MemoryShare({
             <button
               className="quiet-button"
               type="button"
-              disabled={busy || sections.size + lessons.size === 0}
+              disabled={busy || unsaved || sections.size + lessons.size === 0}
               onClick={() => void showPreview()}
             >
               Preview…
@@ -231,13 +262,13 @@ export function MemoryShare({
                           )
                         }
                       />{" "}
-                      {`Keep: ${kindWords[flag.kind]} "${flag.matched}" in ${flag.item}`}
+                      {`Keep: ${kindWords[flag.kind]} "${flag.matched}" in ${place(flag.item, view)}`}
                     </label>
                   </li>
                 ))}
               </ul>
               <p className="memory-muted">
-                Uncheck the item above to remove it, or keep it.
+                Keep each flag, or deselect or edit the item and preview again.
               </p>
             </>
           )}
@@ -246,7 +277,9 @@ export function MemoryShare({
               className="quiet-button"
               type="button"
               disabled={
-                busy || preview.flags.some((flag) => !kept.has(flag.key))
+                busy ||
+                unsaved ||
+                preview.flags.some((flag) => !kept.has(flag.key))
               }
               onClick={() => void share(shown)}
             >

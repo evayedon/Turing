@@ -1686,27 +1686,34 @@ a filter, a review of the exact text and a native confirmation.
   preview and the share both refuse while sharing is off.
 - **Filter** (`memory/share/filter.rs`, `scan`, `SensitiveKind`). It scans the
   text that would be shared, whitespace token by whitespace token, after
-  stripping surrounding quotes and brackets and one trailing `.` or `:`.
+  stripping surrounding quotes and brackets and one trailing `.` or `:`. A
+  token holding `=` is also checked from after its last `=`, so
+  `--config=/abs/path`, `HOME=/abs` and `host=10.0.0.5` are found
+  (`scan_token`).
   Findings are deduplicated by kind and text. Credentials come first (the
   memory credential check from `memory/model.rs`, `credential_tokens`), then
   per-token findings in text order, then private terms (case-insensitive
   substring). The per-token kinds are:
   - an IP address, with a `[...]` or `:port` removed, except loopback and the
     unspecified address (`ip_of`);
-  - a URL, reported as its host, except `localhost`;
+  - a URL, reported as its host, except `localhost` and names under it; a
+    host that is an IP address is reported as an IP address, except
+    loopback and the unspecified address. A `file://` URL is checked as a
+    path instead;
   - a path: `~/...`, a UNC path, a drive path such as `C:\` or `C:/`, or a
     rooted path with at least two components (`is_path`). Every such absolute
     path is flagged, not only those inside the workspace. A one-component
     root path such as `/etc` is not (test `windows_and_home_paths`);
-  - an email address (`is_email`);
-  - a hostname whose last label is in a fixed list of 32 TLDs such as `com`,
-    `dev`, `internal`, `local`, `corp` and `lan` (`TLDS`, `is_host`).
+  - an email address, with a leading `mailto:` removed (`is_email`);
+  - a hostname, with a trailing `:port` removed (`strip_port`), whose last
+    label is in a fixed list of 32 TLDs such as `com`, `dev`, `internal`,
+    `local`, `corp` and `lan` (`TLDS`, `is_host`). A last label of
+    `localhost`, as in `api.localhost`, is never a hostname (`is_localhost`).
 
-  Known limits: matching is per whole token, so `--dir=/abs/path` and
-  `host:port` are not recognised. A URL whose host is an IP address, even
-  `http://127.0.0.1:8080`, is reported as a hostname, because the loopback
-  exclusion applies only to bare IP tokens. The filter is a heuristic and
-  cannot find a secret written as plain prose.
+  Known limits: a token is split only at its last `=`, so other separators
+  such as `,` or `;` inside a token hide what follows. A host with a TLD
+  outside the list, or a non-ASCII name, is not flagged. The filter is a
+  heuristic and cannot find a secret written as plain prose.
 
 - **Selection and flags** (`memory/share.rs`, `render`, `flags`). The developer
   selects brief sections and active lessons (`ShareSelection`); an unknown or
@@ -1770,8 +1777,14 @@ memory`, a `## Brief` part with one `### <Section>` per section and a
 - **UI** (`apps/desktop/src/memory/MemoryShare.tsx`). The "Share with team"
   switch, private-terms editor, section and lesson checkboxes and a Preview
   button come first. The preview shows the exact file text, then one "Keep"
-  checkbox per flag. Share stays disabled until every flag is kept. Any change
-  to the selection, the switch or the terms discards the preview, and a late
+  checkbox per flag, naming where it was found: the section, or the lesson's
+  kind and the start of its text. Share stays disabled until every flag is
+  kept. The preview and share use the saved private terms only: while the
+  editor differs from them (compared as trimmed, non-empty lines), Preview and
+  Share are disabled and "Save private terms before previewing." is shown. The
+  editor shows the saved terms again whenever they change and it has no
+  unsaved edits. Any change to the selection, the switch or the terms
+  (including typing in the editor) discards the preview, and a late
   preview response for an older selection is dropped (the `request` counter).
   The preview and share use a snapshot of the selection that was previewed.
 
@@ -1838,10 +1851,12 @@ is never sent under the new ID. Every panel write names the memory its editor or
 button was rendered for, and history is read for a named memory ID, re-checked
 under the guard; a rebind is a conflict, which reloads and clears the history.
 
-The 21 `memory_*` commands (state, attach, brief save, lesson save and delete,
-proposal approve and dismiss, history, restore, propose conventions, import
-scan, import, import pick, export preview, export, draft brief, feedback, learning, evidence, unbind and
-clear) all resolve the workspace through Rust's workspace authorization; a
+The 30 `memory_*` commands (state, learning, sharing, private terms,
+evidence, feedback, attach, brief save, lesson save and delete, proposal
+approve and dismiss, history, restore, propose conventions, unbind, clear,
+import scan, import, import pick, export preview, export, share preview,
+share, draft brief, measure candidates, measure start, measure stop, reports
+and report) all resolve the workspace through Rust's workspace authorization; a
 frontend workspace ID alone grants nothing.
 
 Known limits:

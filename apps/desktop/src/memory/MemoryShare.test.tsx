@@ -49,8 +49,8 @@ const preview: SharePreview = {
   version: 1,
   replaces: false,
   flags: [
-    { key: "k1", item: "purpose", kind: "email", matched: "me@x.io" },
-    { key: "k2", item: "lesson l1", kind: "path", matched: "/home/a" },
+    { key: "k1", item: "section:purpose", kind: "email", matched: "me@x.io" },
+    { key: "k2", item: "lesson:l1", kind: "path", matched: "/home/a" },
   ],
 };
 
@@ -97,8 +97,10 @@ it("previews the exact text and lists flags", async () => {
   });
   const pre = screen.getByLabelText("Exact file content");
   expect(pre.textContent).toBe(preview.text);
-  expect(screen.getByText(/Email "me@x.io" in purpose/)).toBeTruthy();
-  expect(screen.getByText(/Absolute path "\/home\/a"/)).toBeTruthy();
+  expect(screen.getByText(/Email "me@x.io" in Purpose$/)).toBeTruthy();
+  expect(
+    screen.getByText(/Absolute path "\/home\/a" in Rule lesson "Use pnpm"$/),
+  ).toBeTruthy();
 });
 
 it("share is disabled until every flag is kept", async () => {
@@ -177,4 +179,72 @@ it("shares the selection the preview was computed from", async () => {
     sections: ["purpose"],
     lessons: [],
   });
+});
+
+it("names a long or missing lesson readably", async () => {
+  ipc.state.mockResolvedValue({
+    ...view,
+    lessons: [{ ...lesson, text: "x".repeat(80) }],
+  });
+  ipc.sharePreview.mockResolvedValue({
+    ...preview,
+    flags: [
+      { key: "k2", item: "lesson:l1", kind: "path", matched: "/home/a" },
+      { key: "k3", item: "lesson:gone", kind: "path", matched: "/home/b" },
+    ],
+  });
+  await choose();
+  await userEvent.click(screen.getByRole("button", { name: "Preview…" }));
+  expect(
+    screen.getByText(
+      `Keep: Absolute path "/home/a" in Rule lesson "${"x".repeat(60)}…"`,
+    ),
+  ).toBeTruthy();
+  expect(screen.getByText(/"\/home\/b" in a lesson$/)).toBeTruthy();
+});
+
+it("typing a private term after a preview clears it", async () => {
+  ipc.sharePreview.mockResolvedValue(preview);
+  await choose();
+  await userEvent.click(screen.getByRole("button", { name: "Preview…" }));
+  await userEvent.type(
+    screen.getByLabelText("Private terms (one per line)"),
+    "Zephyr",
+  );
+  expect(screen.queryByLabelText("Exact file content")).toBeNull();
+});
+
+it("blocks preview until private terms are saved", async () => {
+  ipc.privateTerms.mockResolvedValue({ ...view, privateTerms: ["Zephyr"] });
+  await choose();
+  const terms = screen.getByLabelText("Private terms (one per line)");
+  const button = () =>
+    screen.getByRole("button", { name: "Preview…" }) as HTMLButtonElement;
+  await userEvent.type(terms, " Zephyr ");
+  expect(button().disabled).toBe(true);
+  expect(
+    screen.getByText("Save private terms before previewing."),
+  ).toBeTruthy();
+  await userEvent.click(
+    screen.getByRole("button", { name: "Save private terms" }),
+  );
+  expect(ipc.privateTerms).toHaveBeenCalledWith("w", expect.anything(), [
+    "Zephyr",
+  ]);
+  expect(await screen.findByText("Private terms saved.")).toBeTruthy();
+  expect(button().disabled).toBe(false);
+  expect(
+    screen.queryByText("Save private terms before previewing."),
+  ).toBeNull();
+  expect((terms as HTMLTextAreaElement).value).toBe("Zephyr");
+});
+
+it("shows saved private terms that change elsewhere", async () => {
+  ipc.sharing.mockResolvedValue({ ...view, privateTerms: ["Acme"] });
+  await open();
+  // Any act that returns a new view stands in for a change made elsewhere.
+  await userEvent.click(
+    screen.getByRole("checkbox", { name: /Share with team/ }),
+  );
+  expect(await screen.findByDisplayValue("Acme")).toBeTruthy();
 });
