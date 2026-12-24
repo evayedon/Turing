@@ -22,6 +22,7 @@ const messages = {
   PROVIDER_UNAVAILABLE: "OpenRouter is unavailable. Try again later.",
   PROVIDER_NO_PRIVATE_ROUTE:
     "No privacy-compliant OpenRouter provider was available for this model (providers that store or train on data are excluded). Try again later or use the local model.",
+  PROVIDER_REFUSED: "The model declined this request.",
   SELECTION_UNAVAILABLE: "Ask could not read the selected file.",
   SELECTION_STALE:
     "The selected file changed since you selected it. Select the lines again.",

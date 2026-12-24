@@ -1,3 +1,4 @@
+pub mod anthropic;
 pub mod cloud;
 
 use crate::{
@@ -113,6 +114,7 @@ pub enum Error {
     ProviderRateLimited,
     ProviderUnavailable,
     ProviderNoPrivateRoute,
+    ProviderRefused,
     SelectionUnavailable,
     SelectionStale,
     SelectionInvalid,
@@ -737,25 +739,34 @@ pub(crate) async fn infer_messages(
             None
         }
         Target::Cloud(model) => {
-            body["model"] = serde_json::json!(model.api_model);
-            body["max_completion_tokens"] = serde_json::json!(model.output_tokens(max_tokens));
-            body["store"] = serde_json::json!(false);
-            body["stream_options"] = serde_json::json!({"include_usage": true});
             match model.provider {
-                // Route only to OpenRouter providers that neither store nor train on prompts.
-                cloud::Provider::OpenRouter => {
-                    body["provider"] = serde_json::json!({"data_collection": "deny"});
+                cloud::Provider::Anthropic => {
+                    body = anthropic::body(
+                        model,
+                        &messages,
+                        None,
+                        model.output_tokens(max_tokens),
+                        false,
+                    )?;
                 }
-                cloud::Provider::OpenAi => {
-                    body["reasoning_effort"] = serde_json::json!(model.effort(false));
+                provider => {
+                    body["model"] = serde_json::json!(model.api_model);
+                    body["max_completion_tokens"] =
+                        serde_json::json!(model.output_tokens(max_tokens));
+                    body["store"] = serde_json::json!(false);
+                    body["stream_options"] = serde_json::json!({"include_usage": true});
+                    if provider == cloud::Provider::OpenRouter {
+                        // Route only to OpenRouter providers that neither store nor train on prompts.
+                        body["provider"] = serde_json::json!({"data_collection": "deny"});
+                    } else {
+                        body["reasoning_effort"] = serde_json::json!(model.effort(false));
+                    }
                 }
-                // Task 2 adds the Messages-format body.
-                cloud::Provider::Anthropic => return Err(Error::ModelUnavailable),
             }
             Some(model.provider)
         }
     };
-    let mut response = request
+    let response = request
         .body(body.to_string())
         .send()
         .await
@@ -771,7 +782,44 @@ pub(crate) async fn infer_messages(
     if !response.status().is_success() {
         return Err(response_error(response.status(), provider));
     }
+    if provider == Some(cloud::Provider::Anthropic) {
+        return Ok(Some(anthropic::read_stream(response, emit).await?.usage));
+    }
     let mut usage = None;
+    let finished = read_sse(response, |data| {
+        if data == b"[DONE]" {
+            return Ok(true);
+        }
+        let frame: Frame = serde_json::from_slice(data).map_err(|_| Error::InferenceFailed)?;
+        if frame.usage.is_some() {
+            usage = frame.usage;
+        }
+        if let Some(text) = frame
+            .choices
+            .into_iter()
+            .next()
+            .and_then(|choice| choice.delta.content)
+        {
+            if !text.is_empty() {
+                emit(text)?;
+            }
+        }
+        Ok(false)
+    })
+    .await?;
+    if finished {
+        Ok(usage)
+    } else {
+        Err(Error::InferenceFailed)
+    }
+}
+
+/// Feeds each `data:` line of an SSE response to `on_data` (true ends the stream).
+/// Returns whether `on_data` ended it; capped at 1 MiB total and 64 KiB per line.
+pub(crate) async fn read_sse(
+    mut response: reqwest::Response,
+    mut on_data: impl FnMut(&[u8]) -> Result<bool, Error>,
+) -> Result<bool, Error> {
     let mut line = Vec::new();
     let mut received = 0usize;
     while let Some(chunk) = response.chunk().await.map_err(|_| Error::InferenceFailed)? {
@@ -788,30 +836,14 @@ pub(crate) async fn infer_messages(
                 continue;
             }
             if let Some(data) = line.strip_prefix(b"data:") {
-                let data = data.trim_ascii();
-                if data == b"[DONE]" {
-                    return Ok(usage);
-                }
-                let frame: Frame =
-                    serde_json::from_slice(data).map_err(|_| Error::InferenceFailed)?;
-                if frame.usage.is_some() {
-                    usage = frame.usage;
-                }
-                if let Some(text) = frame
-                    .choices
-                    .into_iter()
-                    .next()
-                    .and_then(|choice| choice.delta.content)
-                {
-                    if !text.is_empty() {
-                        emit(text)?;
-                    }
+                if on_data(data.trim_ascii())? {
+                    return Ok(true);
                 }
             }
             line.clear();
         }
     }
-    Err(Error::InferenceFailed)
+    Ok(false)
 }
 
 pub(crate) fn inference_client(cloud: bool) -> Result<reqwest::Client, reqwest::Error> {

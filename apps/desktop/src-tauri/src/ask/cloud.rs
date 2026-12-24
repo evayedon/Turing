@@ -99,13 +99,24 @@ impl CloudModel {
     }
 }
 
-// Task 2 adds the two Anthropic rows.
-pub static MODELS: [CloudModel; 2] = [
+pub static MODELS: [CloudModel; 4] = [
     CloudModel {
         id: "openrouter-qwen3-coder",
         provider: Provider::OpenRouter,
         api_model: "qwen/qwen3-coder",
         label: "Qwen3-Coder via OpenRouter",
+    },
+    CloudModel {
+        id: "anthropic-claude-opus-5-5",
+        provider: Provider::Anthropic,
+        api_model: "claude-opus-5-5",
+        label: "Claude Opus 5.5",
+    },
+    CloudModel {
+        id: "anthropic-claude-fable-5-2",
+        provider: Provider::Anthropic,
+        api_model: "claude-fable-5-2",
+        label: "Claude Fable 5.2",
     },
     CloudModel {
         id: "openai-gpt-6-3-astra",
@@ -162,15 +173,22 @@ pub(crate) fn request(
     client: &reqwest::Client,
     model: &CloudModel,
 ) -> Result<reqwest::RequestBuilder, Error> {
-    let auth = match model.provider {
-        Provider::OpenRouter | Provider::OpenAi => authorization(model.provider)?,
-        // Task 2 adds the Anthropic headers.
-        Provider::Anthropic => return Err(Error::ModelUnavailable),
-    };
-    Ok(client
+    let post = client
         .post(model.provider.endpoint())
-        .header(reqwest::header::AUTHORIZATION, auth)
-        .header("content-type", "application/json"))
+        .header("content-type", "application/json");
+    Ok(match model.provider {
+        Provider::OpenRouter | Provider::OpenAi => post.header(
+            reqwest::header::AUTHORIZATION,
+            authorization(model.provider)?,
+        ),
+        Provider::Anthropic => {
+            let mut key = HeaderValue::from_str(&key(Provider::Anthropic)?)
+                .map_err(|_| Error::InvalidCloudKey)?;
+            key.set_sensitive(true);
+            post.header("x-api-key", key)
+                .header("anthropic-version", "2026-10-21")
+        }
+    })
 }
 
 #[derive(Deserialize)]
@@ -401,6 +419,14 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), MODELS.len());
+        let mut apis: Vec<_> = MODELS.iter().map(|m| m.api_model).collect();
+        apis.sort_unstable();
+        apis.dedup();
+        assert_eq!(
+            apis.len(),
+            MODELS.len(),
+            "by_api_model needs unique api_model"
+        );
         assert_eq!(
             model("openai-gpt-6-3-astra").unwrap().api_model,
             "gpt-6.3-astra"
@@ -428,6 +454,48 @@ mod tests {
             assert_eq!(built.headers().get_all("content-type").iter().count(), 1);
         }
         TEST_KEY.with(|k| *k.borrow_mut() = None);
+    }
+
+    #[test]
+    fn anthropic_sends_x_api_key_and_version_only() {
+        TEST_KEY.with(|k| *k.borrow_mut() = Some("sk-ant-test".into()));
+        let built = request(
+            &reqwest::Client::new(),
+            model("anthropic-claude-opus-5-5").unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        TEST_KEY.with(|k| *k.borrow_mut() = None);
+        assert_eq!(built.url().host_str(), Some("api.anthropic.com"));
+        let key = built.headers().get("x-api-key").unwrap();
+        assert_eq!(key, "sk-ant-test");
+        assert!(key.is_sensitive());
+        assert_eq!(
+            built.headers().get("anthropic-version").unwrap(),
+            "2026-10-21"
+        );
+        assert!(built.headers().get("authorization").is_none());
+        assert_eq!(built.headers().get_all("content-type").iter().count(), 1);
+    }
+
+    #[test]
+    fn fable_consent_states_thirty_day_retention() {
+        let retention = "Anthropic retains requests to Claude Fable 5.2 for 30 days.";
+        assert!(model("anthropic-claude-fable-5-2")
+            .unwrap()
+            .notice()
+            .contains(retention));
+        assert!(!model("anthropic-claude-opus-5-5")
+            .unwrap()
+            .notice()
+            .contains(retention));
+        for id in ["anthropic-claude-opus-5-5", "anthropic-claude-fable-5-2"] {
+            let m = model(id).unwrap();
+            let text = review(m, "Why?", None, None, &[], 10);
+            assert!(text.contains(&format!("Anthropic ({})", m.label)));
+            assert!(text.contains(m.notice()));
+        }
     }
 
     #[test]

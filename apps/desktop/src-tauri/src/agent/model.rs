@@ -266,6 +266,21 @@ mod tests {
     }
 
     #[test]
+    fn the_agent_and_measure_refuse_anthropic_models_until_tool_support() {
+        for id in ["anthropic-claude-opus-5-5", "anthropic-claude-fable-5-2"] {
+            let m = ask::cloud::model(id).unwrap();
+            assert!(matches!(
+                Endpoint::cloud(m),
+                Err(AgentError::InvalidRequest)
+            ));
+            assert!(matches!(
+                super::super::service::select_model(id, "127.0.0.1:8080", None),
+                Err(AgentError::InvalidRequest)
+            ));
+        }
+    }
+
+    #[test]
     fn sends_tools_and_privacy_routing_to_openrouter() {
         let (result, request) = exchange(
             true,
