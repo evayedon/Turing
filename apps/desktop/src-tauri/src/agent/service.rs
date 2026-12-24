@@ -399,16 +399,19 @@ pub(crate) fn select_model(
     local_server: &str,
     local_model: Option<String>,
 ) -> Result<(Endpoint, Option<CloudScope>), AgentError> {
-    match model_id {
-        crate::ask::cloud::ID => Ok((
-            Endpoint::cloud()?,
+    if let Some(m) = crate::ask::cloud::model(model_id) {
+        return Ok((
+            Endpoint::cloud(m)?,
             Some(CloudScope {
-                model: crate::ask::cloud::MODEL,
-                provider: "OpenRouter",
+                model: m.api_model,
+                provider: m.provider.name(),
+                notice: m.notice(),
                 max_calls: Limits::MAX.model_calls,
                 max_tokens: Limits::MAX.total_tokens,
             }),
-        )),
+        ));
+    }
+    match model_id {
         "llama.cpp" => Ok((Endpoint::local(local_server, local_model)?, None)),
         _ => Err(AgentError::InvalidRequest),
     }

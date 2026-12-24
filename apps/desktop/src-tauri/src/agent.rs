@@ -182,6 +182,7 @@ pub(crate) struct SandboxView {
 pub(crate) struct CloudScope {
     pub model: &'static str,
     pub provider: &'static str,
+    pub notice: &'static str,
     pub max_calls: u32,
     pub max_tokens: u64,
 }

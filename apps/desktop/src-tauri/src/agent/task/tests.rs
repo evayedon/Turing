@@ -506,6 +506,7 @@ fn declining_cloud_scope_sends_nothing() {
     let scope = CloudScope {
         model: "qwen/qwen3-coder",
         provider: "OpenRouter",
+        notice: "n",
         max_calls: 5,
         max_tokens: 10_000,
     };
@@ -2298,6 +2299,7 @@ fn a_cloud_task_lists_memory_in_its_consent_and_sends_no_followup() {
     let scope = CloudScope {
         model: "qwen/qwen3-coder",
         provider: "OpenRouter",
+        notice: "n",
         max_calls: 30,
         max_tokens: 400_000,
     };

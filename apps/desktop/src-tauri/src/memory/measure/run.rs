@@ -331,6 +331,7 @@ mod tests {
             Some(&crate::agent::CloudScope {
                 model: "m",
                 provider: "p",
+                notice: "n",
                 max_calls: 1,
                 max_tokens: 1
             }),

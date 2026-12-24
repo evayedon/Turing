@@ -1,34 +1,176 @@
 use super::{prompt, Error, Event, Passage};
 use crate::memory::MemorySection;
 use reqwest::header::HeaderValue;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::{ipc::Channel, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-
-pub(crate) const MODEL: &str = "qwen/qwen3-coder";
-pub(crate) const ID: &str = "openrouter-qwen3-coder";
-pub(crate) const ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
 
 // The native review lists every shared file range; the payload carries those lines.
 const CLOUD_BYTES: usize = 24 * 1024;
 const REVIEW_TEXT_CHARS: usize = 600;
 pub(crate) const SERVICE: &str = "dev.turingcore.ide";
-const ACCOUNT: &str = "ask-openrouter";
 
-fn entry() -> Result<keyring::Entry, Error> {
-    keyring::Entry::new(SERVICE, ACCOUNT).map_err(|_| Error::CredentialStore)
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Provider {
+    OpenRouter,
+    Anthropic,
+    OpenAi,
 }
 
-pub(crate) fn authorization() -> Result<HeaderValue, Error> {
-    let key = match entry()?.get_password() {
-        Ok(key) => key,
-        Err(keyring::Error::NoEntry) => return Err(Error::CloudKeyRequired),
-        Err(_) => return Err(Error::CredentialStore),
-    };
-    let mut value =
-        HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| Error::InvalidCloudKey)?;
+impl Provider {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "OpenRouter",
+            Self::Anthropic => "Anthropic",
+            Self::OpenAi => "OpenAI",
+        }
+    }
+
+    pub fn endpoint(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "https://openrouter.ai/api/v1/chat/completions",
+            Self::Anthropic => "https://api.anthropic.com/v1/messages",
+            Self::OpenAi => "https://api.openai.com/v1/chat/completions",
+        }
+    }
+
+    fn account(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "ask-openrouter",
+            Self::Anthropic => "ask-anthropic",
+            Self::OpenAi => "ask-openai",
+        }
+    }
+}
+
+pub struct CloudModel {
+    pub id: &'static str,
+    pub provider: Provider,
+    pub api_model: &'static str,
+    pub label: &'static str,
+}
+
+impl CloudModel {
+    fn openrouter(&self) -> bool {
+        self.provider == Provider::OpenRouter
+    }
+
+    pub fn output_tokens(&self, requested: u32) -> u32 {
+        if self.openrouter() {
+            requested
+        } else {
+            requested.max(8192)
+        }
+    }
+
+    pub fn agent_output_tokens(&self) -> u32 {
+        if self.openrouter() {
+            4096
+        } else {
+            32000
+        }
+    }
+
+    pub fn effort(&self, agent: bool) -> Option<&'static str> {
+        match (self.openrouter(), agent) {
+            (true, _) => None,
+            (false, true) => Some("high"),
+            (false, false) => Some("medium"),
+        }
+    }
+
+    pub fn notice(&self) -> &'static str {
+        match (self.provider, self.api_model) {
+            (Provider::OpenRouter, _) => "Providers that store or train on request data are excluded.",
+            (Provider::Anthropic, "claude-fable-5-2") => "Anthropic receives this request under its API data policy. Anthropic retains requests to Claude Fable 5.2 for 30 days.",
+            (Provider::Anthropic, _) => "Anthropic receives this request under its API data policy.",
+            (Provider::OpenAi, _) => "OpenAI receives this request under its API data policy. Turing asks it not to store the response (store: false).",
+        }
+    }
+
+    /// Who receives the request, as the consent text names it.
+    pub(crate) fn recipient(&self) -> String {
+        if self.openrouter() {
+            format!("OpenRouter ({}) and its hosting provider", self.api_model)
+        } else {
+            format!("{} ({})", self.provider.name(), self.label)
+        }
+    }
+}
+
+// Task 2 adds the two Anthropic rows.
+pub static MODELS: [CloudModel; 2] = [
+    CloudModel {
+        id: "openrouter-qwen3-coder",
+        provider: Provider::OpenRouter,
+        api_model: "qwen/qwen3-coder",
+        label: "Qwen3-Coder via OpenRouter",
+    },
+    CloudModel {
+        id: "openai-gpt-6-3-astra",
+        provider: Provider::OpenAi,
+        api_model: "gpt-6.3-astra",
+        label: "GPT-6.3 Astra",
+    },
+];
+
+pub fn model(id: &str) -> Option<&'static CloudModel> {
+    MODELS.iter().find(|m| m.id == id)
+}
+
+pub fn by_api_model(api: &str) -> Option<&'static CloudModel> {
+    MODELS.iter().find(|m| m.api_model == api)
+}
+
+/// What Auto routes to when the local model is down.
+pub(crate) fn auto() -> &'static CloudModel {
+    &MODELS[0]
+}
+
+fn entry(provider: Provider) -> Result<keyring::Entry, Error> {
+    keyring::Entry::new(SERVICE, provider.account()).map_err(|_| Error::CredentialStore)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Stands in for the keychain; set per test thread, never reachable from commands.
+    pub(crate) static TEST_KEY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn key(provider: Provider) -> Result<String, Error> {
+    #[cfg(test)]
+    if let Some(key) = TEST_KEY.with(|k| k.borrow().clone()) {
+        return Ok(key);
+    }
+    match entry(provider)?.get_password() {
+        Ok(key) => Ok(key),
+        Err(keyring::Error::NoEntry) => Err(Error::CloudKeyRequired),
+        Err(_) => Err(Error::CredentialStore),
+    }
+}
+
+pub(crate) fn authorization(provider: Provider) -> Result<HeaderValue, Error> {
+    let mut value = HeaderValue::from_str(&format!("Bearer {}", key(provider)?))
+        .map_err(|_| Error::InvalidCloudKey)?;
     value.set_sensitive(true);
     Ok(value)
+}
+
+/// A POST to the model's endpoint carrying only its own provider's key header.
+pub(crate) fn request(
+    client: &reqwest::Client,
+    model: &CloudModel,
+) -> Result<reqwest::RequestBuilder, Error> {
+    let auth = match model.provider {
+        Provider::OpenRouter | Provider::OpenAi => authorization(model.provider)?,
+        // Task 2 adds the Anthropic headers.
+        Provider::Anthropic => return Err(Error::ModelUnavailable),
+    };
+    Ok(client
+        .post(model.provider.endpoint())
+        .header(reqwest::header::AUTHORIZATION, auth)
+        .header("content-type", "application/json"))
 }
 
 #[derive(Deserialize)]
@@ -42,11 +184,12 @@ pub enum CredentialAction {
 #[tauri::command]
 pub async fn ask_cloud_credential(
     window: WebviewWindow,
+    provider: Provider,
     action: CredentialAction,
 ) -> Result<bool, Error> {
     crate::windows::workbench(&window).map_err(|_| Error::WorkspaceDenied)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let entry = entry()?;
+        let entry = entry(provider)?;
         match action {
             CredentialAction::Status => match entry.get_password() {
                 Ok(_) => Ok(true),
@@ -98,9 +241,11 @@ pub(super) fn prepare(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn approve(
     window: &WebviewWindow,
     events: &Channel<Event>,
+    model: &CloudModel,
     payload: String,
     bytes: usize,
     review: String,
@@ -112,7 +257,7 @@ pub(super) async fn approve(
         .map_err(|_| Error::Cancelled)?;
     approve_review(
         window,
-        "Send this Ask request to OpenRouter?",
+        format!("Send this Ask request to {}?", model.provider.name()),
         payload,
         review,
         check,
@@ -123,7 +268,7 @@ pub(super) async fn approve(
 /// The native per-request consent dialog; returns `payload` only if the developer agrees.
 pub(crate) async fn approve_review(
     window: &WebviewWindow,
-    title: &'static str,
+    title: String,
     payload: String,
     review: String,
     check: &impl Fn() -> Result<(), Error>,
@@ -134,7 +279,7 @@ pub(crate) async fn approve_review(
             window
                 .dialog()
                 .message(preview)
-                .title(title)
+                .title(&title)
                 .parent(&window)
                 .kind(MessageDialogKind::Warning)
                 .buttons(MessageDialogButtons::OkCancelCustom(
@@ -165,6 +310,7 @@ fn approval_event(passages: &[Passage], bytes: usize) -> Event {
 }
 
 pub(super) fn review(
+    model: &CloudModel,
     question: &str,
     conventions: Option<&str>,
     memory: Option<&MemorySection>,
@@ -179,7 +325,9 @@ pub(super) fn review(
         dialog_text(&clipped)
     };
     let mut review = format!(
-        "OpenRouter ({MODEL}) and its hosting provider will receive the question, the full text of the workspace lines listed below, any saved conventions and any project memory. Providers that store or train on request data are excluded. This approval applies to one request ({} KB, ≈{} input tokens (estimate)).\n\nQuestion: {}",
+        "{} will receive the question, the full text of the workspace lines listed below, any saved conventions and any project memory. {} This approval applies to one request ({} KB, ≈{} input tokens (estimate)).\n\nQuestion: {}",
+        model.recipient(),
+        model.notice(),
         bytes.div_ceil(1024),
         estimated_tokens(bytes),
         clip(question)
@@ -248,6 +396,54 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn table_ids_are_unique_and_lookup_refuses_unknown() {
+        let mut ids: Vec<_> = MODELS.iter().map(|m| m.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), MODELS.len());
+        assert_eq!(
+            model("openai-gpt-6-3-astra").unwrap().api_model,
+            "gpt-6.3-astra"
+        );
+        assert!(model("gpt-6.3-astra").is_none());
+        assert!(model("").is_none());
+    }
+
+    #[test]
+    fn each_provider_sends_only_its_own_key_header() {
+        TEST_KEY.with(|k| *k.borrow_mut() = Some("test-key".into()));
+        let client = reqwest::Client::new();
+        for (id, host) in [
+            ("openrouter-qwen3-coder", "openrouter.ai"),
+            ("openai-gpt-6-3-astra", "api.openai.com"),
+        ] {
+            let built = request(&client, model(id).unwrap())
+                .unwrap()
+                .build()
+                .unwrap();
+            assert_eq!(built.url().host_str(), Some(host));
+            let auth = built.headers().get("authorization").unwrap();
+            assert!(auth.is_sensitive());
+            assert!(built.headers().get("x-api-key").is_none());
+            assert_eq!(built.headers().get_all("content-type").iter().count(), 1);
+        }
+        TEST_KEY.with(|k| *k.borrow_mut() = None);
+    }
+
+    #[test]
+    fn consent_names_provider_model_and_notice() {
+        let openai = model("openai-gpt-6-3-astra").unwrap();
+        let text = review(openai, "Why?", None, None, &[], 10);
+        assert!(text.contains("OpenAI (GPT-6.3 Astra)"));
+        assert!(text.contains(openai.notice()));
+        assert!(!text.contains("hosting provider"));
+        assert_eq!(
+            review(auto(), "Why?", None, None, &[], 10),
+            "OpenRouter (qwen/qwen3-coder) and its hosting provider will receive the question, the full text of the workspace lines listed below, any saved conventions and any project memory. Providers that store or train on request data are excluded. This approval applies to one request (1 KB, ≈3 input tokens (estimate)).\n\nQuestion: Why?\n\nNo workspace lines are included."
+        );
+    }
+
+    #[test]
     fn renders_dialog_metacharacters_and_bidi_controls_as_literal_escapes() {
         assert_eq!(
             dialog_text("first 50% <tag> \u{202e}"),
@@ -291,7 +487,14 @@ mod tests {
         assert!(payload.len() <= CLOUD_BYTES);
         assert!(partial);
         assert_eq!(passages.len(), 3);
-        let review = review("50% <done>", Some("Tabs"), None, &passages, payload.len());
+        let review = review(
+            auto(),
+            "50% <done>",
+            Some("Tabs"),
+            None,
+            &passages,
+            payload.len(),
+        );
         assert!(review.contains("Question: 50\\u{25} \\u{3c}done\\u{3e}"));
         assert!(review.contains("Conventions: Tabs"));
         assert!(review.contains("Providers that store or train on request data are excluded."));
@@ -323,9 +526,8 @@ mod tests {
         assert!(partial);
         assert_eq!(passages[0].source.relative_path, "src/chosen.rs");
         assert!(payload.contains(r#"{"endLine":12,"file":"src/chosen.rs","id":1"#));
-        assert!(
-            review("Why?", None, None, &passages, payload.len()).contains("• src/chosen.rs:1–12")
-        );
+        assert!(review(auto(), "Why?", None, None, &passages, payload.len())
+            .contains("• src/chosen.rs:1–12"));
 
         // JSON escaping doubles quotes, so this 16 KiB selection cannot fit by itself.
         let mut passages = vec![passage("src/chosen.rs", "\"".repeat(16 * 1024))];
@@ -344,10 +546,10 @@ mod tests {
             brief_version: 2,
             lesson_ids: vec![uuid::Uuid::nil()],
         };
-        let review = review("Why?", None, Some(&section), &[], 10);
+        let review = review(auto(), "Why?", None, Some(&section), &[], 10);
         assert!(review.contains("Project memory (brief and 1 lessons): Project memory approved."));
         assert!(review.contains(r"Use 50\u{25} \u{3c}tabs\u{3e}."));
-        assert!(!super::review("Why?", None, None, &[], 1).contains("Project memory"));
+        assert!(!super::review(auto(), "Why?", None, None, &[], 1).contains("Project memory"));
     }
 
     #[test]

@@ -291,9 +291,8 @@ pub async fn ask_run(
         return Err(Error::InvalidLocalServer);
     }
     let cloud = match request.model_id.as_str() {
-        MODEL | AUTO => false,
-        cloud::ID => true,
-        _ => return Err(Error::ModelUnavailable),
+        MODEL | AUTO => None,
+        id => Some(cloud::model(id).ok_or(Error::ModelUnavailable)?),
     };
     let resources = workbench(&window).map_err(|_| Error::WorkspaceDenied)?;
     let registry = || {
@@ -333,7 +332,7 @@ pub async fn ask_run(
                     location: if cloud { "cloud" } else { "local" },
                 })
                 .map_err(|_| Error::Cancelled)?;
-            cloud
+            cloud.then(cloud::auto)
         } else {
             cloud
         };
@@ -395,10 +394,14 @@ pub async fn ask_run(
             .unzip()
         };
         let memory = memory.as_ref();
-        let (payload, model, authorization) = if cloud {
-            let authorization = tauri::async_runtime::spawn_blocking(cloud::authorization)
-                .await
-                .map_err(|_| Error::CredentialStore)??;
+        let client = inference_client(cloud.is_some()).map_err(|_| Error::InferenceFailed)?;
+        let (payload, target, outgoing) = if let Some(model) = cloud {
+            let outgoing = {
+                let client = client.clone();
+                tauri::async_runtime::spawn_blocking(move || cloud::request(&client, model))
+                    .await
+                    .map_err(|_| Error::CredentialStore)??
+            };
             let payload = cloud::prepare(
                 &request.question,
                 request.conventions.as_deref(),
@@ -408,18 +411,21 @@ pub async fn ask_run(
             )?;
             let bytes = payload.len() + memory.map_or(0, |m| m.text.len());
             let review = cloud::review(
+                model,
                 &request.question,
                 request.conventions.as_deref(),
                 memory,
                 &passages,
                 bytes,
             );
-            let payload =
-                cloud::approve(&window, &events, payload, bytes, review, &passages, &check).await?;
+            let payload = cloud::approve(
+                &window, &events, model, payload, bytes, review, &passages, &check,
+            )
+            .await?;
             events
                 .send(Event::CloudApproved)
                 .map_err(|_| Error::Cancelled)?;
-            (payload, Some(cloud::MODEL), Some(authorization))
+            (payload, Target::Cloud(model), outgoing)
         } else {
             (
                 prompt(
@@ -428,24 +434,14 @@ pub async fn ask_run(
                     &passages,
                     selected,
                 ),
-                local_model,
-                None,
+                Target::Local(local_model),
+                client.post(format!("{local}/v1/chat/completions")),
             )
         };
-        let client = inference_client(cloud).map_err(|_| Error::InferenceFailed)?;
-        let mut outgoing = client.post(if cloud {
-            cloud::ENDPOINT.to_owned()
-        } else {
-            format!("{local}/v1/chat/completions")
-        });
-        if let Some(auth) = authorization {
-            outgoing = outgoing.header(reqwest::header::AUTHORIZATION, auth);
-        }
         let usage = interruptible(
             infer(
                 outgoing,
-                cloud,
-                model,
+                target,
                 memory.map(|m| m.text.as_str()),
                 payload,
                 |text| {
@@ -486,8 +482,12 @@ pub async fn ask_run(
                     verification: serde_json::Value::Null,
                     lesson_ids: used.lesson_ids.clone(),
                     brief_version: used.brief_version,
-                    model: model.unwrap_or_default().into(),
-                    cloud,
+                    model: match target {
+                        Target::Cloud(model) => model.api_model,
+                        Target::Local(model) => model.unwrap_or_default(),
+                    }
+                    .into(),
+                    cloud: cloud.is_some(),
                     outcome: "Ask".into(),
                     correction: None,
                     vote: None,
@@ -694,16 +694,14 @@ pub(crate) fn request_messages(memory: Option<&str>, prompt: &str) -> Vec<serde_
 
 async fn infer(
     request: reqwest::RequestBuilder,
-    cloud: bool,
-    model: Option<&str>,
+    target: Target<'_>,
     memory: Option<&str>,
     prompt: String,
     emit: impl FnMut(String) -> Result<(), Error>,
 ) -> Result<Option<Usage>, Error> {
     infer_messages(
         request,
-        cloud,
-        model,
+        target,
         request_messages(memory, &prompt),
         512,
         emit,
@@ -711,35 +709,58 @@ async fn infer(
     .await
 }
 
+/// Where a completion goes: the local server (with its optional model name) or a cloud model.
+#[derive(Clone, Copy)]
+pub(crate) enum Target<'a> {
+    Local(Option<&'a str>),
+    Cloud(&'static cloud::CloudModel),
+}
+
 /// Streams one completion for `messages`, handing each text delta to `emit`.
 pub(crate) async fn infer_messages(
     request: reqwest::RequestBuilder,
-    cloud: bool,
-    model: Option<&str>,
+    target: Target<'_>,
     messages: Vec<serde_json::Value>,
     max_tokens: u32,
     mut emit: impl FnMut(String) -> Result<(), Error>,
 ) -> Result<Option<Usage>, Error> {
     let mut body = serde_json::json!({ "stream": true, "messages": messages });
-    if let Some(model) = model {
-        body["model"] = serde_json::json!(model);
-    }
-    if cloud {
-        body["max_completion_tokens"] = serde_json::json!(max_tokens);
-        body["store"] = serde_json::json!(false);
-        body["stream_options"] = serde_json::json!({"include_usage": true});
-        // Route only to OpenRouter providers that neither store nor train on prompts.
-        body["provider"] = serde_json::json!({"data_collection": "deny"});
-    } else {
-        body["max_tokens"] = serde_json::json!(max_tokens);
-    }
+    let mut request = request;
+    let provider = match target {
+        Target::Local(model) => {
+            if let Some(model) = model {
+                body["model"] = serde_json::json!(model);
+            }
+            body["max_tokens"] = serde_json::json!(max_tokens);
+            // Cloud requests get their content type from `cloud::request`.
+            request = request.header("content-type", "application/json");
+            None
+        }
+        Target::Cloud(model) => {
+            body["model"] = serde_json::json!(model.api_model);
+            body["max_completion_tokens"] = serde_json::json!(model.output_tokens(max_tokens));
+            body["store"] = serde_json::json!(false);
+            body["stream_options"] = serde_json::json!({"include_usage": true});
+            match model.provider {
+                // Route only to OpenRouter providers that neither store nor train on prompts.
+                cloud::Provider::OpenRouter => {
+                    body["provider"] = serde_json::json!({"data_collection": "deny"});
+                }
+                cloud::Provider::OpenAi => {
+                    body["reasoning_effort"] = serde_json::json!(model.effort(false));
+                }
+                // Task 2 adds the Messages-format body.
+                cloud::Provider::Anthropic => return Err(Error::ModelUnavailable),
+            }
+            Some(model.provider)
+        }
+    };
     let mut response = request
-        .header("content-type", "application/json")
         .body(body.to_string())
         .send()
         .await
         .map_err(|error| {
-            if error.is_connect() && cloud {
+            if error.is_connect() && provider.is_some() {
                 Error::ProviderUnavailable
             } else if error.is_connect() {
                 Error::ModelUnavailable
@@ -748,7 +769,7 @@ pub(crate) async fn infer_messages(
             }
         })?;
     if !response.status().is_success() {
-        return Err(response_error(response.status(), cloud));
+        return Err(response_error(response.status(), provider));
     }
     let mut usage = None;
     let mut line = Vec::new();
@@ -800,18 +821,21 @@ pub(crate) fn inference_client(cloud: bool) -> Result<reqwest::Client, reqwest::
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(if cloud { 600 } else { 120 }))
         .build()
 }
 
-pub(crate) fn response_error(status: reqwest::StatusCode, cloud: bool) -> Error {
-    match (cloud, status.as_u16()) {
-        (true, 401 | 403) => Error::ProviderUnauthorized,
+pub(crate) fn response_error(
+    status: reqwest::StatusCode,
+    provider: Option<cloud::Provider>,
+) -> Error {
+    match (provider, status.as_u16()) {
+        (Some(_), 401 | 403) => Error::ProviderUnauthorized,
         // OpenRouter answers 404 when no endpoint satisfies the data-collection policy.
-        (true, 404) => Error::ProviderNoPrivateRoute,
-        (true, 429) => Error::ProviderRateLimited,
-        (true, 500..=599) => Error::ProviderUnavailable,
-        (false, 503) => Error::ModelUnavailable,
+        (Some(cloud::Provider::OpenRouter), 404) => Error::ProviderNoPrivateRoute,
+        (Some(_), 429) => Error::ProviderRateLimited,
+        (Some(_), 500..=599) => Error::ProviderUnavailable,
+        (None, 503) => Error::ModelUnavailable,
         _ => Error::InferenceFailed,
     }
 }
@@ -1153,8 +1177,7 @@ mod tests {
             let mut received = Vec::new();
             infer(
                 client.post(&url),
-                false,
-                None,
+                Target::Local(None),
                 None,
                 "workspace question".into(),
                 |text| {
@@ -1175,8 +1198,7 @@ mod tests {
             let (url, server) = serve("data: [DONE]\n\n");
             infer(
                 client.post(&url),
-                false,
-                Some("llama3.2"),
+                Target::Local(Some("llama3.2")),
                 None,
                 "q".into(),
                 |_| Ok(()),
@@ -1193,8 +1215,7 @@ mod tests {
             assert_eq!(
                 infer(
                     client.post(&url),
-                    false,
-                    None,
+                    Target::Local(None),
                     None,
                     "question".into(),
                     |_| Ok(())
@@ -1218,8 +1239,7 @@ mod tests {
             let mut answer = String::new();
             let usage = infer(
                 client.post(url),
-                true,
-                Some(cloud::MODEL),
+                Target::Cloud(cloud::auto()),
                 None,
                 "approved payload".into(),
                 |text| {
@@ -1240,23 +1260,61 @@ mod tests {
             );
             let body: serde_json::Value = serde_json::from_str(&server.join().unwrap()).unwrap();
             assert_eq!(body["messages"][1]["content"], "approved payload");
-            assert_eq!(body["model"], cloud::MODEL);
+            assert_eq!(body["model"], "qwen/qwen3-coder");
+            assert_eq!(body["max_completion_tokens"], 512);
+            assert!(body.get("reasoning_effort").is_none());
             assert_eq!(body["store"], false);
             assert_eq!(body["stream_options"]["include_usage"], true);
             assert_eq!(body["provider"]["data_collection"], "deny");
-            assert_eq!(
-                response_error(reqwest::StatusCode::TOO_MANY_REQUESTS, true),
-                Error::ProviderRateLimited,
-            );
-            assert_eq!(
-                response_error(reqwest::StatusCode::NOT_FOUND, true),
-                Error::ProviderNoPrivateRoute,
-            );
-            assert_eq!(
-                response_error(reqwest::StatusCode::NOT_FOUND, false),
-                Error::InferenceFailed,
-            );
         });
+    }
+
+    #[test]
+    fn openai_body_has_store_false_effort_and_no_provider_routing() {
+        tauri::async_runtime::block_on(async {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let (url, server) = serve("data: [DONE]\n\n");
+            infer(
+                client.post(url),
+                Target::Cloud(cloud::model("openai-gpt-6-3-astra").unwrap()),
+                None,
+                "approved payload".into(),
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+            let body: serde_json::Value = serde_json::from_str(&server.join().unwrap()).unwrap();
+            assert_eq!(body["store"], false);
+            assert_eq!(body["max_completion_tokens"], 8192);
+            assert_eq!(body["reasoning_effort"], "medium");
+            assert_eq!(body["stream_options"]["include_usage"], true);
+            assert_eq!(body["model"], "gpt-6.3-astra");
+            assert!(body.get("provider").is_none());
+            assert!(body.get("max_tokens").is_none());
+        });
+    }
+
+    #[test]
+    fn not_found_means_no_private_route_only_for_openrouter() {
+        use cloud::Provider::{OpenAi, OpenRouter};
+        let status = |code| reqwest::StatusCode::from_u16(code).unwrap();
+        assert_eq!(
+            response_error(status(429), Some(OpenRouter)),
+            Error::ProviderRateLimited
+        );
+        assert_eq!(
+            response_error(status(404), Some(OpenRouter)),
+            Error::ProviderNoPrivateRoute
+        );
+        assert_eq!(
+            response_error(status(404), Some(OpenAi)),
+            Error::InferenceFailed
+        );
+        assert_eq!(
+            response_error(status(529), Some(OpenAi)),
+            Error::ProviderUnavailable
+        );
+        assert_eq!(response_error(status(404), None), Error::InferenceFailed);
     }
 
     #[test]
@@ -1303,8 +1361,7 @@ mod tests {
             let usage = interruptible(
                 infer(
                     client.post(&url),
-                    false,
-                    Some("tiny-model"),
+                    Target::Local(Some("tiny-model")),
                     None,
                     payload.clone(),
                     |text| {
@@ -1345,8 +1402,7 @@ mod tests {
             let result = interruptible(
                 infer(
                     client.post(&url),
-                    false,
-                    None,
+                    Target::Local(None),
                     None,
                     payload.clone(),
                     |text| {
@@ -1368,7 +1424,14 @@ mod tests {
             // A local server that is still loading its model answers 503.
             let (url, server) = respond("503 Service Unavailable", "");
             assert_eq!(
-                infer(client.post(&url), false, None, None, payload, |_| Ok(())).await,
+                infer(
+                    client.post(&url),
+                    Target::Local(None),
+                    None,
+                    payload,
+                    |_| Ok(())
+                )
+                .await,
                 Err(Error::ModelUnavailable)
             );
             server.join().unwrap();
@@ -1481,8 +1544,11 @@ mod tests {
                     let (url, server) = serve("data: {\"choices\":[]}\n\ndata: [DONE]\n\n");
                     infer(
                         client.post(&url),
-                        cloud,
-                        None,
+                        if cloud {
+                            Target::Cloud(cloud::auto())
+                        } else {
+                            Target::Local(None)
+                        },
                         memory,
                         "Q and passages".into(),
                         |_| Ok(()),
@@ -1567,8 +1633,7 @@ mod tests {
                 .unwrap();
             infer(
                 client.post("http://127.0.0.1:8080/v1/chat/completions"),
-                false,
-                None,
+                Target::Local(None),
                 None,
                 prompt(question, None, &retrieval.passages, false),
                 |text| {

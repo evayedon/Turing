@@ -178,8 +178,8 @@ fn field(value: &str) -> String {
 
 fn cloud_text(scope: &CloudScope) -> String {
     format!(
-        "Provider: {}\nModel: {}\nMaximum model calls: {}\nMaximum tokens: {}\n\nThis task may send non-secret workspace code to the provider.",
-        field(scope.provider), field(scope.model), scope.max_calls, scope.max_tokens,
+        "Provider: {}\nModel: {}\nMaximum model calls: {}\nMaximum tokens: {}\n\nThis task may send non-secret workspace code to the provider. {}",
+        field(scope.provider), field(scope.model), scope.max_calls, scope.max_tokens, field(scope.notice),
     )
 }
 
@@ -488,6 +488,7 @@ mod tests {
         let scope = CloudScope {
             model: "m",
             provider: "OpenRouter",
+            notice: "n",
             max_calls: 30,
             max_tokens: 400_000,
         };
@@ -576,6 +577,7 @@ mod tests {
         let scope = CloudScope {
             model: "qwen/qwen3-coder",
             provider: "OpenRouter",
+            notice: "n",
             max_calls: 30,
             max_tokens: 400_000,
         };
@@ -695,6 +697,7 @@ mod tests {
         let scope = CloudScope {
             model: "m",
             provider: "p",
+            notice: "n",
             max_calls: 1,
             max_tokens: 2,
         };
@@ -717,6 +720,7 @@ mod tests {
                 Some(&CloudScope {
                     model: "m",
                     provider: "p",
+                    notice: "n",
                     max_calls: 1,
                     max_tokens: 2,
                 }),
@@ -726,6 +730,7 @@ mod tests {
             cloud_text(&CloudScope {
                 model: "m",
                 provider: "p",
+                notice: "n",
                 max_calls: 1,
                 max_tokens: 2,
             })
@@ -733,11 +738,21 @@ mod tests {
         let text = cloud_text(&CloudScope {
             model: "qwen/qwen3-coder",
             provider: "OpenRouter",
+            notice: "n",
             max_calls: 30,
             max_tokens: 400_000,
         });
         for expected in ["OpenRouter", "qwen/qwen3-coder", "30", "400000"] {
             assert!(text.contains(expected));
         }
+        let m = crate::ask::cloud::model("openai-gpt-6-3-astra").unwrap();
+        assert!(cloud_text(&CloudScope {
+            model: m.api_model,
+            provider: m.provider.name(),
+            notice: m.notice(),
+            max_calls: 1,
+            max_tokens: 2,
+        })
+        .contains(m.notice()));
     }
 }

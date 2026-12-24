@@ -662,7 +662,7 @@ impl Task<'_> {
             .len()
             .saturating_add(schema.to_string().len())
             .div_ceil(4) as u64;
-        if estimated_prompt.saturating_add(u64::from(model::MAX_COMPLETION_TOKENS))
+        if estimated_prompt.saturating_add(u64::from(self.ctx.endpoint.max_output_tokens()))
             > self.limits.total_tokens.saturating_sub(self.tokens)
         {
             return Err(ReviewReason::Limit { limit: "tokens" });

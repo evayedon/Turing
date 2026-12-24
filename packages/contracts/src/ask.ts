@@ -72,6 +72,8 @@ export type AskError =
   | "SELECTION_INVALID"
   | "SELECTION_TOO_LARGE";
 
+export type CloudProvider = "openRouter" | "anthropic" | "openAi";
+
 export type AskCredentialAction =
   { kind: "status" } | { kind: "save"; key: string } | { kind: "remove" };
 

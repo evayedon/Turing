@@ -25,7 +25,10 @@ export const cloudAskModel: AskModel = {
 };
 
 export function cloudCredential(action: AskCredentialAction) {
-  return invoke<boolean>("ask_cloud_credential", { action });
+  return invoke<boolean>("ask_cloud_credential", {
+    provider: "openRouter",
+    action,
+  });
 }
 
 export function runAsk(

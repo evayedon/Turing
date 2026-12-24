@@ -172,9 +172,11 @@ fn line(path: &str) -> String {
 }
 
 /// The cloud consent text: every file whose text or path is sent.
-pub(super) fn review(model: &str, sources: &Sources) -> String {
+pub(super) fn review(model: &ask::cloud::CloudModel, sources: &Sources) -> String {
     let mut review = format!(
-        "OpenRouter ({model}) and its hosting provider will receive the full text of these files to draft a project brief, and the paths of the indexed files. The reply is only added as proposals you review. Providers that store or train on request data are excluded. This approval applies to one request.\n\nFile contents:"
+        "{} will receive the full text of these files to draft a project brief, and the paths of the indexed files. The reply is only added as proposals you review. {} This approval applies to one request.\n\nFile contents:",
+        model.recipient(),
+        model.notice(),
     );
     for (path, text) in &sources.files {
         review.push_str(&format!("\n• {} ({} bytes)", line(path), text.len()));
@@ -189,12 +191,11 @@ pub(super) fn review(model: &str, sources: &Sources) -> String {
 /// Sends `messages` and returns the whole reply. Nothing is logged.
 pub(super) async fn complete(
     request: reqwest::RequestBuilder,
-    cloud: bool,
-    model: Option<&str>,
+    target: ask::Target<'_>,
     messages: Vec<serde_json::Value>,
 ) -> Result<String, MemoryError> {
     let mut reply = String::new();
-    ask::infer_messages(request, cloud, model, messages, 3000, |text| {
+    ask::infer_messages(request, target, messages, 3000, |text| {
         reply.push_str(&text);
         if reply.len() > MAX_REPLY_BYTES {
             return Err(ask::Error::InferenceFailed);
@@ -359,7 +360,7 @@ mod tests {
             files: vec![("a\nb\r• forged".into(), String::new())],
             paths: vec!["x\ny".into()],
         };
-        let review = review("m", &sources);
+        let review = review(ask::cloud::auto(), &sources);
         assert!(!review.contains("forged\n") && !review.contains("a\nb"));
         assert_eq!(review.lines().filter(|l| l.starts_with('•')).count(), 2);
     }

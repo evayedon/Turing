@@ -577,6 +577,20 @@ pub(crate) async fn memory_private_terms(
     .await
 }
 
+/// The cloud model a lesson draft goes to: evidence stores the API model string, so an
+/// unknown string from a cloud run is refused rather than sent somewhere else.
+fn lesson_model(
+    cloud: bool,
+    recorded: &str,
+) -> Result<Option<&'static crate::ask::cloud::CloudModel>> {
+    if !cloud {
+        return Ok(None);
+    }
+    crate::ask::cloud::by_api_model(recorded)
+        .map(Some)
+        .ok_or(MemoryError::InvalidInput)
+}
+
 #[tauri::command]
 pub(crate) async fn memory_feedback(
     window: WebviewWindow,
@@ -599,8 +613,9 @@ pub(crate) async fn memory_feedback(
     .await?;
     let Some(e) = evidence else { return Ok(false) };
     let payload = learn::payload(&e);
+    let model = lesson_model(e.cloud, &e.model)?;
     let client = ask::inference_client(e.cloud).map_err(|_| MemoryError::Io)?;
-    let request = if e.cloud {
+    let request = if let Some(model) = model {
         let resources = workbench(&window).map_err(|_| MemoryError::WorkspaceDenied)?;
         let check = || {
             resources
@@ -609,35 +624,42 @@ pub(crate) async fn memory_feedback(
                 .and_then(|r| r.language_root(window.label(), &workspace_id).map(drop))
                 .map_err(|_| ask::Error::WorkspaceDenied)
         };
-        let key = tauri::async_runtime::spawn_blocking(cloud::authorization)
-            .await
-            .map_err(|_| MemoryError::Io)?
-            .map_err(|_| MemoryError::ApprovalDeclined)?;
+        let request = {
+            let client = client.clone();
+            tauri::async_runtime::spawn_blocking(move || cloud::request(&client, model))
+                .await
+                .map_err(|_| MemoryError::Io)?
+                .map_err(|_| MemoryError::ApprovalDeclined)?
+        };
         cloud::approve_review(
             &window,
-            "Send this evidence once to OpenRouter for a lesson?",
+            format!(
+                "Send this evidence once to {} for a lesson?",
+                model.provider.name()
+            ),
             String::new(),
-            format!("{}\n\n{}", cloud::MODEL, cloud::dialog_text(&payload)),
+            format!(
+                "{}\n\n{}\n\n{}",
+                model.api_model,
+                model.notice(),
+                cloud::dialog_text(&payload)
+            ),
             &check,
         )
         .await
         .map_err(|_| MemoryError::ApprovalDeclined)?;
-        client
-            .post(cloud::ENDPOINT)
-            .header(reqwest::header::AUTHORIZATION, key)
+        request
     } else {
         let base = ask::local_base(&local_server).map_err(|_| MemoryError::InvalidInput)?;
         client.post(format!("{base}/v1/chat/completions"))
     };
-    let model = if e.cloud {
-        Some(cloud::MODEL)
-    } else {
-        (!e.model.is_empty()).then_some(e.model.as_str())
+    let target = match model {
+        Some(model) => ask::Target::Cloud(model),
+        None => ask::Target::Local((!e.model.is_empty()).then_some(e.model.as_str())),
     };
     let reply = draft::complete(
         request,
-        e.cloud,
-        model,
+        target,
         vec![
             serde_json::json!({"role":"system","content":learn::SYSTEM}),
             serde_json::json!({"role":"user","content":payload}),
@@ -1112,9 +1134,8 @@ pub(crate) async fn memory_draft_brief(
     use crate::ask::{self, cloud};
     let cloud = match model_id.as_str() {
         // Auto never reaches the cloud here: that needs an explicit choice.
-        ask::MODEL | ask::AUTO => false,
-        cloud::ID => true,
-        _ => return Err(MemoryError::InvalidInput),
+        ask::MODEL | ask::AUTO => None,
+        id => Some(cloud::model(id).ok_or(MemoryError::InvalidInput)?),
     };
     let base = ask::local_base(&local_server).map_err(|_| MemoryError::InvalidInput)?;
     let local_model = local_model
@@ -1160,8 +1181,8 @@ pub(crate) async fn memory_draft_brief(
         .map_err(|_| MemoryError::Io)??
     };
     let (sources, captured) = sources;
-    let model = if cloud {
-        cloud::MODEL.to_owned()
+    let model = if let Some(m) = cloud {
+        m.api_model.to_owned()
     } else {
         local_model.clone().unwrap_or_else(|| ask::MODEL.to_owned())
     };
@@ -1172,37 +1193,37 @@ pub(crate) async fn memory_draft_brief(
             .and_then(|r| r.language_root(window.label(), &workspace_id).map(drop))
             .map_err(|_| ask::Error::WorkspaceDenied)
     };
-    let authorization = if cloud {
-        let key = tauri::async_runtime::spawn_blocking(cloud::authorization)
-            .await
-            .map_err(|_| MemoryError::Io)?
-            .map_err(|_| MemoryError::ApprovalDeclined)?;
+    let client = ask::inference_client(cloud.is_some()).map_err(|_| MemoryError::Io)?;
+    let request = if let Some(m) = cloud {
+        let request = {
+            let client = client.clone();
+            tauri::async_runtime::spawn_blocking(move || cloud::request(&client, m))
+                .await
+                .map_err(|_| MemoryError::Io)?
+                .map_err(|_| MemoryError::ApprovalDeclined)?
+        };
         cloud::approve_review(
             &window,
-            "Send these project files to OpenRouter to draft a brief?",
+            format!(
+                "Send these project files to {} to draft a brief?",
+                m.provider.name()
+            ),
             String::new(),
-            draft::review(&model, &sources),
+            draft::review(m, &sources),
             &check,
         )
         .await
         .map_err(|_| MemoryError::ApprovalDeclined)?;
-        Some(key)
+        request
     } else {
-        None
+        client.post(format!("{base}/v1/chat/completions"))
     };
-    let client = ask::inference_client(cloud).map_err(|_| MemoryError::Io)?;
-    let mut request = client.post(if cloud {
-        cloud::ENDPOINT.to_owned()
-    } else {
-        format!("{base}/v1/chat/completions")
-    });
-    if let Some(key) = authorization {
-        request = request.header(reqwest::header::AUTHORIZATION, key);
-    }
     let reply = draft::complete(
         request,
-        cloud,
-        cloud.then_some(cloud::MODEL).or(local_model.as_deref()),
+        match cloud {
+            Some(m) => ask::Target::Cloud(m),
+            None => ask::Target::Local(local_model.as_deref()),
+        },
         draft::messages(&sources),
     )
     .await?;
@@ -1471,6 +1492,21 @@ mod tests {
     use crate::memory::model::{LessonKind, LessonSource, LessonStatus, Scope};
     use crate::workspace::WorkspaceService;
     use std::cell::Cell;
+
+    #[test]
+    fn old_cloud_evidence_still_resolves_to_openrouter() {
+        let model = lesson_model(true, "qwen/qwen3-coder").unwrap().unwrap();
+        assert_eq!(model.id, "openrouter-qwen3-coder");
+        assert_eq!(
+            lesson_model(true, "gpt-6.3-astra").unwrap().unwrap().id,
+            "openai-gpt-6-3-astra"
+        );
+        assert!(lesson_model(false, "anything").unwrap().is_none());
+        assert!(matches!(
+            lesson_model(true, "unknown/model"),
+            Err(MemoryError::InvalidInput)
+        ));
+    }
 
     struct Approver {
         answer: bool,
@@ -1998,8 +2034,7 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let reply = tauri::async_runtime::block_on(draft::complete(
             client.post(url),
-            false,
-            Some("tiny"),
+            crate::ask::Target::Local(Some("tiny")),
             draft::messages(&sources),
         ))
         .unwrap();
@@ -2043,7 +2078,7 @@ mod tests {
         let dir = Dir::open_ambient_dir(files.path(), cap_std::ambient_authority()).unwrap();
         let paths: Vec<String> = (0..450).map(|i| format!("src/f{i}.rs")).collect();
         let sources = draft::gather(&dir, paths);
-        let review = draft::review("qwen/qwen3-coder", &sources);
+        let review = draft::review(crate::ask::cloud::auto(), &sources);
         assert_eq!(sources.paths.len(), 400);
         assert_eq!(sources.files.len(), 3);
         for (path, _) in &sources.files {
