@@ -1393,6 +1393,90 @@ Turing rechecks workspace authorization after approval and uses the same stream
 and source navigation as local Ask. When OpenRouter reports token counts, the panel
 shows them with the answer.
 
+### Cloud providers (COMP-001)
+
+Cloud models come from a fixed table in `ask/cloud.rs`. Rust refuses any model
+id not in it (`cloud::model`), and the typed contracts list the same ids.
+
+| Turing model id              | Provider   | API model id       | Label                      |
+| ---------------------------- | ---------- | ------------------ | -------------------------- |
+| `openrouter-qwen3-coder`     | OpenRouter | `qwen/qwen3-coder` | Qwen3-Coder via OpenRouter |
+| `anthropic-claude-opus-5-5`  | Anthropic  | `claude-opus-5-5`  | Claude Opus 5.5            |
+| `anthropic-claude-fable-5-2` | Anthropic  | `claude-fable-5-2` | Claude Fable 5.2           |
+| `openai-gpt-6-3-astra`       | OpenAI     | `gpt-6.3-astra`    | GPT-6.3 Astra              |
+
+Ask, Agent, the brief draft, lesson drafts and Measure replays all accept every
+model on the list. Each provider has an endpoint constant and its own key in the
+OS credential store, under service `dev.turingcore.ide`:
+
+| Provider   | Endpoint                                        | Header                           | Account          |
+| ---------- | ----------------------------------------------- | -------------------------------- | ---------------- |
+| OpenRouter | `https://openrouter.ai/api/v1/chat/completions` | `Authorization: Bearer`          | `ask-openrouter` |
+| Anthropic  | `https://api.anthropic.com/v1/messages`         | `x-api-key`, `anthropic-version` | `ask-anthropic`  |
+| OpenAI     | `https://api.openai.com/v1/chat/completions`    | `Authorization: Bearer`          | `ask-openai`     |
+
+`cloud::headers()` is the only place key headers are built. `cloud::request()`
+and the Agent endpoint both use it, so a request carries only its own
+provider's key, marked sensitive. `ask_cloud_credential` takes a `provider`
+argument and applies the same validation to every provider. The Ask panel
+shows the key row for the selected model's provider. A model whose key is
+missing stays selectable and fails with the existing key-required error. Ask's
+**Auto (local first)** cloud fallback stays OpenRouter.
+
+Requests go through raw `reqwest` and the hardened client (HTTPS only, no
+proxy, no redirects, no retries); no Anthropic or OpenAI SDK crate is used. The
+frontier models get a 10 minute timeout, and cancellation still works through
+`interruptible`. Ask and the drafts request 8192 output tokens at effort
+`medium`; the Agent requests 32000 at effort `high`. OpenRouter keeps its
+earlier limits. There are no server-side refusal fallbacks to another model,
+because that would send the request to a model the consent dialog did not name.
+
+**OpenAI wire format.** OpenRouter and OpenAI share it. OpenRouter alone sends
+`provider.data_collection: "deny"`. OpenAI sends no `provider` field and sets
+`store: false`; both send `max_completion_tokens` and `stream_options`
+requesting usage, and OpenAI sends the effort as `reasoning_effort`.
+
+**Anthropic adapter** (`ask/anthropic.rs`). The request sends `model`,
+`max_tokens`, a top-level `system`, `messages`, `stream: true` and
+`output_config.effort`, plus automatic `cache_control` on Agent requests. It
+sends no `thinking`, `temperature`, `top_p` or `top_k`, and `tool_choice`
+stays `auto`. Ask and drafts read `text_delta` events and usage from
+`message_start` and `message_delta`. The Agent streams too and accumulates
+`input_json_delta` into `tool_use` blocks; all `tool_result` blocks for one
+assistant turn go in a single user message. `stop_reason: "refusal"` becomes
+`ProviderRefused` (Ask code `PROVIDER_REFUSED`, Agent code `providerRefused`,
+"The model declined this request."). Status mapping: 401 and 403
+Unauthorized, 429 RateLimited, 500–599 and 529 Unavailable, anything else
+InferenceFailed.
+
+Stream caps: the Anthropic path allows 8 MiB of raw SSE, because framing and
+thinking on a full Agent turn can pass 1 MiB, and 1 MiB of accumulated content.
+The OpenAI-format paths keep 1 MiB. Every path caps a line at 64 KiB.
+
+**Thinking replay.** Both Claude models always think, and a tool turn is only
+valid if the assistant's blocks come back as received. The Agent history stores
+Claude's native content blocks under `"anthropic"` and a fingerprint of the
+exact `tools` JSON under `"anthropicTools"`. History is append-only. When the
+current request's tools differ from a turn's fingerprint, the earlier thinking
+signatures are invalid, so Turing drops that turn's `thinking` and
+`redacted_thinking` blocks and keeps the rest. The token estimate counts each
+Claude turn once, not once for its text form and again for its native blocks.
+Lesson drafts resolve old evidence by API model string (`by_api_model`); a
+recorded cloud model that is not on the list is refused.
+
+**Consent.** Each dialog names `{provider} ({label})`; OpenRouter keeps its
+existing wording. The provider sentences, verbatim from `CloudModel::notice`:
+
+- OpenRouter: "Providers that store or train on request data are excluded."
+- Anthropic: "Anthropic receives this request under its API data policy."
+  Claude Fable 5.2 adds "Anthropic retains requests to Claude Fable 5.2 for 30
+  days."
+- OpenAI: "OpenAI receives this request under its API data policy. Turing asks
+  it not to store the response (store: false)."
+
+Live provider calls are not run in CI. The native checks are in
+`docs/testing/comp-001-acceptance.md`.
+
 ### Cloud budget
 
 When **Qwen3-Coder via OpenRouter** or **Auto** is selected, **Cloud budget**

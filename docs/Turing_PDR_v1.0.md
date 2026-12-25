@@ -278,7 +278,7 @@ All three run frontier models. Turing cannot out-model them, so it must use the 
 
 Each item is a requirement for v1.0 unless marked later.
 
-**COMP-001 Frontier models:** First-class Anthropic (Claude Opus and Fable) and OpenAI (GPT-6.3 Astra) providers with the user's own keys, alongside OpenRouter and local models. Today Turing offers local llama-server and Qwen3-Coder through OpenRouter only.  
+**COMP-001 Frontier models:** First-class Anthropic (Claude Opus and Fable) and OpenAI (GPT-6.3 Astra) providers with the user's own keys, alongside OpenRouter and local models. Today Turing offers local llama-server and Qwen3-Coder through OpenRouter only. Implemented 2026-12 (native check pending).  
 **COMP-002 Autocomplete:** Multi-line completion and next-edit prediction across files, at a latency that keeps up with typing (AI-001).  
 **COMP-003 Edit mode:** Inline instruction-driven edits on a selection or file, shown as a reviewable diff (AI-001).  
 **COMP-004 Long-running goals:** The Agent works toward a stated goal across many steps until verification passes or the budget or a decision point stops it, without repeated prompting.  
