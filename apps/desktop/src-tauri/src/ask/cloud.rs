@@ -1,6 +1,6 @@
 use super::{prompt, Error, Event, Passage};
 use crate::memory::MemorySection;
-use reqwest::header::HeaderValue;
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use tauri::{ipc::Channel, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -161,7 +161,7 @@ fn key(provider: Provider) -> Result<String, Error> {
     }
 }
 
-pub(crate) fn authorization(provider: Provider) -> Result<HeaderValue, Error> {
+fn authorization(provider: Provider) -> Result<HeaderValue, Error> {
     let mut value = HeaderValue::from_str(&format!("Bearer {}", key(provider)?))
         .map_err(|_| Error::InvalidCloudKey)?;
     value.set_sensitive(true);
@@ -173,22 +173,28 @@ pub(crate) fn request(
     client: &reqwest::Client,
     model: &CloudModel,
 ) -> Result<reqwest::RequestBuilder, Error> {
-    let post = client
+    Ok(client
         .post(model.provider.endpoint())
-        .header("content-type", "application/json");
-    Ok(match model.provider {
-        Provider::OpenRouter | Provider::OpenAi => post.header(
-            reqwest::header::AUTHORIZATION,
-            authorization(model.provider)?,
-        ),
+        .headers(headers(model.provider)?))
+}
+
+/// The content type and only `provider`'s own key headers; the one place key headers are built.
+pub(crate) fn headers(provider: Provider) -> Result<HeaderMap, Error> {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    match provider {
+        Provider::OpenRouter | Provider::OpenAi => {
+            headers.insert(AUTHORIZATION, authorization(provider)?);
+        }
         Provider::Anthropic => {
             let mut key = HeaderValue::from_str(&key(Provider::Anthropic)?)
                 .map_err(|_| Error::InvalidCloudKey)?;
             key.set_sensitive(true);
-            post.header("x-api-key", key)
-                .header("anthropic-version", "2026-10-21")
+            headers.insert("x-api-key", key);
+            headers.insert("anthropic-version", HeaderValue::from_static("2026-10-21"));
         }
-    })
+    }
+    Ok(headers)
 }
 
 #[derive(Deserialize)]

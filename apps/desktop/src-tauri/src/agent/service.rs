@@ -780,6 +780,20 @@ fn delete_damaged(
 mod tests {
     use super::*;
 
+    #[test]
+    fn select_model_accepts_every_cloud_model() {
+        crate::ask::cloud::TEST_KEY.with(|k| *k.borrow_mut() = Some("test-key".into()));
+        for m in &crate::ask::cloud::MODELS {
+            let (endpoint, scope) = select_model(m.id, "127.0.0.1:8080", None).unwrap();
+            let scope = scope.unwrap();
+            assert!(endpoint.is_cloud());
+            assert_eq!(scope.model, m.api_model);
+            assert_eq!(scope.provider, m.provider.name());
+            assert_eq!(scope.notice, m.notice());
+        }
+        crate::ask::cloud::TEST_KEY.with(|k| *k.borrow_mut() = None);
+    }
+
     fn damaged_fixture() -> (tempfile::TempDir, tempfile::TempDir, Uuid) {
         let data = tempfile::tempdir().unwrap();
         let folder = tempfile::tempdir().unwrap();

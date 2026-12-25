@@ -23,6 +23,7 @@ pub enum AgentError {
     ProviderRateLimited,
     ProviderUnavailable,
     ProviderNoPrivateRoute,
+    ProviderRefused,
     PlanDeclined,
     TaskNotFound,
     CheckpointIo,
@@ -42,6 +43,7 @@ impl From<crate::ask::Error> for AgentError {
             Error::ProviderRateLimited => Self::ProviderRateLimited,
             Error::ProviderUnavailable => Self::ProviderUnavailable,
             Error::ProviderNoPrivateRoute => Self::ProviderNoPrivateRoute,
+            Error::ProviderRefused => Self::ProviderRefused,
             _ => Self::InferenceFailed,
         }
     }
@@ -332,6 +334,7 @@ mod contract_tests {
                 ProviderRateLimited,
                 ProviderUnavailable,
                 ProviderNoPrivateRoute,
+                ProviderRefused,
                 PlanDeclined,
                 TaskNotFound,
                 CheckpointIo,

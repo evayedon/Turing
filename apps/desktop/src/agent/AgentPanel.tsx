@@ -662,6 +662,8 @@ function errorMessage(code: string | undefined) {
       return "Cloud access declined";
     case "CLOUD_KEY_REQUIRED":
       return "Save an OpenRouter API key in Ask to use this model.";
+    case "PROVIDER_REFUSED":
+      return "The model declined this request.";
     case "MODEL_CANNOT_CALL_TOOLS":
       return "The local model does not support tool calling.";
     case "MODEL_UNAVAILABLE":

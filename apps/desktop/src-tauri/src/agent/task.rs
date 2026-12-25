@@ -565,9 +565,10 @@ impl Task<'_> {
                     };
                     return PhaseEnd::Review(reason, completion.content);
                 }
-                self.messages.push(
-                    json!({"role":"assistant","content":completion.content.unwrap_or_default()}),
-                );
+                let mut message =
+                    json!({"role":"assistant","content":completion.content.unwrap_or_default()});
+                keep_native(&mut message, completion.native, &schema);
+                self.messages.push(message);
                 let instruction = if phase == Phase::Planning {
                     "Use submit_plan to propose a plan."
                 } else {
@@ -578,12 +579,14 @@ impl Task<'_> {
                 continue;
             }
             text_only = 0;
-            self.messages.push(json!({
+            let mut message = json!({
                 "role":"assistant", "content":completion.content,
                 "tool_calls":completion.tool_calls.iter().map(|call| json!({
                     "id":call.id, "type":"function", "function":{"name":call.name,"arguments":call.arguments}
                 })).collect::<Vec<_>>(),
-            }));
+            });
+            keep_native(&mut message, completion.native, &schema);
+            self.messages.push(message);
             let mut pending_plan = None;
             for call in completion.tool_calls {
                 if let Err(reason) = self.check() {
@@ -1394,6 +1397,15 @@ impl Task<'_> {
             };
         }
         Ok(result)
+    }
+}
+
+/// Keeps an Anthropic turn's blocks, and the tools they were made under, for verbatim replay.
+fn keep_native(message: &mut Value, native: Option<Value>, schema: &Value) {
+    if let Some(native) = native {
+        message["anthropic"] = native;
+        // `complete` already converted this schema, so it cannot fail here.
+        message["anthropicTools"] = json!(ask::anthropic::fingerprint(schema).unwrap_or_default());
     }
 }
 
