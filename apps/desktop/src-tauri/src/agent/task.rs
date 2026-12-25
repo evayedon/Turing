@@ -578,10 +578,14 @@ impl Task<'_> {
                     };
                     return PhaseEnd::Review(reason, completion.content);
                 }
-                let mut message =
-                    json!({"role":"assistant","content":completion.content.unwrap_or_default()});
-                keep_native(&mut message, completion.native);
-                self.messages.push(message);
+                // Anthropic rejects an assistant turn with no blocks, so an empty reply is
+                // dropped; the API merges the two user turns that then meet.
+                let empty = matches!(&completion.native, Some(Value::Array(b)) if b.is_empty());
+                if !empty {
+                    let mut message = json!({"role":"assistant","content":completion.content.unwrap_or_default()});
+                    keep_native(&mut message, completion.native);
+                    self.messages.push(message);
+                }
                 let instruction = if phase == Phase::Planning {
                     "Use submit_plan to propose a plan."
                 } else {

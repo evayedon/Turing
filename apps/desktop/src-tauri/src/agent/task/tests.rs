@@ -2425,6 +2425,33 @@ fn an_anthropic_planning_call_to_an_execution_tool_is_refused_and_counted() {
     );
 }
 
+#[test]
+fn an_empty_claude_reply_is_not_replayed_and_the_task_continues() {
+    let fixture = Fixture::new(&[("a.txt", "a\n")]);
+    let stub = Stub::tests(&["cargo", "test"]);
+    let mut verifier = FakeVerifier::new(true, &[]);
+    let (result, requests) = fixture.run_anthropic(
+        vec![
+            sse(&[]),
+            sse(&[tool_use(
+                "t1",
+                "submit_plan",
+                json!({"summary":"s","steps":["s"],"files":[],"limits":{"toolCalls":6}}),
+            )]),
+            sse(&[tool_use("t2", "finish", json!({"summary":"Done"}))]),
+        ],
+        &stub,
+        &mut verifier,
+        &NoMcp,
+    );
+    assert_eq!(result, Ok(()));
+    let second = sent_messages(&requests[1]);
+    assert!(second.iter().all(|m| m["role"] != "assistant"));
+    assert!(second
+        .iter()
+        .all(|m| m["content"] != json!([]) && m["content"] != json!("")));
+}
+
 fn sent_messages(body: &str) -> Vec<Value> {
     let body: Value = serde_json::from_str(body).unwrap();
     body["messages"].as_array().unwrap().clone()
