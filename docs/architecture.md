@@ -1359,7 +1359,8 @@ Rust probes `GET /health` with a one-second timeout when the panel opens, when
 the picker gains focus, when the address changes, and after a local model
 failure. A 404 falls back to `GET /v1/models` because Ollama has no `/health`.
 It reports `ready`, `loading` (HTTP 503 from `/health`), or `offline`.
-The cloud model reports **key needed** when no OpenRouter key is saved. Status
+Each cloud model reports **key needed** when no key is saved for its own
+provider (see Cloud providers (COMP-001)). Status
 is advisory: a request can still be attempted and reports its own error.
 
 ### Auto model routing
@@ -1372,6 +1373,9 @@ source never leaves the machine silently. The panel shows the choice while the
 answer streams and labels each answer with the model that produced it.
 
 ### OpenRouter (Qwen3-Coder) in Ask Mode
+
+This section describes the OpenRouter path. The other cloud providers and
+models are in Cloud providers (COMP-001) below.
 
 Select **Qwen3-Coder via OpenRouter** in Turing AI and save an OpenRouter API key in
 the panel. Rust stores it in macOS Keychain, Windows Credential Manager, or the
@@ -1424,11 +1428,11 @@ missing stays selectable and fails with the existing key-required error. Ask's
 **Auto (local first)** cloud fallback stays OpenRouter.
 
 Requests go through raw `reqwest` and the hardened client (HTTPS only, no
-proxy, no redirects, no retries); no Anthropic or OpenAI SDK crate is used. The
-frontier models get a 10 minute timeout, and cancellation still works through
+proxy, no redirects, no retries); no Anthropic or OpenAI SDK crate is used. Every
+cloud request has a 10 minute timeout, and cancellation still works through
 `interruptible`. Ask and the drafts request 8192 output tokens at effort
 `medium`; the Agent requests 32000 at effort `high`. OpenRouter keeps its
-earlier limits. There are no server-side refusal fallbacks to another model,
+earlier output-token limits. There are no server-side refusal fallbacks to another model,
 because that would send the request to a model the consent dialog did not name.
 
 **OpenAI wire format.** OpenRouter and OpenAI share it. OpenRouter alone sends
@@ -1479,12 +1483,13 @@ Live provider calls are not run in CI. The native checks are in
 
 ### Cloud budget
 
-When **Qwen3-Coder via OpenRouter** or **Auto** is selected, **Cloud budget**
+When any cloud model or **Auto** is selected, **Cloud budget**
 sets an optional daily token limit (input plus output, a whole number from 1 to
 100,000,000) for this device. The limit and per-day measured usage, keyed by
 local date and pruned to the last 31 days, live in webview `localStorage` under
-`turing:ask-cloud-budget:v1`. Only usage that OpenRouter reports for a completed
-cloud answer is recorded; answers show it as measured. Before the native review,
+`turing:ask-cloud-budget:v1`. Only usage that the provider reports for a completed
+cloud answer is recorded, whichever provider answered, for Ask and for Agent
+turns; answers show it as measured. Before the native review,
 Rust sends `estimatedInputTokens` (payload bytes / 4, rounded up) in the
 `awaitingCloudApproval` event, and both the review text and the panel label it as
 an estimate. Once today's measured usage reaches the limit, the panel asks
