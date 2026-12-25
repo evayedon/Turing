@@ -296,9 +296,9 @@ export function AskCloudBudget({
           onChange={(event) => setLimit(event.target.value)}
         />
         <p>
-          Counts input and output tokens that OpenRouter reports for cloud
-          answers on this device. Turing asks before sending once today&apos;s
-          limit is used.
+          Counts input and output tokens that the cloud provider reports for
+          cloud answers on this device. Turing asks before sending once
+          today&apos;s limit is used.
         </p>
         <div className="ask-actions">
           <button type="submit">Save budget</button>

@@ -7,6 +7,7 @@ import type {
 } from "@turing/contracts";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { loadLocalServer } from "../ask/ask-history";
+import { cloudModels, isCloudModel, providerNameOf } from "../ask/ask-ipc";
 import { memoryErrorMessage } from "./memory-errors";
 import { memory } from "./memory-ipc";
 
@@ -196,17 +197,16 @@ function Measure({ workspaceId }: { workspaceId: string }) {
             id={`${id}-model`}
             value={model}
             disabled={running}
-            onChange={(event) =>
-              setModel(
-                event.currentTarget.value === "llama.cpp"
-                  ? "llama.cpp"
-                  : "openrouter-qwen3-coder",
-              )
-            }
+            onChange={(event) => {
+              const next = event.currentTarget.value;
+              setModel(isCloudModel(next) ? next : "llama.cpp");
+            }}
           >
-            <option value="openrouter-qwen3-coder">
-              Qwen3-Coder via OpenRouter
-            </option>
+            {cloudModels.map((option) => (
+              <option key={option.id} value={option.id}>
+                {option.label}
+              </option>
+            ))}
             <option value="llama.cpp">llama.cpp</option>
           </select>
           {running ? (
@@ -231,8 +231,8 @@ function Measure({ workspaceId }: { workspaceId: string }) {
         </div>
         <p className="memory-muted" role="note">
           {`${runs} runs run unattended in disposable copies of this folder, at most ${TOKEN_CAP} tokens each. `}
-          {model === "openrouter-qwen3-coder"
-            ? "Cloud runs send task content and project memory to OpenRouter. "
+          {isCloudModel(model)
+            ? `Cloud runs send task content and project memory to ${providerNameOf(model)}. `
             : "Local runs stay on this machine. "}
           Turing has no price table, so cost is not estimated. Network blocking
           is environment-level only. Turing asks for approval once before

@@ -378,13 +378,41 @@ describe("Ask panel", () => {
       "openrouter-qwen3-coder",
     );
     expect(
-      await screen.findByText("Save an OpenRouter API key to use this model."),
+      await screen.findByText("Save the OpenRouter API key to use this model."),
     ).toBeTruthy();
     expect(
       screen.getByRole("option", {
         name: "Qwen3-Coder via OpenRouter (cloud · key needed)",
       }),
     ).toBeTruthy();
+  });
+
+  it("lists every cloud model with its provider and sends the chosen id", async () => {
+    render(<AskPanel workspaceId="workspace" openSource={vi.fn()} />);
+    const user = userEvent.setup();
+    const names = screen
+      .getAllByRole("option")
+      .map((option) => option.textContent);
+    for (const name of [
+      "Claude Opus 5.5 (cloud)",
+      "Claude Fable 5.2 (cloud)",
+      "GPT-6.3 Astra (cloud)",
+      "Qwen3-Coder via OpenRouter (cloud)",
+    ])
+      await screen.findByRole("option", { name });
+    expect(names).toHaveLength(6);
+    await user.selectOptions(
+      screen.getByRole("combobox", { name: "Model" }),
+      "anthropic-claude-opus-5-5",
+    );
+    expect(
+      await screen.findByText("Save the Anthropic API key to use this model."),
+    ).toBeTruthy();
+    expect(cloudCredential).toHaveBeenCalledWith("anthropic", {
+      kind: "status",
+    });
+    await submit("Where is it?");
+    expect(run.mock.lastCall?.[1].modelId).toBe("anthropic-claude-opus-5-5");
   });
 
   it("remembers the chosen model for the folder without saving preferences", async () => {

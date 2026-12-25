@@ -1,9 +1,14 @@
 import { AgentPanel } from "../agent/AgentPanel";
 import { learnFrom } from "../memory/learn";
 import { UsedMemory } from "../memory/UsedMemory";
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
-import type { AskEvent, AskLocalStatus, AskSource } from "@turing/contracts";
+import type {
+  AskEvent,
+  AskLocalStatus,
+  AskSource,
+  CloudProvider,
+} from "@turing/contracts";
 import {
   ArrowUp,
   Cloud,
@@ -19,7 +24,9 @@ import {
 import {
   autoAskModel,
   cancelAsk,
-  cloudAskModel,
+  cloudModels,
+  isCloudModel,
+  providerNames,
   localAskModel,
   localAskStatus,
   runAsk,
@@ -65,6 +72,8 @@ type Turn = {
   notice?: string;
   feedback?: AskFeedback;
   route?: "local" | "cloud";
+  /** Label of the cloud model this turn was sent to. */
+  cloudLabel?: string;
   sharing?: AskSource[];
   estimate?: number;
 };
@@ -191,14 +200,27 @@ function AskModePanel({
   const [localServer, setLocalServer] = useState(loadLocalServer);
   const localUrl = `http://${localServer.address}`;
   const auto = modelId === autoAskModel.id;
-  const cloud = modelId === cloudAskModel.id;
+  const cloud = isCloudModel(modelId);
+  // Auto's cloud fallback is always OpenRouter's Qwen3-Coder.
+  const cloudModel =
+    cloudModels.find((model) => model.id === modelId) ?? cloudModels[0];
+  const provider = cloudModel.provider;
+  const providerName = providerNames[provider];
   const [question, setQuestion] = useState("");
   const [turns, setTurns] = useState<Turn[]>(() =>
     project.turns.map((turn) => ({ ...turn, phase: "completed" })),
   );
   const [notice, setNotice] = useState("");
   const [localStatus, setLocalStatus] = useState<AskLocalStatus>();
-  const [keySaved, setKeySaved] = useState<boolean>();
+  const [saved, setSaved] = useState<Partial<Record<CloudProvider, boolean>>>(
+    {},
+  );
+  const keySaved = saved[provider];
+  const rememberKey = useCallback(
+    (key: CloudProvider, configured: boolean) =>
+      setSaved((previous) => ({ ...previous, [key]: configured })),
+    [],
+  );
   const [budget, setBudget] = useState(loadCloudBudget);
   const [overBudget, setOverBudget] = useState(false);
   const budgetPrompt = useId();
@@ -394,6 +416,7 @@ function AskModePanel({
         question: trimmedQuestion,
         answer: "",
         phase: "running",
+        cloudLabel: cloudModel.label,
         ...(auto ? {} : { route: cloud ? "cloud" : "local" }),
       },
     ]);
@@ -494,7 +517,7 @@ function AskModePanel({
       if (cause === "MODEL_UNAVAILABLE") probeLocal();
       update(id, () => ({
         phase: "failed",
-        error: askErrorMessage(cause, localServer.address),
+        error: askErrorMessage(cause, localServer.address, providerName),
       }));
     });
   }
@@ -541,13 +564,13 @@ function AskModePanel({
   const localDown = localStatus === "offline" || localStatus === "loading";
   const availability = cloud
     ? keySaved === false
-      ? "Save an OpenRouter API key to use this model."
+      ? `Save the ${providerName} API key to use this model.`
       : ""
     : auto
       ? !localDown
         ? ""
         : keySaved === false
-          ? `No local server is ready on ${localServer.address} and no OpenRouter key is saved.`
+          ? `No local server is ready on ${localServer.address} and no ${providerName} key is saved.`
           : `No local server is ready on ${localServer.address}, so Auto will ask before using the cloud.`
       : localStatus === "offline"
         ? `No local server is running on ${localServer.address}.`
@@ -626,7 +649,12 @@ function AskModePanel({
 
       <div className="ask-dock">
         {(cloud || (auto && localDown)) && (
-          <CloudCredential disabled={busy} onStatus={setKeySaved} />
+          <CloudCredential
+            key={provider}
+            provider={provider}
+            disabled={busy}
+            onStatus={rememberKey}
+          />
         )}
         {(cloud || auto) && <AskCloudBudget budget={budget} save={saveLimit} />}
         {!cloud && (
@@ -747,10 +775,12 @@ function AskModePanel({
                 <option value={localAskModel.id}>
                   {localAskModel.label} (local{localState})
                 </option>
-                <option value={cloudAskModel.id}>
-                  {cloudAskModel.label} (cloud
-                  {keySaved === false ? " · key needed" : ""})
-                </option>
+                {cloudModels.map((model) => (
+                  <option key={model.id} value={model.id}>
+                    {model.label} (cloud
+                    {saved[model.provider] === false ? " · key needed" : ""})
+                  </option>
+                ))}
               </select>
             </div>
             {busy ? (
@@ -862,7 +892,7 @@ function TurnView({
                 <p className="ask-route">
                   Answered by{" "}
                   {turn.route === "cloud"
-                    ? `${cloudAskModel.label} (cloud)`
+                    ? `${turn.cloudLabel ?? "Cloud model"} (cloud)`
                     : `${localAskModel.label} (local)`}
                 </p>
               )}

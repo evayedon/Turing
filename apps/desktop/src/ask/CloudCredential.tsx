@@ -1,17 +1,20 @@
 import { useEffect, useId, useState } from "react";
 import type { FormEvent } from "react";
-import type { AskCredentialAction } from "@turing/contracts";
+import type { AskCredentialAction, CloudProvider } from "@turing/contracts";
 import { KeyRound } from "lucide-react";
-import { cloudCredential } from "./ask-ipc";
+import { cloudCredential, providerNames } from "./ask-ipc";
 import { askErrorMessage } from "./ask-errors";
 
 export function CloudCredential({
+  provider,
   disabled,
   onStatus,
 }: {
+  provider: CloudProvider;
   disabled: boolean;
-  onStatus?: (configured: boolean) => void;
+  onStatus?: (provider: CloudProvider, configured: boolean) => void;
 }) {
+  const name = providerNames[provider];
   const field = useId();
   const [configured, setConfigured] = useState<boolean>();
   const [saving, setSaving] = useState(true);
@@ -19,17 +22,17 @@ export function CloudCredential({
 
   useEffect(() => {
     let active = true;
-    void cloudCredential({ kind: "status" }).then(
+    void cloudCredential(provider, { kind: "status" }).then(
       (stored) => {
         if (active) {
           setConfigured(stored);
-          onStatus?.(stored);
+          onStatus?.(provider, stored);
           setSaving(false);
         }
       },
       (cause: unknown) => {
         if (active) {
-          setError(askErrorMessage(cause));
+          setError(askErrorMessage(cause, undefined, providerNames[provider]));
           setSaving(false);
         }
       },
@@ -37,17 +40,17 @@ export function CloudCredential({
     return () => {
       active = false;
     };
-  }, [onStatus]);
+  }, [provider, onStatus]);
 
   async function update(action: AskCredentialAction) {
     setSaving(true);
     setError("");
     try {
-      const stored = await cloudCredential(action);
+      const stored = await cloudCredential(provider, action);
       setConfigured(stored);
-      onStatus?.(stored);
+      onStatus?.(provider, stored);
     } catch (cause) {
-      setError(askErrorMessage(cause));
+      setError(askErrorMessage(cause, undefined, providerNames[provider]));
     } finally {
       setSaving(false);
     }
@@ -70,10 +73,10 @@ export function CloudCredential({
     >
       <summary>
         <KeyRound size={13} aria-hidden="true" />
-        {configured ? "OpenRouter API key saved" : "OpenRouter API key"}
+        {configured ? `${name} API key saved` : `${name} API key`}
       </summary>
       <form onSubmit={save}>
-        <label htmlFor={field}>OpenRouter API key</label>
+        <label htmlFor={field}>{name} API key</label>
         <input
           id={field}
           name="key"

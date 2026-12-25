@@ -1,10 +1,10 @@
-import type { AskSource } from "./ask";
+import type { AskSource, CloudModelId } from "./ask";
 import type { McpToolView, ToolRule } from "./mcp";
 import type { WorkspaceDescriptor } from "./workspace";
 
 export interface AgentRequest {
   workspaceId: WorkspaceDescriptor["id"];
-  modelId: "openrouter-qwen3-coder" | "llama.cpp";
+  modelId: CloudModelId | "llama.cpp";
   task: string;
   localServer: string;
   localModel?: string;

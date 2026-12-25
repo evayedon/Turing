@@ -4,7 +4,14 @@ export interface AskModel {
   id: string;
   label: string;
   location: "local" | "cloud";
+  provider?: CloudProvider;
 }
+
+export type CloudModelId =
+  | "openrouter-qwen3-coder"
+  | "anthropic-claude-opus-5-5"
+  | "anthropic-claude-fable-5-2"
+  | "openai-gpt-6-3-astra";
 
 /** The workspace ID is a selector. The native host must authorize access. */
 export interface AskRequest {

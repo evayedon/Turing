@@ -96,7 +96,13 @@ it("changes assistant mode with the keyboard and remembers it for the workspace"
   expect(model).toHaveProperty("value", "openrouter-qwen3-coder");
   expect(
     screen.getAllByRole("option").map((option) => option.textContent),
-  ).toEqual(["Qwen3-Coder via OpenRouter", "llama.cpp"]);
+  ).toEqual([
+    "Qwen3-Coder via OpenRouter",
+    "Claude Opus 5.5",
+    "Claude Fable 5.2",
+    "GPT-6.3 Astra",
+    "llama.cpp",
+  ]);
   ui.unmount();
   render(<AskPanel {...props} />);
   expect(screen.getByRole("radio", { name: "Agent" })).toHaveProperty(
@@ -509,4 +515,30 @@ it("can approve a check by itself with an argument containing spaces", async () 
       allowNetwork: false,
     }),
   );
+});
+
+it("starts the agent on GPT-6.3 Astra and names OpenAI when its key is missing", async () => {
+  render(<AskPanel {...props} />);
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("radio", { name: "Agent" }));
+  await user.selectOptions(
+    screen.getByRole("combobox", { name: "Agent model" }),
+    "openai-gpt-6-3-astra",
+  );
+  await user.type(
+    screen.getByRole("textbox", { name: "Describe a feature" }),
+    "Fix the sum",
+  );
+  await user.click(screen.getByRole("button", { name: "Start agent" }));
+  expect(vi.mocked(startAgent).mock.lastCall?.[1].modelId).toBe(
+    "openai-gpt-6-3-astra",
+  );
+  emit({ kind: "error", code: "CLOUD_KEY_REQUIRED" });
+  expect(
+    (
+      await screen.findAllByText(
+        "Save the OpenAI API key in Ask to use this model.",
+      )
+    ).length,
+  ).toBeGreaterThan(0);
 });

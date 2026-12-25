@@ -8,6 +8,7 @@ import type {
   AgentReviewDecision,
 } from "@turing/contracts";
 import { loadLocalServer, recordCloudUsage } from "../ask/ask-history";
+import { isCloudModel } from "../ask/ask-ipc";
 import {
   reportDirtyFiles,
   reviewAgent,
@@ -155,7 +156,7 @@ export function useAgentTask(
         }
         if (
           event.kind === "modelCall" &&
-          modelId === "openrouter-qwen3-coder" &&
+          isCloudModel(modelId) &&
           event.inputTokens !== null &&
           event.outputTokens !== null
         ) {

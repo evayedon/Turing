@@ -328,3 +328,21 @@ it("discards_late_responses_after_a_workspace_change", async () => {
   expect(screen.queryByText("From a")).toBeNull();
   expect(screen.getByText("1 selected · 1 × 6 runs")).toBeTruthy();
 });
+
+it("offers every cloud model and names its provider in the note", async () => {
+  await measureTab();
+  const select = await screen.findByRole("combobox", { name: "Model" });
+  expect(
+    within(select)
+      .getAllByRole("option")
+      .map((option) => option.textContent),
+  ).toEqual([
+    "Qwen3-Coder via OpenRouter",
+    "Claude Opus 5.5",
+    "Claude Fable 5.2",
+    "GPT-6.3 Astra",
+    "llama.cpp",
+  ]);
+  await userEvent.selectOptions(select, "anthropic-claude-fable-5-2");
+  expect((await screen.findByRole("note")).textContent).toMatch(/to Anthropic/);
+});

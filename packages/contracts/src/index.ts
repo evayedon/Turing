@@ -69,6 +69,8 @@ export * from "./drafts";
 export type {
   AskCredentialAction,
   AskError,
+  CloudModelId,
+  CloudProvider,
   AskEvent,
   AskIndexAction,
   AskIndexStatus,

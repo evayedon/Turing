@@ -1,5 +1,5 @@
 import type { AskEvent, AskSource } from "@turing/contracts";
-import { autoAskModel, cloudAskModel, localAskModel } from "./ask-ipc";
+import { autoAskModel, isCloudModel, localAskModel } from "./ask-ipc";
 
 export type CompletedAsk = Extract<AskEvent, { kind: "completed" }>;
 export type AskFeedback = "helpful" | "unhelpful";
@@ -140,9 +140,8 @@ export function loadProjectAsk(path: string | undefined): ProjectAsk {
     const preferences =
       record(prefs) &&
       typeof prefs.conventions === "string" &&
-      [autoAskModel.id, localAskModel.id, cloudAskModel.id].includes(
-        String(prefs.modelId),
-      )
+      ([autoAskModel.id, localAskModel.id].includes(String(prefs.modelId)) ||
+        isCloudModel(String(prefs.modelId)))
         ? {
             modelId: String(prefs.modelId),
             ...(prefs.assistantMode === "agent"

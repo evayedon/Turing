@@ -4,6 +4,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { AgentEvent, AgentRequest } from "@turing/contracts";
 import { budgetUsage } from "../ask/AskPreferences";
 import { loadCloudBudget } from "../ask/ask-history";
+import { cloudModels, isCloudModel, providerNameOf } from "../ask/ask-ipc";
 import { useAgentTask } from "./use-agent-task";
 import "./agent-panel.css";
 
@@ -37,6 +38,7 @@ export function AgentPanel({
     "openrouter-qwen3-coder",
   );
   const [confirmation, setConfirmation] = useState<string>();
+  const provider = providerNameOf(model);
   const busy =
     state.phase === "planning" ||
     state.phase === "awaitingPlan" ||
@@ -65,7 +67,7 @@ export function AgentPanel({
                 : "Agent working…",
             review: "Ready for review",
             finished: "Agent finished",
-            failed: errorMessage(state.error),
+            failed: errorMessage(state.error, provider),
           }[state.phase];
   const field = useId();
   const select = useId();
@@ -149,7 +151,11 @@ export function AgentPanel({
         {state.entries.length > 0 && (
           <details className="agent-activity-log">
             <summary>Activity details</summary>
-            <Timeline events={state.entries} openFile={openFile} />
+            <Timeline
+              events={state.entries}
+              openFile={openFile}
+              provider={provider}
+            />
           </details>
         )}
       </div>
@@ -159,11 +165,7 @@ export function AgentPanel({
           event.preventDefault();
           if (!task.trim() || busy) return;
           const budget = budgetUsage(loadCloudBudget());
-          if (
-            model === "openrouter-qwen3-coder" &&
-            budget.exceeded &&
-            !confirmation
-          ) {
+          if (isCloudModel(model) && budget.exceeded && !confirmation) {
             setConfirmation(budget.amount);
             return;
           }
@@ -203,17 +205,16 @@ export function AgentPanel({
             value={model}
             disabled={busy}
             onChange={(event) => {
-              setModel(
-                event.currentTarget.value === "llama.cpp"
-                  ? "llama.cpp"
-                  : "openrouter-qwen3-coder",
-              );
+              const next = event.currentTarget.value;
+              setModel(isCloudModel(next) ? next : "llama.cpp");
               setConfirmation(undefined);
             }}
           >
-            <option value="openrouter-qwen3-coder">
-              Qwen3-Coder via OpenRouter
-            </option>
+            {cloudModels.map((option) => (
+              <option key={option.id} value={option.id}>
+                {option.label}
+              </option>
+            ))}
             <option value="llama.cpp">llama.cpp</option>
           </select>
           {busy && state.phase !== "review" ? (
@@ -434,9 +435,11 @@ function PlanCard({
 function Timeline({
   events,
   openFile,
+  provider,
 }: {
   events: AgentEvent[];
   openFile?: (path: string) => void;
+  provider?: string;
 }) {
   const rows = [];
   for (let i = 0; i < events.length; i++) {
@@ -603,7 +606,7 @@ function Timeline({
         );
         break;
       case "error":
-        rows.push(<li key={i}>{errorMessage(event.code)}</li>);
+        rows.push(<li key={i}>{errorMessage(event.code, provider)}</li>);
         break;
       default:
         break;
@@ -654,14 +657,14 @@ function inlineDiff(before: string | null, after: string | null) {
   ].join("\n");
 }
 
-function errorMessage(code: string | undefined) {
+function errorMessage(code: string | undefined, provider?: string) {
   switch (code) {
     case "PLAN_DECLINED":
       return "Plan declined";
     case "CLOUD_CONSENT_DECLINED":
       return "Cloud access declined";
     case "CLOUD_KEY_REQUIRED":
-      return "Save an OpenRouter API key in Ask to use this model.";
+      return `Save the ${provider ?? "cloud provider"} API key in Ask to use this model.`;
     case "PROVIDER_REFUSED":
       return "The model declined this request.";
     case "MODEL_CANNOT_CALL_TOOLS":
