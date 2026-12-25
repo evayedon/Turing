@@ -2,6 +2,8 @@
 use super::{cloud::CloudModel, read_sse, Error, Usage};
 use serde_json::{json, Value};
 
+const MAX_CONTENT_BYTES: usize = 1024 * 1024;
+
 pub(crate) struct Turn {
     pub content: Vec<Value>,
     /// Per content block: the tool_use input exactly as streamed, empty for other blocks.
@@ -147,7 +149,9 @@ pub(crate) async fn read_stream(
     let mut inputs: Vec<String> = Vec::new();
     let mut stop_reason = String::new();
     let (mut prompt, mut completion) = (0, 0);
-    let finished = read_sse(response, |data| {
+    let mut received = 0usize;
+    // SSE framing on a full agent turn can pass 1 MiB; the content itself may not.
+    let finished = read_sse(response, 8 * 1024 * 1024, |data| {
         let event: Value = serde_json::from_slice(data).map_err(|_| Error::InferenceFailed)?;
         match event["type"].as_str() {
             Some("message_start") => {
@@ -180,13 +184,18 @@ pub(crate) async fn read_stream(
                     Some("text_delta") => ("text", &delta["text"]),
                     Some("thinking_delta") => ("thinking", &delta["thinking"]),
                     Some("signature_delta") => ("signature", &delta["signature"]),
-                    Some("input_json_delta") => {
-                        inputs[i].push_str(delta["partial_json"].as_str().unwrap_or_default());
-                        return Ok(false);
-                    }
+                    Some("input_json_delta") => ("input", &delta["partial_json"]),
                     _ => return Ok(false),
                 };
                 let piece = piece.as_str().unwrap_or_default();
+                received += piece.len();
+                if received > MAX_CONTENT_BYTES {
+                    return Err(Error::InferenceFailed);
+                }
+                if key == "input" {
+                    inputs[i].push_str(piece);
+                    return Ok(false);
+                }
                 match content[i].get_mut(key) {
                     Some(Value::String(joined)) => joined.push_str(piece),
                     _ => content[i][key] = json!(piece),
@@ -576,6 +585,32 @@ mod tests {
             .unwrap()
             .iter()
             .any(|tool| tool["name"] == "submit_plan"));
+    }
+
+    fn text_stream(deltas: usize, piece: &str) -> &'static str {
+        let mut frames = String::from(
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1}}}\n\n\
+             data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        );
+        for _ in 0..deltas {
+            frames += &format!("data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{piece}\"}}}}\n\n");
+        }
+        frames += "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n\
+                   data: {\"type\":\"message_stop\"}\n\n";
+        Box::leak(frames.into_boxed_str())
+    }
+
+    #[test]
+    fn framing_may_pass_one_mebibyte_but_content_may_not() {
+        // ~1.2 MiB of framing carrying 12 KB of text.
+        let framed = text_stream(12_000, "a");
+        assert!(framed.len() > 1024 * 1024);
+        let (result, text, _) = run(framed);
+        assert!(result.is_ok());
+        assert_eq!(text.len(), 12_000);
+        // 1.2 MB of text in 60 KB deltas, under the 64 KiB line cap.
+        let (result, _, _) = run(text_stream(20, &"b".repeat(60_000)));
+        assert_eq!(result, Err(Error::InferenceFailed));
     }
 
     #[test]

@@ -2736,3 +2736,23 @@ fn replay_followup_excludes_held_out_lessons() {
     assert!(all.contains("Other rule for a."));
     assert!(!all.contains("Learned from the task."));
 }
+
+#[test]
+fn the_token_estimate_counts_an_anthropic_turn_once_and_never_its_fingerprint() {
+    let native = json!([{"type":"tool_use","id":"t","name":"list_files","input":{}}]);
+    let user = json!({"role":"user","content":"Go"});
+    let stored = json!({
+        "role":"assistant", "content":null,
+        "tool_calls":[{"id":"t","type":"function","function":{"name":"list_files","arguments":"{}"}}],
+        "anthropic":native.clone(),
+        "anthropicTools":"x".repeat(50_000),
+    });
+    assert_eq!(
+        prompt_bytes(&[user.clone(), stored]),
+        prompt_bytes(&[user.clone(), native.clone()]),
+    );
+    assert_eq!(
+        prompt_bytes(&[user.clone(), native.clone()]),
+        user.to_string().len() + native.to_string().len()
+    );
+}

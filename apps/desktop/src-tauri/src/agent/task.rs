@@ -658,11 +658,7 @@ impl Task<'_> {
     ) -> Result<model::Completion, ReviewReason> {
         self.check()?;
         self.model_budget()?;
-        let estimated_prompt = serde_json::to_vec(&self.messages)
-            .map_err(|_| ReviewReason::Failed {
-                code: AgentError::InferenceFailed,
-            })?
-            .len()
+        let estimated_prompt = prompt_bytes(&self.messages)
             .saturating_add(schema.to_string().len())
             .div_ceil(4) as u64;
         if estimated_prompt.saturating_add(u64::from(self.ctx.endpoint.max_output_tokens()))
@@ -1398,6 +1394,18 @@ impl Task<'_> {
         }
         Ok(result)
     }
+}
+
+/// The history's bytes as a request sends them: an Anthropic turn counts only its replayed
+/// blocks, never its fingerprint or its OpenAI-format copy.
+fn prompt_bytes(messages: &[Value]) -> usize {
+    messages
+        .iter()
+        .map(|message| match message.get("anthropic") {
+            Some(native) => native.to_string().len(),
+            None => message.to_string().len(),
+        })
+        .sum()
 }
 
 /// Keeps an Anthropic turn's blocks, and the tools they were made under, for verbatim replay.

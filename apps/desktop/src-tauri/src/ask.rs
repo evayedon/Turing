@@ -786,7 +786,7 @@ pub(crate) async fn infer_messages(
         return Ok(Some(anthropic::read_stream(response, emit).await?.usage));
     }
     let mut usage = None;
-    let finished = read_sse(response, |data| {
+    let finished = read_sse(response, 1024 * 1024, |data| {
         if data == b"[DONE]" {
             return Ok(true);
         }
@@ -815,16 +815,17 @@ pub(crate) async fn infer_messages(
 }
 
 /// Feeds each `data:` line of an SSE response to `on_data` (true ends the stream).
-/// Returns whether `on_data` ended it; capped at 1 MiB total and 64 KiB per line.
+/// Returns whether `on_data` ended it; capped at `limit` bytes total and 64 KiB per line.
 pub(crate) async fn read_sse(
     mut response: reqwest::Response,
+    limit: usize,
     mut on_data: impl FnMut(&[u8]) -> Result<bool, Error>,
 ) -> Result<bool, Error> {
     let mut line = Vec::new();
     let mut received = 0usize;
     while let Some(chunk) = response.chunk().await.map_err(|_| Error::InferenceFailed)? {
         received += chunk.len();
-        if received > 1024 * 1024 {
+        if received > limit {
             return Err(Error::InferenceFailed);
         }
         for byte in chunk {
