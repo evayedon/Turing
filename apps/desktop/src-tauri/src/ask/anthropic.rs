@@ -28,12 +28,8 @@ fn tools(tools: &Value) -> Result<Value, Error> {
         .collect()
 }
 
-/// The `tools` JSON exactly as sent; a replayed turn's thinking is valid only under the same one.
-pub(crate) fn fingerprint(openai_tools: &Value) -> Result<String, Error> {
-    Ok(tools(openai_tools)?.to_string())
-}
-
-/// OpenAI-format messages → Anthropic body. System messages join (with "\n\n") into top-level `system`.
+/// OpenAI-format messages → Anthropic body. Leading system messages join (with "\n\n") into
+/// top-level `system`; a later one stays in `messages` as a mid-conversation system message.
 pub(crate) fn body(
     model: &CloudModel,
     messages: &[Value],
@@ -41,7 +37,6 @@ pub(crate) fn body(
     max_tokens: u32,
     agent: bool,
 ) -> Result<Value, Error> {
-    let fingerprint = openai_tools.map(fingerprint).transpose()?;
     let mut system = Vec::new();
     let mut turns: Vec<Value> = Vec::new();
     for message in messages {
@@ -53,7 +48,12 @@ pub(crate) fn body(
             .and_then(|turn| turn["content"].as_array_mut());
         match role {
             Some("system") => {
-                system.push(message["content"].as_str().ok_or(Error::InferenceFailed)?)
+                let text = message["content"].as_str().ok_or(Error::InferenceFailed)?;
+                if turns.is_empty() {
+                    system.push(text);
+                } else {
+                    turns.push(json!({"role": "system", "content": text}));
+                }
             }
             Some("tool") => {
                 let result = json!({
@@ -74,12 +74,7 @@ pub(crate) fn body(
                 }
             }
             Some("assistant") => {
-                let content = assistant(message, fingerprint.as_deref())?;
-                // A thinking-only turn whose thinking was dropped has nothing left to send.
-                if content.as_array().is_some_and(Vec::is_empty) {
-                    continue;
-                }
-                turns.push(json!({"role": "assistant", "content": content}));
+                turns.push(json!({"role": "assistant", "content": assistant(message)?}))
             }
             _ => return Err(Error::InferenceFailed),
         }
@@ -105,17 +100,10 @@ pub(crate) fn body(
     Ok(body)
 }
 
-fn assistant(message: &Value, fingerprint: Option<&str>) -> Result<Value, Error> {
+/// A turn Claude produced goes back exactly as returned, thinking included.
+fn assistant(message: &Value) -> Result<Value, Error> {
     if let Some(Value::Array(native)) = message.get("anthropic") {
-        if message["anthropicTools"].as_str() == fingerprint {
-            return Ok(Value::Array(native.clone()));
-        }
-        // A changed tool list invalidates earlier thinking signatures; they lead the turn.
-        return Ok(native
-            .iter()
-            .filter(|b| !matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
-            .cloned()
-            .collect());
+        return Ok(Value::Array(native.clone()));
     }
     let text = message["content"].as_str().unwrap_or_default();
     let Some(calls) = message.get("tool_calls") else {
@@ -480,14 +468,14 @@ mod tests {
         ])
     }
 
-    fn history(fingerprint: &str) -> Vec<Value> {
+    fn history() -> Vec<Value> {
         vec![
             json!({"role":"system","content":"Policy."}),
             json!({"role":"user","content":"Fix it"}),
             json!({"role":"assistant","content":null,"tool_calls":[
                 {"id":"toolu_a","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.rs\"}"}},
                 {"id":"toolu_b","type":"function","function":{"name":"list_files","arguments":"{}"}},
-            ],"anthropic":native(),"anthropicTools":fingerprint}),
+            ],"anthropic":native()}),
             json!({"role":"tool","tool_call_id":"toolu_a","content":"{\"text\":\"x\"}"}),
             json!({"role":"tool","tool_call_id":"toolu_b","content":"[]"}),
             json!({"role":"user","content":"Continue."}),
@@ -509,7 +497,7 @@ mod tests {
     #[test]
     fn replays_native_content_and_groups_tool_results() {
         let tools = planning_tools();
-        let body = agent_body(&history(&fingerprint(&tools).unwrap()));
+        let body = agent_body(&history());
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 3);
         assert_eq!(body["system"], "Policy.");
@@ -536,24 +524,26 @@ mod tests {
             body["tools"].as_array().unwrap().len(),
             tools.as_array().unwrap().len()
         );
-        assert!(messages[1].get("anthropicTools").is_none());
     }
 
     #[test]
-    fn tool_change_drops_earlier_thinking_blocks() {
-        let body = agent_body(&history("[\"other tools\"]"));
-        let content = body["messages"][1]["content"].as_array().unwrap();
-        assert!(content.iter().all(|b| b["type"] != "thinking"));
-        assert_eq!(content.len(), 2);
-        assert!(content.iter().all(|b| b["type"] == "tool_use"));
+    fn only_leading_system_messages_become_the_top_level_system() {
+        let mut messages = history();
+        messages.insert(1, json!({"role":"system","content":"Memory."}));
+        messages.push(json!({"role":"system","content":"Later lesson."}));
+        let body = agent_body(&messages);
+        assert_eq!(body["system"], "Policy.\n\nMemory.");
+        let sent = body["messages"].as_array().unwrap();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(sent[2]["role"], "user");
+        assert_eq!(sent[3], json!({"role":"system","content":"Later lesson."}));
     }
 
     #[test]
     fn history_without_native_content_becomes_tool_use_blocks() {
-        let mut messages = history("");
+        let mut messages = history();
         let assistant = messages[2].as_object_mut().unwrap();
         assistant.remove("anthropic");
-        assistant.remove("anthropicTools");
         assistant.insert("content".into(), json!("Reading."));
         let body = agent_body(&messages);
         assert_eq!(
@@ -579,7 +569,16 @@ mod tests {
         assert_eq!(body["max_tokens"], 32000);
         assert_eq!(body["output_config"]["effort"], "high");
         assert_eq!(body["stream"], true);
-        assert!(body.get("tool_choice").is_none());
+        for absent in [
+            "thinking",
+            "temperature",
+            "top_p",
+            "top_k",
+            "fallbacks",
+            "tool_choice",
+        ] {
+            assert!(body.get(absent).is_none(), "{absent}");
+        }
         assert!(body["tools"]
             .as_array()
             .unwrap()

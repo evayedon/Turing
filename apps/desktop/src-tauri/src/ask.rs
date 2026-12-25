@@ -938,6 +938,11 @@ pub(crate) mod fake_server {
                     };
                     socket.set_nonblocking(false).unwrap();
                     requests.push(read_request(&socket));
+                    // `{"sse": frames}` answers as an Anthropic stream, sent as given.
+                    if let Some(frames) = message["sse"].as_str() {
+                        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{frames}", frames.len()).unwrap();
+                        continue;
+                    }
                     for call in message["tool_calls"].as_array_mut().into_iter().flatten() {
                         next_id += 1;
                         call["id"] = serde_json::json!(format!("call-{next_id}"));

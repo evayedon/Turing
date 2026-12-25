@@ -13,9 +13,13 @@ Use a disposable Git repository. Keep keys out of recordings.
 2. Ask one question on each of Qwen3-Coder, Claude Opus 5.5, Claude Fable 5.2
    and GPT-6.3 Astra. Expected: the consent dialog names the provider and model,
    and each answer streams and is labelled with its model.
-3. Run an Agent task on Claude Opus 5.5 that needs two tool calls (for example
-   read a file, then edit it), moving from planning to execution. Expected: both
-   tool calls run and the task completes with no API error about thinking blocks.
+3. Run this Agent task twice, once on Claude Opus 5.5 and once on Claude Fable
+   5.2. Bind project memory and register at least one MCP tool first. The task
+   needs a tool call in planning (for example reading a file) and two in
+   execution (for example editing the file and calling the MCP tool), and it
+   goes through plan approval. Expected: every tool call runs and the task
+   completes on both models. No request fails with a 400 that mentions
+   `signature` or "bound to a different conversation".
 4. Open the consent dialog for Claude Fable 5.2. Expected: it includes
    "Anthropic retains requests to Claude Fable 5.2 for 30 days." The Opus 5.5
    dialog does not.
@@ -26,7 +30,9 @@ Use a disposable Git repository. Keep keys out of recordings.
    OpenAI and says Turing asks it not to store the response, and a draft is
    proposed for review.
 7. Run Measure on one cloud model. Expected: the replay completes using that
-   model, and an unlisted recorded model is refused.
+   model. (A lesson draft refuses evidence whose recorded cloud model is not on
+   the list. No native step can create such evidence, so Rust tests cover it in
+   `memory::commands`.)
 
 ## macOS
 

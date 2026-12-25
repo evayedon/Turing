@@ -1457,14 +1457,28 @@ Stream caps: the Anthropic path allows 8 MiB of raw SSE, because framing and
 thinking on a full Agent turn can pass 1 MiB, and 1 MiB of accumulated content.
 The OpenAI-format paths keep 1 MiB. Every path caps a line at 64 KiB.
 
-**Thinking replay.** Both Claude models always think, and a tool turn is only
-valid if the assistant's blocks come back as received. The Agent history stores
-Claude's native content blocks under `"anthropic"` and a fingerprint of the
-exact `tools` JSON under `"anthropicTools"`. History is append-only. When the
-current request's tools differ from a turn's fingerprint, the earlier thinking
-signatures are invalid, so Turing drops that turn's `thinking` and
-`redacted_thinking` blocks and keeps the rest. The token estimate counts each
-Claude turn once, not once for its text form and again for its native blocks.
+**Thinking replay.** Both Claude models always think. A thinking block's
+signature covers the top-level `system`, the `tools` array and every earlier
+message, so a Claude Agent task keeps all three byte-stable:
+
+- One fixed tool list per task (`tools::task_tools`): the planning tools, the
+  execution tools and the MCP tools captured at task start, each name once, in
+  that order. Every request in the task sends it. The OpenAI-format and local
+  paths still send each phase's own list.
+- Rust enforces phases, not the list: `policy::decide` refuses a call that the
+  current phase does not allow (for example `write_file`, `run_command` or
+  `finish` during planning, or `submit_plan` during execution) with
+  `NOT_IN_PHASE`. The call returns an error `tool_result` and counts toward the
+  tool-call limit, and nothing runs.
+- The history is append-only. Claude's native content blocks are stored under
+  `"anthropic"` and replayed verbatim, thinking included. Nothing is dropped.
+- Leading system messages are joined into the top-level `system`. A later
+  system message would be sent in `messages` as a mid-conversation system
+  message with its content unchanged. Cloud tasks never add one today, because
+  follow-up memory lessons are local-only.
+
+The token estimate counts each Claude turn once, not once for its text form and
+again for its native blocks.
 Lesson drafts resolve old evidence by API model string (`by_api_model`); a
 recorded cloud model that is not on the list is refused.
 

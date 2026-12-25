@@ -33,6 +33,11 @@ impl Endpoint {
     pub(crate) fn is_cloud(&self) -> bool {
         self.cloud.is_some()
     }
+    /// Whether requests go to the Anthropic Messages API.
+    pub(crate) fn is_anthropic(&self) -> bool {
+        self.cloud
+            .is_some_and(|model| model.provider == Provider::Anthropic)
+    }
     /// The most a single completion may produce.
     pub(crate) fn max_output_tokens(&self) -> u32 {
         self.cloud
@@ -206,14 +211,13 @@ fn openai_body(
     messages: &[Value],
     tools: &Value,
 ) -> Result<Value, AgentError> {
-    // Anthropic-only replay keys never leave for an OpenAI-format endpoint.
+    // The Anthropic-only replay key never leaves for an OpenAI-format endpoint.
     let messages: Vec<Value> = messages
         .iter()
         .map(|message| {
             let mut message = message.clone();
             if let Some(fields) = message.as_object_mut() {
                 fields.remove("anthropic");
-                fields.remove("anthropicTools");
             }
             message
         })
@@ -416,8 +420,7 @@ mod tests {
     #[test]
     fn openai_format_requests_never_forward_anthropic_replay_keys() {
         let endpoint = Endpoint::test_cloud("http://127.0.0.1:1");
-        let message =
-            json!({"role":"assistant","content":"x","anthropic":[],"anthropicTools":"[]"});
+        let message = json!({"role":"assistant","content":"x","anthropic":[]});
         let body = openai_body(&endpoint, &[message], &json!([])).unwrap();
         assert_eq!(
             body["messages"],

@@ -131,6 +131,23 @@ pub(crate) fn execution_tools() -> Value {
     Value::Array(tools)
 }
 
+/// Every tool a task may call in any phase, each name once: planning, then execution, then
+/// `mcp`. Anthropic thinking signatures bind the tool list, so a Claude task sends this one
+/// list on every request; `policy::decide` still refuses what the current phase forbids.
+pub(crate) fn task_tools(mcp: &[Value]) -> Value {
+    let mut seen = std::collections::HashSet::new();
+    let all = [planning_tools(), execution_tools()]
+        .into_iter()
+        .flat_map(|tools| match tools {
+            Value::Array(tools) => tools,
+            _ => Vec::new(),
+        })
+        .chain(mcp.iter().cloned())
+        .filter(|tool| seen.insert(tool["function"]["name"].to_string()))
+        .collect();
+    Value::Array(all)
+}
+
 fn bounded(value: &str, max: usize) -> bool {
     !value.is_empty() && value.len() <= max && !value.contains('\0')
 }
@@ -344,6 +361,29 @@ mod tests {
         .is_ok());
         assert!(parse_json("run_command", json!({"argv":vec!["a";MAX_ARGV]})).is_ok());
         assert!(parse_json("submit_plan", json!({"summary":"work","steps":vec!["a";MAX_STEPS],"files":[], "limits":{"modelCalls":3}})).is_ok());
+    }
+
+    #[test]
+    fn task_tools_are_every_phase_tool_once_in_a_fixed_order() {
+        let mcp = [json!({"type":"function","function":{"name":"m0_search","parameters":{}}})];
+        let names = |tools: Value| -> Vec<String> {
+            tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["function"]["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let all = names(task_tools(&mcp));
+        let mut expected = names(planning_tools());
+        let execution: Vec<_> = names(execution_tools())
+            .into_iter()
+            .filter(|n| !expected.contains(n))
+            .collect();
+        expected.extend(execution);
+        expected.push("m0_search".into());
+        assert_eq!(all, expected);
+        assert_eq!(task_tools(&mcp), task_tools(&mcp));
     }
 
     #[test]

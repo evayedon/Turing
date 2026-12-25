@@ -277,6 +277,8 @@ struct Task<'a> {
     mcp: McpToolset,
     /// MCP functions whose tool the server removed during the task.
     mcp_gone: HashSet<String>,
+    /// A Claude task's one tool list for every request: thinking signatures bind it.
+    task_tools: Option<Value>,
     /// Which memory this task has sent to the model, brief version and lesson IDs.
     memory_used: Option<MemoryUse>,
     /// Follow-up lessons already in `messages` but not yet sent to the model.
@@ -335,6 +337,10 @@ pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
     });
     let start = start_root.as_deref().and_then(start::capture);
     let start_head = start.as_ref().map(|s| s.head.clone());
+    let task_tools = ctx
+        .endpoint
+        .is_anthropic()
+        .then(|| tools::task_tools(&mcp.schemas));
     let mut task = Task {
         plan_summary: String::new(),
         rejected: Default::default(),
@@ -358,6 +364,7 @@ pub(crate) async fn run_task(ctx: TaskContext<'_>) -> Result<(), AgentError> {
         latest_test: None,
         verify_pending: false,
         git_warnings: Vec::new(),
+        task_tools,
         mcp,
         mcp_gone: HashSet::new(),
         memory_used,
@@ -540,14 +547,20 @@ impl Task<'_> {
         } else {
             Phase::Planning
         };
-        let mut schema = if checkpoint.is_some() {
-            tools::execution_tools()
-        } else {
-            tools::planning_tools()
+        let schema = match &self.task_tools {
+            Some(all) => all.clone(),
+            None => {
+                let mut schema = if checkpoint.is_some() {
+                    tools::execution_tools()
+                } else {
+                    tools::planning_tools()
+                };
+                if let Value::Array(tools) = &mut schema {
+                    tools.extend(self.mcp.schemas.iter().cloned());
+                }
+                schema
+            }
         };
-        if let Value::Array(tools) = &mut schema {
-            tools.extend(self.mcp.schemas.iter().cloned());
-        }
         loop {
             let completion = match self.next_completion(client, &schema).await {
                 Ok(completion) => completion,
@@ -567,7 +580,7 @@ impl Task<'_> {
                 }
                 let mut message =
                     json!({"role":"assistant","content":completion.content.unwrap_or_default()});
-                keep_native(&mut message, completion.native, &schema);
+                keep_native(&mut message, completion.native);
                 self.messages.push(message);
                 let instruction = if phase == Phase::Planning {
                     "Use submit_plan to propose a plan."
@@ -585,7 +598,7 @@ impl Task<'_> {
                     "id":call.id, "type":"function", "function":{"name":call.name,"arguments":call.arguments}
                 })).collect::<Vec<_>>(),
             });
-            keep_native(&mut message, completion.native, &schema);
+            keep_native(&mut message, completion.native);
             self.messages.push(message);
             let mut pending_plan = None;
             for call in completion.tool_calls {
@@ -1397,7 +1410,7 @@ impl Task<'_> {
 }
 
 /// The history's bytes as a request sends them: an Anthropic turn counts only its replayed
-/// blocks, never its fingerprint or its OpenAI-format copy.
+/// blocks, never its OpenAI-format copy.
 fn prompt_bytes(messages: &[Value]) -> usize {
     messages
         .iter()
@@ -1408,12 +1421,10 @@ fn prompt_bytes(messages: &[Value]) -> usize {
         .sum()
 }
 
-/// Keeps an Anthropic turn's blocks, and the tools they were made under, for verbatim replay.
-fn keep_native(message: &mut Value, native: Option<Value>, schema: &Value) {
+/// Keeps an Anthropic turn's blocks for verbatim replay.
+fn keep_native(message: &mut Value, native: Option<Value>) {
     if let Some(native) = native {
         message["anthropic"] = native;
-        // `complete` already converted this schema, so it cannot fail here.
-        message["anthropicTools"] = json!(ask::anthropic::fingerprint(schema).unwrap_or_default());
     }
 }
 

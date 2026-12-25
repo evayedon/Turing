@@ -2198,6 +2198,231 @@ mod mcp {
         assert_eq!(mcp_calls(&events)[0]["outcome"]["truncated"], false);
         assert_eq!(mcp_calls(&events)[1]["outcome"]["truncated"], true);
     }
+
+    /// One Anthropic task, plan to finish: `system` and `tools` never change, and each
+    /// request's messages extend the last one's, replaying every turn's blocks as returned.
+    #[test]
+    fn an_anthropic_task_sends_one_tool_list_and_an_append_only_history() {
+        let fixture = Fixture::new(&[("a.txt", "a\n")]);
+        fixture.bind_memory(&[
+            ("Prefer small functions.", &[]),
+            ("Rule for a.", &["a.txt"]),
+        ]);
+        let stub = Stub::default();
+        let mcp = StubMcp::new(&[("Issues", "search", ToolRule::Allow)]);
+        let turns = [
+            vec![
+                thinking("read first"),
+                tool_use("t1", "read_file", json!({"path":"a.txt"})),
+            ],
+            vec![
+                thinking("plan"),
+                json!({"type":"text","text":"Plan ready."}),
+                tool_use(
+                    "t2",
+                    "submit_plan",
+                    json!({"summary":"s","steps":["s"],"files":["a.txt"]}),
+                ),
+            ],
+            vec![
+                thinking("edit"),
+                tool_use(
+                    "t3",
+                    "edit_file",
+                    json!({"path":"a.txt","old":"a","new":"b"}),
+                ),
+                tool_use("t4", "m0_search", json!({"q":"x"})),
+            ],
+            vec![
+                thinking("done"),
+                tool_use("t5", "finish", json!({"summary":"Done"})),
+            ],
+        ];
+        let (result, requests) = fixture.run_anthropic(
+            turns.iter().map(|blocks| sse(blocks)).collect(),
+            &stub,
+            &mut FakeVerifier::new(true, &[]),
+            &mcp,
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(fs::read_to_string(fixture.path("a.txt")).unwrap(), "b\n");
+        assert_eq!(mcp.calls().len(), 1);
+        let bodies: Vec<Value> = requests
+            .iter()
+            .map(|r| serde_json::from_str(r).unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 4);
+        let system = bodies[0]["system"].as_str().unwrap();
+        assert!(system.starts_with(model::SYSTEM_PROMPT));
+        assert!(system.contains("Prefer small functions."));
+        let names: Vec<_> = bodies[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        for name in [
+            "read_file",
+            "submit_plan",
+            "edit_file",
+            "finish",
+            "m0_search",
+        ] {
+            assert_eq!(names.iter().filter(|n| **n == name).count(), 1, "{name}");
+        }
+        for (index, body) in bodies.iter().enumerate() {
+            assert_eq!(body["system"].to_string(), bodies[0]["system"].to_string());
+            assert_eq!(body["tools"].to_string(), bodies[0]["tools"].to_string());
+            let messages = body["messages"].as_array().unwrap();
+            // Cloud tasks get no follow-up memory, so no mid-conversation system message.
+            assert!(messages.iter().all(|m| m["role"] != "system"));
+            let assistant: Vec<_> = messages
+                .iter()
+                .filter(|m| m["role"] == "assistant")
+                .collect();
+            assert_eq!(assistant.len(), index);
+            for (turn, sent) in turns.iter().zip(assistant) {
+                assert_eq!(sent["content"], json!(turn), "request {index}");
+            }
+            if let Some(next) = bodies.get(index + 1) {
+                let next = next["messages"].as_array().unwrap();
+                assert!(next.len() > messages.len());
+                assert_eq!(&next[..messages.len()], &messages[..], "request {index}");
+            }
+        }
+    }
+}
+
+/// An Anthropic SSE reply for [`Script`] whose streamed turn parses back to `blocks`.
+fn sse(blocks: &[Value]) -> Value {
+    let event = |v: Value| format!("data: {v}\n\n");
+    let mut frames =
+        event(json!({"type":"message_start","message":{"usage":{"input_tokens":120}}}));
+    for (index, block) in blocks.iter().enumerate() {
+        let (start, deltas) = match block["type"].as_str().unwrap() {
+            "thinking" => (
+                json!({"type":"thinking","thinking":"","signature":""}),
+                vec![
+                    json!({"type":"thinking_delta","thinking":block["thinking"]}),
+                    json!({"type":"signature_delta","signature":block["signature"]}),
+                ],
+            ),
+            "text" => (
+                json!({"type":"text","text":""}),
+                vec![json!({"type":"text_delta","text":block["text"]})],
+            ),
+            _ => (
+                json!({"type":"tool_use","id":block["id"],"name":block["name"],"input":{}}),
+                vec![json!({"type":"input_json_delta","partial_json":block["input"].to_string()})],
+            ),
+        };
+        frames += &event(json!({"type":"content_block_start","index":index,"content_block":start}));
+        for delta in deltas {
+            frames += &event(json!({"type":"content_block_delta","index":index,"delta":delta}));
+        }
+        frames += &event(json!({"type":"content_block_stop","index":index}));
+    }
+    let stop = if blocks.iter().any(|b| b["type"] == "tool_use") {
+        "tool_use"
+    } else {
+        "end_turn"
+    };
+    frames += &event(
+        json!({"type":"message_delta","delta":{"stop_reason":stop},"usage":{"output_tokens":30}}),
+    );
+    frames += &event(json!({"type":"message_stop"}));
+    json!({ "sse": frames })
+}
+
+fn thinking(text: &str) -> Value {
+    json!({"type":"thinking","thinking":text,"signature":format!("sig-{text}")})
+}
+
+fn tool_use(id: &str, name: &str, input: Value) -> Value {
+    json!({"type":"tool_use","id":id,"name":name,"input":input})
+}
+
+impl Fixture {
+    /// Runs the task on Claude Fable 5.2 at a plain-HTTP fake Anthropic server.
+    fn run_anthropic(
+        &self,
+        script: Vec<Value>,
+        stub: &Stub,
+        verifier: &mut FakeVerifier,
+        mcp: &dyn McpHost,
+    ) -> (Result<(), AgentError>, Vec<String>) {
+        let script = Script::new(script);
+        let model = crate::ask::cloud::model("anthropic-claude-fable-5-2").unwrap();
+        let scope = CloudScope {
+            model: model.api_model,
+            provider: "Anthropic",
+            notice: "n",
+            max_calls: 30,
+            max_tokens: 400_000,
+        };
+        TEST_PLAIN_CLOUD.set(true);
+        let result = self.run_at(
+            Endpoint::test_with(&script.url, model),
+            Some(scope),
+            stub,
+            verifier,
+            mcp,
+        );
+        TEST_PLAIN_CLOUD.set(false);
+        (result, script.requests())
+    }
+}
+
+/// Claude sees every tool for the whole task; Rust still refuses what the phase forbids.
+#[test]
+fn an_anthropic_planning_call_to_an_execution_tool_is_refused_and_counted() {
+    let fixture = Fixture::new(&[("a.txt", "a\n")]);
+    let stub = Stub::tests(&["cargo", "test"]);
+    let mut verifier = FakeVerifier::new(true, &[]);
+    let (result, requests) = fixture.run_anthropic(
+        vec![
+            sse(&[
+                tool_use("t1", "write_file", json!({"path":"new.txt","text":"x"})),
+                tool_use(
+                    "t2",
+                    "edit_file",
+                    json!({"path":"a.txt","old":"a","new":"b"}),
+                ),
+                tool_use("t3", "run_command", json!({"argv":["cargo","build"]})),
+                tool_use("t4", "run_tests", json!({})),
+                tool_use("t5", "finish", json!({"summary":"Done"})),
+            ]),
+            // Five refused calls plus this one reach the plan's limit of six.
+            sse(&[tool_use(
+                "t6",
+                "submit_plan",
+                json!({"summary":"s","steps":["s"],"files":[],"limits":{"toolCalls":6}}),
+            )]),
+            sse(&[tool_use("t7", "finish", json!({"summary":"Done"}))]),
+        ],
+        &stub,
+        &mut verifier,
+        &NoMcp,
+    );
+    assert_eq!(result, Ok(()));
+    let events = stub.events();
+    assert_eq!(refused(&events), ["NOT_IN_PHASE"; 5]);
+    assert!(!fixture.path("new.txt").exists());
+    assert_eq!(fs::read_to_string(fixture.path("a.txt")).unwrap(), "a\n");
+    assert!(verifier.runs().is_empty());
+    assert!(stub.prompts().is_empty());
+    let second: Value = serde_json::from_str(&requests[1]).unwrap();
+    let results = second["messages"][2]["content"].as_array().unwrap();
+    assert_eq!(results.len(), 5);
+    for result in results {
+        assert_eq!(result["type"], "tool_result");
+        assert_eq!(result["content"], r#"{"refused":"NOT_IN_PHASE"}"#);
+    }
+    assert_review(
+        &events,
+        ReviewReason::Limit { limit: "toolCalls" },
+        Verification::NotRun,
+    );
 }
 
 fn sent_messages(body: &str) -> Vec<Value> {
@@ -2738,21 +2963,16 @@ fn replay_followup_excludes_held_out_lessons() {
 }
 
 #[test]
-fn the_token_estimate_counts_an_anthropic_turn_once_and_never_its_fingerprint() {
+fn the_token_estimate_counts_an_anthropic_turn_once() {
     let native = json!([{"type":"tool_use","id":"t","name":"list_files","input":{}}]);
     let user = json!({"role":"user","content":"Go"});
     let stored = json!({
-        "role":"assistant", "content":null,
+        "role":"assistant", "content":"x".repeat(50_000),
         "tool_calls":[{"id":"t","type":"function","function":{"name":"list_files","arguments":"{}"}}],
         "anthropic":native.clone(),
-        "anthropicTools":"x".repeat(50_000),
     });
     assert_eq!(
         prompt_bytes(&[user.clone(), stored]),
-        prompt_bytes(&[user.clone(), native.clone()]),
-    );
-    assert_eq!(
-        prompt_bytes(&[user.clone(), native.clone()]),
         user.to_string().len() + native.to_string().len()
     );
 }
